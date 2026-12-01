@@ -1,0 +1,612 @@
+"use client";
+
+import React, { useState, useRef, useEffect, useMemo } from "react";
+import {
+  X,
+  PanelRight,
+  ChevronDown,
+  ChevronUp,
+  Activity,
+  ArrowDown,
+} from "@/components/icons";
+import {
+  ChatSession,
+  CitationItem,
+  ManagedDocument,
+  QueryMode,
+  RetrievalStrategy,
+} from "@/lib/types";
+import { PromptCapsule } from "./PromptCapsule";
+import { DocumentPreviewModal } from "./DocumentPreviewModal";
+import { UserMessage } from "./UserMessage";
+import { AssistantMessage } from "./AssistantMessage";
+import { RagvionLogo } from "./shared/RagvionLogo";
+import { SelectionContextPreview } from "./SelectionContextPreview";
+import { TextSelectionAction } from "./TextSelectionAction";
+import {
+  DynamicGreeting,
+  selectDynamicGreeting,
+  getContextualSuggestedPrompts,
+} from "@/lib/greetings";
+
+interface UnifiedAskViewProps {
+  isGuest: boolean;
+  isAuthLoading?: boolean;
+  activeSession: ChatSession;
+  greetingSessionKey: string;
+  documents: ManagedDocument[];
+  onToggleDocument: (id: string) => void;
+  query: string;
+  onChangeQuery: (val: string) => void;
+  onSubmitQuery: (overridePrompt?: string, options?: { selectedContext?: string }) => void;
+  selectedContext?: string;
+  onClearSelectedContext: () => void;
+  onAskAboutSelection: (selectedText: string) => void;
+  onStopGeneration: () => void;
+  onRetryPrompt: (prompt: string, userMessageId?: string) => void;
+  onEditMessage: (messageId: string, content: string) => Promise<void>;
+  isLoading: boolean;
+  streamingMessageId?: string | null;
+  onFeedback: (payload: { messageId: string; responseId: string; score: number; question: string; answer: string; reason?: string; comment?: string }) => Promise<void>;
+  onOpenDocuments: () => void;
+  onUploadLocalFiles: (files: FileList) => Promise<void>;
+  strategy: RetrievalStrategy;
+  onChangeStrategy: (s: RetrievalStrategy) => void;
+  queryMode: QueryMode;
+  onChangeQueryMode: (q: QueryMode) => void;
+  topK: number;
+  onChangeTopK: (k: number) => void;
+  userName: string;
+  getGuestSessionId?: () => string;
+}
+
+export function UnifiedAskView({
+  isGuest,
+  isAuthLoading = false,
+  activeSession,
+  greetingSessionKey,
+  documents,
+  onToggleDocument,
+  query,
+  onChangeQuery,
+  onSubmitQuery,
+  selectedContext = "",
+  onClearSelectedContext,
+  onAskAboutSelection,
+  onStopGeneration,
+  onRetryPrompt,
+  onEditMessage,
+  isLoading,
+  streamingMessageId = null,
+  onFeedback,
+  onOpenDocuments,
+  onUploadLocalFiles,
+  strategy,
+  onChangeStrategy,
+  queryMode,
+  onChangeQueryMode,
+  topK,
+  onChangeTopK,
+  userName,
+  getGuestSessionId,
+}: UnifiedAskViewProps) {
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [traceExpanded, setTraceExpanded] = useState(true);
+  const [selectedCitation, setSelectedCitation] = useState<CitationItem | null>(null);
+  const [previewDoc, setPreviewDoc] = useState<ManagedDocument | null>(null);
+  const [showJumpToPresent, setShowJumpToPresent] = useState(false);
+
+  // Hydration-safe mounting & dynamic non-repeating greeting state
+  const [mounted, setMounted] = useState(false);
+  const [promptSeed, setPromptSeed] = useState(0);
+  const [greeting, setGreeting] = useState<DynamicGreeting | null>(null);
+
+  useEffect(() => {
+    setMounted(true);
+    setPromptSeed(Math.floor(Math.random() * 10));
+  }, []);
+
+  // Auto-scroll management
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const userScrolledUpRef = useRef<boolean>(false);
+  const lastScrollTopRef = useRef<number>(0);
+  const isProgrammaticScrollRef = useRef<boolean>(false);
+  const prevMsgCountRef = useRef<number>(0);
+
+  const selectedFiles = documents.filter((d) => d.selected && d.status === "completed");
+  const isLanding = activeSession.messages.length === 0;
+
+  // Compute greeting strictly client-side AFTER hydration AND auth bootstrap settle
+  useEffect(() => {
+    if (!mounted || isAuthLoading) return;
+    if (!isLanding) return;
+    setGreeting(selectDynamicGreeting({ userName, isGuest, hasUploadedDocuments: selectedFiles.length > 0, sessionKey: greetingSessionKey }));
+  }, [mounted, isAuthLoading, isLanding, userName, isGuest, selectedFiles.length, greetingSessionKey]);
+
+  // Derive suggested prompt chips deterministically until mounted
+  const suggestedPrompts = useMemo(() => {
+    if (!mounted) {
+      return getContextualSuggestedPrompts(false, [], 0);
+    }
+    return getContextualSuggestedPrompts(
+      selectedFiles.length > 0,
+      selectedFiles.map((d) => d.filename),
+      promptSeed
+    );
+  }, [mounted, selectedFiles, promptSeed]);
+
+  useEffect(() => {
+    userScrolledUpRef.current = false;
+    lastScrollTopRef.current = 0;
+    setShowJumpToPresent(false);
+  }, [activeSession.id]);
+
+  // Intelligently auto-scroll while streaming if user hasn't scrolled upward
+  useEffect(() => {
+    const container = messagesContainerRef.current;
+    const msgCount = activeSession.messages.length;
+    const isNewMessage = msgCount > prevMsgCountRef.current;
+    prevMsgCountRef.current = msgCount;
+
+    if (!container || userScrolledUpRef.current) return;
+
+    isProgrammaticScrollRef.current = true;
+    if (isNewMessage && !isLoading) {
+      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    } else {
+      container.scrollTop = container.scrollHeight;
+    }
+    lastScrollTopRef.current = container.scrollTop;
+
+    requestAnimationFrame(() => {
+      isProgrammaticScrollRef.current = false;
+    });
+  }, [activeSession.messages, isLoading]);
+
+  const handleContainerScroll = () => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+
+    const { scrollTop, scrollHeight, clientHeight } = container;
+    const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
+    setShowJumpToPresent(distanceFromBottom > 80);
+
+    if (!isProgrammaticScrollRef.current) {
+      if (scrollTop < lastScrollTopRef.current - 4 && distanceFromBottom > 60) {
+        userScrolledUpRef.current = true;
+      } else if (distanceFromBottom <= 60) {
+        userScrolledUpRef.current = false;
+      }
+    }
+    lastScrollTopRef.current = scrollTop;
+  };
+
+  const jumpToPresent = () => {
+    userScrolledUpRef.current = false;
+    setShowJumpToPresent(false);
+    messagesEndRef.current?.scrollIntoView({
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? "auto"
+        : "smooth",
+      block: "end",
+    });
+  };
+
+  const lastAssistantWithMeta = [...activeSession.messages]
+    .reverse()
+    .find((m) => m.role === "assistant" && m.responseMeta);
+
+  const activeMeta = lastAssistantWithMeta?.responseMeta;
+  const activeCitation: CitationItem | null =
+    selectedCitation || activeMeta?.citations?.[0] || null;
+  const activeTrace = activeMeta?.execution_trace || [];
+
+  const handleCitationClick = (cit: CitationItem) => {
+    setSelectedCitation(cit);
+    setInspectorOpen(true);
+  };
+
+  const handleUserSubmit = (override?: string) => {
+    userScrolledUpRef.current = false;
+    onSubmitQuery(override, selectedContext ? { selectedContext } : undefined);
+  };
+
+  const inspectorContent = (
+    <div className="flex flex-col justify-between h-full gap-5 min-w-0">
+      <div className="space-y-4 min-w-0">
+        <div className="flex items-center justify-between gap-2 min-w-0">
+          <h2 className="font-sans text-base font-semibold tracking-[-0.015em] text-ink m-0">
+            Source Inspector
+          </h2>
+          <button
+            type="button"
+            aria-label="Close Source Inspector"
+            onClick={() => setInspectorOpen(false)}
+            className="w-8 h-8 rounded-lg hover:bg-[var(--surface-hover)] flex items-center justify-center text-muted hover:text-ink cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {activeCitation ? (
+          <div className="paper-card rounded-xl p-4 space-y-3 min-w-0 overflow-hidden">
+            <div className="flex items-center justify-between gap-2 text-xs min-w-0">
+              <span className="font-mono px-2 py-0.5 rounded bg-obsidian text-alabaster text-[11px] font-medium shrink-0">
+                Source [{activeCitation.citation_index}]
+              </span>
+              <span className="text-muted font-mono shrink-0 tabular-nums">
+                Page {activeCitation.page_number || 1}
+              </span>
+            </div>
+            <div
+              className="text-xs font-semibold text-ink break-words [overflow-wrap:anywhere] leading-snug"
+              title={activeCitation.filename}
+            >
+              {activeCitation.filename}
+            </div>
+            <blockquote className="text-[13px] leading-relaxed text-ink/90 bg-alabaster/70 p-3.5 rounded-lg border-l-[3px] border-obsidian m-0 font-sans whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+              &ldquo;{activeCitation.quote_snippet}&rdquo;
+            </blockquote>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-muted pt-1 min-w-0">
+              <span className="tabular-nums">Score: {activeCitation.score.toFixed(3)}</span>
+              <span className="break-words [overflow-wrap:anywhere]">
+                {activeCitation.retrieval_method || strategy}
+              </span>
+            </div>
+          </div>
+        ) : (
+          <div className="paper-card rounded-xl p-4 text-xs text-secondary leading-relaxed">
+            Click any inline citation badge <span className="citation-pill">1</span> inside an AI answer to inspect its page reference, retrieval score, and exact passage excerpt.
+          </div>
+        )}
+      </div>
+
+      {/* Collapsible Real LangGraph DAG Execution Trace */}
+      <div className="p-4 rounded-xl bg-alabaster/60 border border-[var(--border-subtle)] space-y-2.5 min-w-0 overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setTraceExpanded((p) => !p)}
+          className="w-full flex items-center justify-between gap-2 text-left cursor-pointer min-w-0"
+        >
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted min-w-0 truncate">
+            <Activity className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">LangGraph DAG Trace</span>
+          </span>
+          {traceExpanded ? (
+            <ChevronUp className="w-3.5 h-3.5 text-muted shrink-0" />
+          ) : (
+            <ChevronDown className="w-3.5 h-3.5 text-muted shrink-0" />
+          )}
+        </button>
+
+        {traceExpanded && (
+          <div className="space-y-2.5 text-[11px] min-w-0">
+            {activeMeta ? (
+              <>
+                <div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5 font-mono text-muted min-w-0">
+                  <div className="min-w-0 break-words [overflow-wrap:anywhere]">
+                    Status:{" "}
+                    <span className="text-ink font-semibold">
+                      {activeMeta.guardrails?.unsupported_question ? "Unsupported" : "Completed"}
+                    </span>
+                  </div>
+                  <div className="min-w-0 break-words [overflow-wrap:anywhere] text-right tabular-nums">
+                    Latency:{" "}
+                    <span className="text-ink font-semibold">
+                      {activeMeta.execution_time_ms.toFixed(0)}ms
+                    </span>
+                  </div>
+                  <div className="min-w-0 break-words [overflow-wrap:anywhere]">
+                    Strategy: <span className="text-ink">{activeMeta.strategy_used}</span>
+                  </div>
+                  <div className="min-w-0 break-words [overflow-wrap:anywhere] text-right">
+                    Mode: <span className="text-ink">{activeMeta.query_mode_used}</span>
+                  </div>
+                  {activeMeta.guardrails && (
+                    <>
+                      <div className="min-w-0 break-words [overflow-wrap:anywhere]">
+                        Grounding:{" "}
+                        <span className="text-ink font-semibold">
+                          {activeMeta.guardrails.is_grounded ? "Grounded" : "Unverified"}
+                        </span>
+                      </div>
+                      <div className="min-w-0 break-words [overflow-wrap:anywhere] text-right">
+                        Risk:{" "}
+                        <span className="text-ink">{activeMeta.guardrails.hallucination_risk}</span>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {activeTrace.length > 0 && (
+                  <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1 font-mono text-[10.5px] min-w-0">
+                    {activeTrace.map((node, i) => (
+                      <div
+                        key={i}
+                        className="flex items-start gap-1.5 text-muted min-w-0"
+                        title={node}
+                      >
+                        <span className="text-emerald-500 shrink-0">&bull;</span>
+                        <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] leading-snug">
+                          {node}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {activeMeta.guardrails?.warnings && activeMeta.guardrails.warnings.length > 0 && (
+                  <div className="p-2 rounded-lg bg-amber-500/10 text-amber-500 font-mono break-words [overflow-wrap:anywhere]">
+                    {activeMeta.guardrails.warnings.join(" · ")}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="font-mono text-muted leading-relaxed">
+                Pipeline telemetry populates automatically once a query executes.
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex-1 min-h-0 flex relative overflow-hidden">
+      <TextSelectionAction onAsk={onAskAboutSelection} />
+      {/* MAIN CHAT COLUMN */}
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+        {isLanding ? (
+          /* NEW CHAT LANDING SCREEN — Centered inside available main workspace */
+          <main className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-3.5 sm:px-6 pb-8 sm:pb-12 pt-4 sm:pt-6">
+            <div className="w-full max-w-[720px] mx-auto text-center mb-5 sm:mb-7 md:mb-9 h-[248px] sm:h-[274px] shrink-0 flex flex-col justify-center">
+              {greeting ? (
+                <div className="w-full flex flex-col items-center gap-2.5 sm:gap-3.5">
+                  <div
+                    aria-hidden="true"
+                    className="w-11 h-11 shrink-0 flex items-center justify-center mb-1 sm:mb-2"
+                  >
+                    <RagvionLogo showWordmark={false} size="xl" />
+                  </div>
+                  <div className="w-full min-w-0 max-w-[600px] mx-auto text-center">
+                    <h1 className="font-display font-light text-[26px] sm:text-3xl md:text-[42px] leading-[1.3] tracking-[-0.02em] text-ink m-0 [overflow-wrap:break-word] [text-wrap:balance]">
+                      {greeting.headline}
+                    </h1>
+                  </div>
+                  <p className="text-[13.5px] sm:text-[15px] text-secondary font-sans max-w-[520px] mx-auto leading-relaxed m-0">
+                    {greeting.subtext}
+                  </p>
+                </div>
+              ) : (
+                <div aria-hidden="true" className="opacity-0 select-none flex flex-col items-center gap-2.5 sm:gap-3.5">
+                  <div className="w-11 h-11 shrink-0 mb-1 sm:mb-2" />
+                  <div className="font-display font-light text-[26px] sm:text-3xl md:text-[42px] leading-[1.15]">
+                    &nbsp;
+                  </div>
+                  <p className="text-[13.5px] sm:text-[15px] m-0">&nbsp;</p>
+                </div>
+              )}
+            </div>
+
+            {selectedContext && (
+              <div className="w-full max-w-[720px] px-1">
+                <SelectionContextPreview
+                  text={selectedContext}
+                  onClear={onClearSelectedContext}
+                />
+              </div>
+            )}
+
+            <PromptCapsule
+              query={query}
+              onChangeQuery={onChangeQuery}
+              onSubmit={() => handleUserSubmit()}
+              onStop={onStopGeneration}
+              isLoading={isLoading}
+              selectedFiles={selectedFiles}
+              onOpenVault={onOpenDocuments}
+              onOpenGoogleDrive={onOpenDocuments}
+              onUploadLocalFiles={onUploadLocalFiles}
+              onToggleFile={onToggleDocument}
+              onSelectDocument={(doc) => setPreviewDoc(doc)}
+              strategy={strategy}
+              onChangeStrategy={onChangeStrategy}
+              queryMode={queryMode}
+              onChangeQueryMode={onChangeQueryMode}
+              topK={topK}
+              onChangeTopK={onChangeTopK}
+              placeholder={selectedContext ? "Ask anything about this selection..." : undefined}
+            />
+
+            {/* Contextual Prompt Chips */}
+            <div className="mt-4 sm:mt-6 flex flex-wrap items-center justify-center gap-2 w-full max-w-[700px]">
+              {suggestedPrompts.map((chip, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => handleUserSubmit(chip)}
+                  className="max-w-full sm:max-w-none px-3.5 py-2 sm:py-1.5 rounded-xl sm:rounded-full bg-paper/70 hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-[12px] text-secondary hover:text-ink transition cursor-pointer inline-flex items-center select-none text-left leading-normal"
+                >
+                  <span className="truncate">{chip}</span>
+                </button>
+              ))}
+            </div>
+          </main>
+        ) : (
+          /* ACTIVE CONVERSATION — Minimal header + Independent scrolling thread + Stationary composer */
+          <div className="flex-1 min-h-0 flex flex-col relative">
+            {/* Minimal Conversation Header */}
+            <div className="flex md:hidden shrink-0 h-12 px-3.5 items-center justify-end gap-3 border-b border-[var(--border-subtle)]/60">
+              <button
+                type="button"
+                onClick={() => setInspectorOpen((p) => !p)}
+                className={`h-8 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
+                  inspectorOpen
+                    ? "bg-[var(--surface-stone)] text-ink border-ink/25"
+                    : "bg-transparent border-[var(--border-subtle)] text-secondary hover:text-ink hover:bg-[var(--surface-hover)]"
+                }`}
+              >
+                <PanelRight className="w-3.5 h-3.5" />
+                <span>Sources &amp; Trace</span>
+              </button>
+            </div>
+
+            {/* Region B: Independent Scrollable Conversation Thread */}
+            <div className="relative flex-1 min-h-0">
+              <div
+                ref={messagesContainerRef}
+                onScroll={handleContainerScroll}
+                className="h-full overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-8 pt-5 pb-14 md:pb-8"
+              >
+                <div className="max-w-[760px] w-full min-w-0 mx-auto space-y-6">
+                {activeSession.messages.map((msg, idx) => {
+                  if (msg.role === "user") {
+                    return (
+                      <UserMessage
+                        key={msg.id}
+                        id={msg.id}
+                        content={msg.content}
+                        selectedContext={msg.selectedContext}
+                        createdAt={msg.createdAt}
+                        isLoading={isLoading}
+                        onRetry={() => {
+                          userScrolledUpRef.current = false;
+                          setSelectedCitation(null);
+                          setInspectorOpen(false);
+                          onRetryPrompt(msg.content, msg.id);
+                        }}
+                        onEdit={async (messageId, content) => {
+                          setSelectedCitation(null);
+                          setInspectorOpen(false);
+                          await onEditMessage(messageId, content);
+                        }}
+                      />
+                    );
+                  }
+
+                  return (
+                    <AssistantMessage
+                      key={msg.id}
+                      message={msg}
+                      isStreaming={
+                        streamingMessageId
+                          ? msg.id === streamingMessageId
+                          : isLoading && idx === activeSession.messages.length - 1
+                      }
+                      previousUserPrompt={activeSession.messages[idx - 1]?.content || ""}
+                      previousUserMessageId={activeSession.messages[idx - 1]?.id}
+                      onRetry={(p) => {
+                        userScrolledUpRef.current = false;
+                        setSelectedCitation(null);
+                        setInspectorOpen(false);
+                        onRetryPrompt(p, activeSession.messages[idx - 1]?.id);
+                      }}
+                      onFeedback={onFeedback}
+                      onCitationClick={handleCitationClick}
+                      onOpenSources={() => setInspectorOpen(true)}
+                      onOpenTrace={() => {
+                        setInspectorOpen(true);
+                        setTraceExpanded(true);
+                      }}
+                      onFollowUpClick={(fq) => {
+                        userScrolledUpRef.current = false;
+                        handleUserSubmit(fq);
+                      }}
+                      activeCitationIndex={selectedCitation?.citation_index ?? null}
+                      isGuest={isGuest}
+                    />
+                  );
+                })}
+                  <div ref={messagesEndRef} className="h-2" />
+                </div>
+              </div>
+              {showJumpToPresent && (
+                <button
+                  type="button"
+                  onClick={jumpToPresent}
+                  className="absolute bottom-3 left-1/2 z-10 inline-flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-alabaster/95 text-ink shadow-lg backdrop-blur-sm transition hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/40 md:hidden"
+                  aria-label="Jump to present"
+                  title="Jump to present"
+                >
+                  <ArrowDown className="h-4 w-4" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            {/* Region C: Stationary Bottom Message Composer */}
+            <div className="shrink-0 relative z-20 px-4 sm:px-6 md:px-8 pt-3 pb-[max(0.85rem,env(safe-area-inset-bottom))] border-t border-[var(--border-subtle)] bg-alabaster/95 backdrop-blur-sm md:border-t-0 md:bg-gradient-to-t md:from-alabaster md:via-alabaster/95 md:to-transparent md:backdrop-blur-none">
+              <div className="max-w-[760px] w-full mx-auto">
+                {selectedContext && (
+                  <SelectionContextPreview
+                    text={selectedContext}
+                    onClear={onClearSelectedContext}
+                  />
+                )}
+                {showJumpToPresent && (
+                  <div className="mb-2 hidden justify-center md:flex">
+                    <button
+                      type="button"
+                      onClick={jumpToPresent}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-alabaster px-3 text-xs font-medium text-ink shadow-sm transition hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/40"
+                      aria-label="Jump to present"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Jump to present</span>
+                    </button>
+                  </div>
+                )}
+                <PromptCapsule
+                  query={query}
+                  onChangeQuery={onChangeQuery}
+                  onSubmit={() => handleUserSubmit()}
+                  onStop={onStopGeneration}
+                  isLoading={isLoading}
+                  selectedFiles={selectedFiles}
+                  onOpenVault={onOpenDocuments}
+                  onOpenGoogleDrive={onOpenDocuments}
+                  onUploadLocalFiles={onUploadLocalFiles}
+                  onToggleFile={onToggleDocument}
+                  onSelectDocument={(doc) => setPreviewDoc(doc)}
+                  strategy={strategy}
+                  onChangeStrategy={onChangeStrategy}
+                  queryMode={queryMode}
+                  onChangeQueryMode={onChangeQueryMode}
+                  topK={topK}
+                  onChangeTopK={onChangeTopK}
+                  placeholder={selectedContext ? "Ask anything about this selection..." : undefined}
+                  compact
+                />
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* DESKTOP COLLAPSIBLE RIGHT SOURCE INSPECTOR & TRACE PANEL */}
+      {inspectorOpen && (
+        <aside className="hidden lg:flex w-[330px] shrink-0 min-h-0 min-w-0 border-l border-[var(--border-subtle)] bg-sidebar/70 p-5 flex-col overflow-x-hidden overflow-y-auto">
+          {inspectorContent}
+        </aside>
+      )}
+
+      {/* MOBILE BOTTOM SHEET FOR SOURCE INSPECTOR & TRACE */}
+      {inspectorOpen && (
+        <div className="fixed inset-x-0 bottom-0 z-50 lg:hidden p-3 sm:p-4 bg-black/50 backdrop-blur-xs">
+          <div className="paper-card rounded-2xl p-4 sm:p-5 max-h-[82vh] overflow-y-auto overflow-x-hidden shadow-2xl min-w-0">
+            {inspectorContent}
+          </div>
+        </div>
+      )}
+
+      {/* ATTACHED DOCUMENT PREVIEW MODAL */}
+      <DocumentPreviewModal
+        document={previewDoc}
+        onClose={() => setPreviewDoc(null)}
+        isGuest={isGuest}
+        guestSessionId={previewDoc && isGuest && getGuestSessionId ? getGuestSessionId() : undefined}
+      />
+    </div>
+  );
+}

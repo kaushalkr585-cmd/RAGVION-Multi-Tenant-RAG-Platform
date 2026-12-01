@@ -1,0 +1,89 @@
+"""Abstract Base Class for Chunking Strategies.
+
+Defines the interface that all text segmentation implementations (Recursive, Fixed, Semantic,
+Agentic) must satisfy, along with structural heading breadcrumb utilities.
+"""
+
+from abc import ABC, abstractmethod
+import re
+from typing import Dict, List, Optional
+from app.schemas.document import Document, TextChunk
+
+
+class BaseChunker(ABC):
+    """Abstract contract for chunking algorithms with metadata and structural preservation."""
+
+    # Matches Markdown style headings: # Heading 1, ## Heading 2, etc.
+    HEADING_PATTERN = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
+
+    def __init__(self, chunk_size: int = 500, chunk_overlap: int = 50) -> None:
+        """Initialize chunker with window parameters.
+        
+        Args:
+            chunk_size: Target size in characters per chunk.
+            chunk_overlap: Overlap in characters between adjacent chunks.
+        """
+        if chunk_overlap >= chunk_size:
+            raise ValueError(
+                f"chunk_overlap ({chunk_overlap}) must be strictly less than chunk_size ({chunk_size})"
+            )
+        self.chunk_size = chunk_size
+        self.chunk_overlap = chunk_overlap
+
+    @abstractmethod
+    def chunk_document(
+        self,
+        document: Document,
+        page_texts: Optional[Dict[int, str]] = None,
+    ) -> List[TextChunk]:
+        """Split a document into an ordered list of TextChunk objects.
+        
+        Args:
+            document: Cleaned Document entity containing full text and metadata.
+            page_texts: Optional page-indexed text mapping for assigning page numbers.
+            
+        Returns:
+            List of TextChunk instances with preserved metadata.
+        """
+        raise NotImplementedError
+
+    @classmethod
+    def extract_headings(cls, text: str) -> List[Dict[str, any]]:
+        """Extract Markdown-style headings and their character offsets for breadcrumb tracking.
+        
+        Returns:
+            List of dictionaries containing level (1-6), title, and start character offset.
+        """
+        headings = []
+        for match in cls.HEADING_PATTERN.finditer(text):
+            level = len(match.group(1))
+            title = match.group(2).strip()
+            headings.append({
+                "level": level,
+                "title": title,
+                "start": match.start(),
+            })
+        return headings
+
+    @classmethod
+    def get_breadcrumb_for_offset(cls, headings: List[Dict[str, any]], offset: int) -> str:
+        """Construct a hierarchical breadcrumb string for a given character offset in text.
+        
+        Example output: "System Architecture > Retrieval > Hybrid Search"
+        """
+        active_hierarchy: Dict[int, str] = {}
+        for h in headings:
+            if h["start"] <= offset:
+                active_hierarchy[h["level"]] = h["title"]
+                # Clear deeper levels when an equal or higher-level heading appears
+                deeper_levels = [lvl for lvl in active_hierarchy if lvl > h["level"]]
+                for lvl in deeper_levels:
+                    del active_hierarchy[lvl]
+            else:
+                break
+
+        if not active_hierarchy:
+            return ""
+
+        sorted_levels = sorted(active_hierarchy.keys())
+        return " > ".join(active_hierarchy[lvl] for lvl in sorted_levels)

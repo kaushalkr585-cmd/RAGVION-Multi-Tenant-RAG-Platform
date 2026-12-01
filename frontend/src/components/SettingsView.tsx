@@ -1,0 +1,572 @@
+"use client";
+
+import React, { useRef, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  Camera,
+  CheckCircle2,
+  EyeOff,
+  KeyRound,
+  Loader2,
+  LogOut,
+  Moon,
+  Palette,
+  Plug,
+  Shield,
+  Sun,
+  Trash2,
+  User,
+} from "@/components/icons";
+import {
+  RagvionPreferences,
+  ThemeMode,
+  UserAccountState,
+} from "@/lib/types";
+import { GoogleDriveIcon } from "./GoogleDriveIcon";
+import { UserAvatar } from "./shared/UserAvatar";
+
+type SettingsSection = "account" | "appearance" | "privacy" | "integrations";
+
+interface SettingsViewProps {
+  account: UserAccountState;
+  theme: ThemeMode;
+  onChangeTheme: (theme: ThemeMode) => void;
+  onSignOut: () => Promise<void>;
+  onChangePassword: (currentPassword: string, newPassword: string) => Promise<void>;
+  onUploadAvatar: (file: File) => Promise<void>;
+  onRemoveAvatar: () => Promise<void>;
+  onConnectDrive: (switchAccount?: boolean) => Promise<void>;
+  onDisconnectDrive: () => Promise<void>;
+  onSavePreferences: (prefs: RagvionPreferences) => Promise<void>;
+  onDeleteAccount: () => Promise<void>;
+}
+
+export function SettingsView({
+  account,
+  theme,
+  onChangeTheme,
+  onSignOut,
+  onChangePassword,
+  onUploadAvatar,
+  onRemoveAvatar,
+  onConnectDrive,
+  onDisconnectDrive,
+  onSavePreferences,
+  onDeleteAccount,
+}: SettingsViewProps) {
+  const [activeSection, setActiveSection] = useState<SettingsSection>("account");
+  const [driveActionLoading, setDriveActionLoading] = useState(false);
+  const [avatarLoading, setAvatarLoading] = useState(false);
+  const [avatarMsg, setAvatarMsg] = useState<string | null>(null);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
+  const [currPw, setCurrPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [pwMsg, setPwMsg] = useState<string | null>(null);
+  const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+
+  const prefs = account.preferences;
+
+  const updatePref = <K extends keyof RagvionPreferences>(
+    key: K,
+    value: RagvionPreferences[K]
+  ) => {
+    onSavePreferences({ ...prefs, [key]: value });
+  };
+
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwMsg(null);
+    try {
+      await onChangePassword(currPw, newPw);
+      setCurrPw("");
+      setNewPw("");
+      setPwMsg("Password changed successfully.");
+    } catch (err: any) {
+      setPwMsg(err.message || "Password change failed.");
+    }
+  };
+
+  const navItems: Array<{
+    id: SettingsSection;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    { id: "account", label: "Account", icon: User },
+    { id: "appearance", label: "Appearance", icon: Palette },
+    { id: "privacy", label: "Privacy & Guardrails", icon: Shield },
+    { id: "integrations", label: "Integrations", icon: Plug },
+  ];
+
+  return (
+    <div className="max-w-5xl w-full mx-auto px-3.5 sm:px-8 py-5 sm:py-8 md:py-10">
+      <div className="mb-5 sm:mb-6 pb-3.5 sm:pb-4 border-b border-[var(--border-subtle)]">
+        <h1 className="font-sans text-xl md:text-2xl font-semibold tracking-[-0.015em] text-ink m-0">
+          Settings
+        </h1>
+      </div>
+
+      <div className="flex flex-col md:flex-row gap-5 md:gap-10">
+        {/* Claude-inspired Settings Navigation */}
+        <nav
+          aria-label="Settings sections"
+          className="w-full md:w-[210px] shrink-0 grid grid-cols-2 sm:flex sm:flex-wrap md:flex-col gap-1.5 md:gap-1"
+        >
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeSection === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveSection(item.id)}
+                className={`h-9 px-2.5 sm:px-3 rounded-[8px] flex items-center gap-2 text-[12.5px] sm:text-[13.5px] min-w-0 transition-colors cursor-pointer text-left ${
+                  active
+                    ? "bg-[var(--surface-stone)] text-ink font-medium"
+                    : "text-secondary hover:text-ink hover:bg-[var(--surface-hover)]"
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Right Main Settings Panel */}
+        <div className="flex-1 min-w-0 space-y-6">
+          {activeSection === "account" && (
+            <div className="space-y-5 sm:space-y-6">
+              <div>
+                <h2 className="text-base font-semibold text-ink m-0">Profile &amp; Session</h2>
+                <p className="text-xs text-muted mt-1 m-0">
+                  Your authenticated identity scoping private Qdrant vectors and conversation history.
+                </p>
+              </div>
+
+              <div className="paper-card rounded-2xl p-4 sm:p-5 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <UserAvatar name={account.name} avatarUrl={account.avatar_url} size="md" />
+                    <div className="min-w-0">
+                      <div className="font-medium text-ink text-sm truncate">{account.name}</div>
+                      <div className="text-xs text-secondary truncate">{account.email}</div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onSignOut}
+                    className="h-8 sm:h-9 px-3 sm:px-3.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] text-xs font-medium text-ink inline-flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer shrink-0"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Log out
+                  </button>
+                </div>
+
+                <div className="pt-3.5 border-t border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="text-xs text-secondary">
+                    <div className="font-medium text-ink">Profile photo</div>
+                    {avatarMsg && <div className="text-xs text-red-500 mt-1">{avatarMsg}</div>}
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <input
+                      ref={avatarInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        if (!file) return;
+                        if (file.size > 5 * 1024 * 1024) {
+                          setAvatarMsg("Image must be 5 MB or smaller.");
+                          return;
+                        }
+                        setAvatarMsg(null);
+                        setAvatarLoading(true);
+                        try {
+                          await onUploadAvatar(file);
+                        } catch (err: any) {
+                          setAvatarMsg(err?.message || "Failed to upload profile photo.");
+                        } finally {
+                          setAvatarLoading(false);
+                        }
+                      }}
+                    />
+
+                    <button
+                      type="button"
+                      disabled={avatarLoading}
+                      onClick={() => avatarInputRef.current?.click()}
+                      className="h-9 px-3.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] text-xs font-medium text-ink inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      {avatarLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Camera className="w-3.5 h-3.5" />
+                      )}
+                      {account.avatar_url ? "Update photo" : "Add photo"}
+                    </button>
+
+                    {account.avatar_url && (
+                      <button
+                        type="button"
+                        disabled={avatarLoading}
+                        onClick={async () => {
+                          setAvatarMsg(null);
+                          setAvatarLoading(true);
+                          try {
+                            await onRemoveAvatar();
+                          } catch (err: any) {
+                            setAvatarMsg(err?.message || "Failed to remove profile photo.");
+                          } finally {
+                            setAvatarLoading(false);
+                          }
+                        }}
+                        className="h-9 px-3 rounded-lg border border-[var(--border-subtle)] hover:bg-red-500/10 hover:text-red-500 text-xs font-medium text-secondary inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {account.auth_provider === "email" && (
+                <form onSubmit={handlePasswordSubmit} className="paper-card rounded-2xl p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-ink">
+                    <KeyRound className="w-3.5 h-3.5" />
+                    Change Password
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <input
+                      type="password"
+                      required
+                      placeholder="Current password"
+                      value={currPw}
+                      onChange={(e) => setCurrPw(e.target.value)}
+                      className="h-9 px-3 rounded-lg bg-alabaster border border-[var(--border-subtle)] text-xs text-ink outline-none focus:border-ink/30"
+                    />
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      placeholder="New password (min 8 chars)"
+                      value={newPw}
+                      onChange={(e) => setNewPw(e.target.value)}
+                      className="h-9 px-3 rounded-lg bg-alabaster border border-[var(--border-subtle)] text-xs text-ink outline-none focus:border-ink/30"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    {pwMsg ? <span className="text-xs text-secondary">{pwMsg}</span> : <span />}
+                    <button
+                      type="submit"
+                      className="h-9 px-4 rounded-lg bg-obsidian text-alabaster text-xs font-medium cursor-pointer"
+                    >
+                      Update Password
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="rounded-2xl p-5 border border-red-500/25 bg-red-500/[0.04] space-y-3">
+                <div className="flex items-center gap-2 text-red-500">
+                  <AlertTriangle className="w-4 h-4" />
+                  <h3 className="text-sm font-semibold m-0">Danger Zone</h3>
+                </div>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="text-xs text-secondary">
+                    Permanently deletes your account, conversations, and all indexed vectors.
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowDeleteConfirm((prev) => !prev)}
+                    className="h-9 px-3.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete Account
+                  </button>
+                </div>
+
+                {showDeleteConfirm && (
+                  <div className="pt-2 space-y-2.5 border-t border-red-500/20">
+                    <p className="text-xs text-ink m-0">
+                      Type <strong>DELETE</strong> below to confirm permanent erasure of{" "}
+                      <span className="font-mono">{account.email}</span>:
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        type="text"
+                        value={deleteConfirmText}
+                        onChange={(e) => setDeleteConfirmText(e.target.value)}
+                        placeholder="Type DELETE"
+                        className="h-9 px-3 rounded-lg bg-alabaster border border-[var(--border-subtle)] text-xs text-ink outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={deleteConfirmText !== "DELETE"}
+                        onClick={async () => {
+                          await onDeleteAccount();
+                          setShowDeleteConfirm(false);
+                          setDeleteConfirmText("");
+                        }}
+                        className="h-9 px-4 rounded-lg bg-red-600 disabled:opacity-40 text-white text-xs font-medium cursor-pointer"
+                      >
+                        Confirm Permanent Delete
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {activeSection === "appearance" && (
+            <div className="space-y-5">
+              <div>
+                <h2 className="text-base font-semibold text-ink m-0">Appearance</h2>
+                <p className="text-xs text-muted mt-1 m-0">
+                  Choose between neutral dark mode and warm sunlit light mode across the workspace.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <button
+                  type="button"
+                  onClick={() => onChangeTheme("dark")}
+                  className={`p-4 rounded-2xl border text-left transition cursor-pointer flex items-center justify-between ${
+                    theme === "dark"
+                      ? "border-ink/40 bg-[var(--surface-stone)]"
+                      : "border-[var(--border-subtle)] bg-paper hover:bg-[var(--surface-hover)]"
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-lg bg-[#141413] border border-[#343431] text-[#ECECE8] flex items-center justify-center">
+                      <Moon className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <div className="text-sm font-medium text-ink">Dark</div>
+                      <div className="text-xs text-muted">Neutral Charcoal (#141413)</div>
+                    </div>
+                  </div>
+                  {theme === "dark" && <CheckCircle2 className="w-4 h-4 text-ink" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onChangeTheme("light")}
+                  className={`p-4 rounded-2xl border text-left transition cursor-pointer flex items-center justify-between ${
+                    theme === "light"
+                      ? "border-ink/40 bg-[var(--surface-stone)]"
+                      : "border-[var(--border-subtle)] bg-paper hover:bg-[var(--surface-hover)]"
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-lg bg-[#F6F6F4] border border-black/10 text-[#1B1B19] flex items-center justify-center">
+                      <Sun className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <div className="text-sm font-medium text-ink">Light</div>
+                      <div className="text-xs text-muted">Warm Alabaster (#F6F6F4)</div>
+                    </div>
+                  </div>
+                  {theme === "light" && <CheckCircle2 className="w-4 h-4 text-ink" />}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {activeSection === "privacy" && (
+            <div className="space-y-5">
+              <div>
+                <h2 className="text-base font-semibold text-ink m-0">Privacy &amp; Guardrails</h2>
+                <p className="text-xs text-muted mt-1 m-0">
+                  Control prompt safety, PII masking in telemetry traces, and A/B experiment routing.
+                </p>
+              </div>
+
+              <div className="paper-card rounded-2xl px-5 divide-y divide-[var(--border-subtle)] text-sm">
+                {[
+                  {
+                    key: "enable_guardrails" as const,
+                    icon: Shield,
+                    title: "Prompt Injection & Output Guardrails",
+                    desc: "Block jailbreaks, check retrieval relevance floors, and score hallucination risk.",
+                  },
+                  {
+                    key: "mask_pii_in_traces" as const,
+                    icon: EyeOff,
+                    title: "PII Masking in Langfuse Traces",
+                    desc: "Automatically redact emails, API keys, and phone numbers prior to telemetry export.",
+                  },
+                  {
+                    key: "participate_ab_tests" as const,
+                    icon: Activity,
+                    title: "A/B Experiment Participation",
+                    desc: "Allow deterministic consistent hashing between baseline & challenger pipelines.",
+                  },
+                ].map((item) => {
+                  const Icon = item.icon;
+                  const enabled = Boolean(prefs[item.key]);
+                  return (
+                    <div key={item.key} className="py-4 flex items-center justify-between gap-4">
+                      <div className="flex items-start gap-3">
+                        <Icon className="w-4 h-4 text-muted mt-1 shrink-0" />
+                        <div>
+                          <div className="font-medium text-ink text-[13.5px]">{item.title}</div>
+                          <div className="text-xs text-secondary mt-0.5">{item.desc}</div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={enabled}
+                        onClick={() => updatePref(item.key, !enabled)}
+                        className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
+                          enabled ? "bg-obsidian" : "bg-stone"
+                        }`}
+                      >
+                        <span
+                          className={`block w-5 h-5 rounded-full bg-alabaster transition-transform ${
+                            enabled ? "translate-x-5" : "translate-x-0"
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {activeSection === "integrations" && (
+            <div className="space-y-5">
+              <div>
+                <h2 className="text-base font-semibold text-ink m-0">Integrations</h2>
+                <p className="text-xs text-muted mt-1 m-0">
+                  Manage your per-user OAuth2 connectors for syncing external documents.
+                </p>
+              </div>
+
+              <div className="paper-card rounded-2xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <GoogleDriveIcon className="w-6 h-6" />
+                    <div>
+                      <h3 className="text-sm font-semibold text-ink m-0">Google Drive</h3>
+                      <p className="text-xs text-secondary mt-0.5 m-0">
+                        Read-only OAuth2 connector scoped to your authorized Drive files.
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`text-xs font-medium px-2.5 py-0.5 rounded-full ${
+                      account.google_drive.connected
+                        ? "bg-emerald-500/15 text-emerald-500"
+                        : account.google_drive.needs_reauth
+                          ? "bg-amber-500/15 text-amber-400"
+                          : "bg-stone text-muted"
+                    }`}
+                  >
+                    {account.google_drive.connected
+                      ? "Connected"
+                      : account.google_drive.needs_reauth
+                        ? "Re-auth Required"
+                        : "Disconnected"}
+                  </span>
+                </div>
+
+                {account.google_drive.connected ? (
+                  <div className="p-3.5 rounded-xl bg-alabaster border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      {account.google_drive.avatar_url && (
+                        <img
+                          src={account.google_drive.avatar_url}
+                          alt={account.google_drive.account_name || "Google Drive user"}
+                          className="w-8 h-8 rounded-full object-cover border border-[var(--border-subtle)] shrink-0"
+                        />
+                      )}
+                      <div className="text-xs space-y-0.5 min-w-0">
+                        <div className="font-medium text-ink truncate">
+                          {account.google_drive.account_name
+                            ? `${account.google_drive.account_name} (${account.google_drive.account_email})`
+                            : account.google_drive.account_email || "Google Drive OAuth Session"}
+                        </div>
+                        <div className="text-muted font-mono truncate">
+                          Mode: {account.google_drive.mode}
+                          {account.google_drive.indexed_count
+                            ? ` · ${account.google_drive.indexed_count} indexed`
+                            : ""}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={driveActionLoading}
+                        onClick={async () => {
+                          setDriveActionLoading(true);
+                          try {
+                            await onConnectDrive(true);
+                          } finally {
+                            setDriveActionLoading(false);
+                          }
+                        }}
+                        className="h-9 px-3 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] text-xs font-medium text-ink cursor-pointer disabled:opacity-50"
+                      >
+                        Switch Account
+                      </button>
+                      <button
+                        type="button"
+                        disabled={driveActionLoading}
+                        onClick={async () => {
+                          setDriveActionLoading(true);
+                          try {
+                            await onDisconnectDrive();
+                          } finally {
+                            setDriveActionLoading(false);
+                          }
+                        }}
+                        className="h-9 px-3 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] text-xs font-medium text-ink inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        Disconnect
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-3.5 rounded-xl bg-alabaster border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="text-xs text-secondary">
+                      {account.google_drive.needs_reauth
+                        ? "Your Google Drive authorization expired or was revoked."
+                        : "Connect Google Drive to browse folders and import files into your workspace."}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={driveActionLoading}
+                      onClick={async () => {
+                        setDriveActionLoading(true);
+                        try {
+                          await onConnectDrive(false);
+                        } finally {
+                          setDriveActionLoading(false);
+                        }
+                      }}
+                      className="h-9 px-4 rounded-lg bg-obsidian text-alabaster text-xs font-medium inline-flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      <GoogleDriveIcon className="w-4 h-4" />
+                      {account.google_drive.needs_reauth ? "Reconnect Google Drive" : "Connect Google Drive"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

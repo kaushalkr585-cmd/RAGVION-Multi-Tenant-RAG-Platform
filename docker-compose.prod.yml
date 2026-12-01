@@ -1,0 +1,24 @@
+services:
+  db-migrate:
+    image: ${RAGVION_BACKEND_IMAGE:?set RAGVION_BACKEND_IMAGE to a tested GHCR image reference}
+    build: !reset null
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in the production environment file}
+
+  backend:
+    image: ${RAGVION_BACKEND_IMAGE:?set RAGVION_BACKEND_IMAGE to a tested GHCR image reference}
+    build: !reset null
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in the production environment file}
+
+  frontend:
+    image: ${RAGVION_FRONTEND_IMAGE:?set RAGVION_FRONTEND_IMAGE to a tested GHCR image reference}
+    build: !reset null
+
+  nginx:
+    environment:
+      RAGVION_DOMAIN: ${RAGVION_DOMAIN:?set RAGVION_DOMAIN in the production environment file}

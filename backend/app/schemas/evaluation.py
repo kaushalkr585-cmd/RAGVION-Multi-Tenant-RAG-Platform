@@ -1,0 +1,112 @@
+"""Evaluation Data Contracts and Benchmark Schemas.
+
+Defines schemas for:
+1. Golden evaluation samples (question, ground truth, contexts, answer).
+2. The RAG Triad of metric scores: Faithfulness, Answer Relevance, Context Precision, Context Recall.
+3. Automated benchmark reports across chunking and retrieval strategies.
+"""
+
+from typing import Any, Dict, List, Literal, Optional
+from pydantic import BaseModel, Field
+
+
+class GoldenSample(BaseModel):
+    """Single curated ground-truth test case for evaluation."""
+
+    id: str = Field(..., description="Unique test case identifier (e.g. 'eval-001')")
+    question: str = Field(..., description="User question / prompt")
+    ground_truth: str = Field(..., description="Human-verified reference answer")
+    domain: str = Field(default="general", description="Knowledge domain (e.g. 'astronomy', 'rag_architecture')")
+    expected_doc_name: Optional[str] = Field(default=None, description="Expected originating document filename")
+    difficulty: Literal["easy", "medium", "hard"] = Field(default="medium")
+
+
+class MetricScore(BaseModel):
+    """Detailed score result for a single RAG metric."""
+
+    metric_name: Literal[
+        "faithfulness",
+        "answer_relevance",
+        "context_precision",
+        "context_recall",
+        "semantic_similarity",
+    ]
+    score: float = Field(..., ge=0.0, le=1.0, description="Normalized metric score between 0.0 and 1.0")
+    reasoning: Optional[str] = Field(default=None, description="LLM judge reasoning / step-by-step audit trail")
+    passed: bool = Field(default=True, description="Whether the score meets the acceptance threshold")
+
+
+class SampleEvaluationResult(BaseModel):
+    """Comprehensive evaluation record for a single golden sample."""
+
+    sample_id: str
+    question: str
+    ground_truth: str
+    generated_answer: str
+    retrieved_contexts: List[str] = Field(default_factory=list)
+    retrieval_strategy: str
+    latency_ms: float = Field(default=0.0)
+
+    # Core RAG Triad Metrics
+    faithfulness: float = Field(..., ge=0.0, le=1.0)
+    answer_relevance: float = Field(..., ge=0.0, le=1.0)
+    context_precision: float = Field(..., ge=0.0, le=1.0)
+    context_recall: float = Field(..., ge=0.0, le=1.0)
+    semantic_similarity: float = Field(..., ge=0.0, le=1.0)
+
+    # Detailed metric breakdowns
+    metric_details: List[MetricScore] = Field(default_factory=list)
+
+
+class StrategyBenchmarkSummary(BaseModel):
+    """Aggregate benchmark performance for a specific pipeline configuration."""
+
+    strategy_name: str
+    total_samples: int
+    mean_faithfulness: float
+    mean_answer_relevance: float
+    mean_context_precision: float
+    mean_context_recall: float
+    mean_semantic_similarity: float
+    overall_rag_score: float = Field(
+        ...,
+        ge=0.0,
+        le=1.0,
+        description="Harmonic/weighted composite score combining retrieval and generation quality",
+    )
+    mean_latency_ms: float
+    pass_rate: float = Field(..., ge=0.0, le=1.0, description="Percentage of samples meeting all thresholds")
+
+
+class BenchmarkRunRequest(BaseModel):
+    """Request payload to trigger an automated evaluation run."""
+
+    strategies: List[str] = Field(
+        default=["dense", "bm25", "hybrid", "hybrid_rerank"],
+        description="Retrieval strategies to benchmark",
+    )
+    top_k: int = Field(default=3, ge=1, le=10)
+    sample_ids: Optional[List[str]] = Field(
+        default=None,
+        description="Optional subset of golden sample IDs to evaluate",
+    )
+    faithfulness_threshold: float = Field(default=0.7, ge=0.0, le=1.0)
+    relevance_threshold: float = Field(default=0.7, ge=0.0, le=1.0)
+    precision_threshold: float = Field(default=0.6, ge=0.0, le=1.0)
+    recall_threshold: float = Field(default=0.6, ge=0.0, le=1.0)
+
+
+class BenchmarkRunResponse(BaseModel):
+    """Full evaluation benchmark report comparing multiple strategies."""
+
+    benchmark_id: str
+    timestamp: str
+    total_test_samples: int
+    strategy_summaries: List[StrategyBenchmarkSummary]
+    detailed_results: List[SampleEvaluationResult] = Field(default_factory=list)
+    recommended_strategy: str = Field(..., description="Top performing strategy based on composite score")
+    summary_markdown_table: str = Field(..., description="Renderable Markdown summary table")
+    status: Literal["queued", "running", "completed", "partially_completed", "failed", "cancelled"] = "completed"
+    failed_cases: List[Dict[str, str]] = Field(default_factory=list)
+    progress: Dict[str, Any] = Field(default_factory=dict)
+    error_details: Optional[str] = None

@@ -1,0 +1,442 @@
+export type RetrievalStrategy = "dense" | "bm25" | "hybrid" | "hybrid_rerank";
+export type QueryMode = "direct" | "rewrite" | "decompose" | "hyde" | "step_back" | "multi_query";
+export type ChunkingStrategy = "fixed" | "recursive" | "semantic" | "agentic";
+export type ActiveTab = "ask" | "documents" | "eval" | "settings";
+export type ThemeMode = "light" | "dark";
+
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  auth_provider: string;
+  is_verified: boolean;
+  avatar_url?: string | null;
+  default_workspace_id?: string | null;
+}
+
+export interface WorkspaceItem {
+  id: string;
+  owner_id: string;
+  name: string;
+  description?: string | null;
+  config_json: Record<string, unknown>;
+  document_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RagvionPreferences {
+  theme: ThemeMode;
+  default_retrieval_strategy: RetrievalStrategy;
+  default_query_mode: QueryMode;
+  default_chunking_strategy: ChunkingStrategy;
+  default_chunk_size: number;
+  default_top_k: number;
+  enable_guardrails: boolean;
+  mask_pii_in_traces: boolean;
+  enable_streaming: boolean;
+  participate_ab_tests: boolean;
+}
+
+export interface GoogleDriveConnectionState {
+  connected: boolean;
+  account_email?: string | null;
+  account_name?: string | null;
+  avatar_url?: string | null;
+  folder_id?: string | null;
+  mode: "mock" | "live";
+  granted_scopes?: string[];
+  picker_configured?: boolean;
+  needs_reauth?: boolean;
+  sync_status?: string;
+  last_sync_at?: string | null;
+  discovered_count?: number;
+  indexed_count?: number;
+  skipped_count?: number;
+  failed_count?: number;
+  last_error?: string | null;
+  connected_at?: string | null;
+}
+
+export interface UserAccountState {
+  signed_in: boolean;
+  user_id: string;
+  name: string;
+  email: string;
+  auth_provider: "google_oauth" | "email" | "guest";
+  avatar_url?: string | null;
+  google_drive: GoogleDriveConnectionState;
+  preferences: RagvionPreferences;
+  updated_at?: string;
+}
+
+export type DocumentLifecycleStatus =
+  | "uploaded"
+  | "validating"
+  | "queued"
+  | "extracting"
+  | "chunking"
+  | "embedding"
+  | "indexing"
+  | "completed"
+  | "failed"
+  | "deleting"
+  | "deleted";
+
+export interface ManagedDocument {
+  id: string;
+  workspaceId: string;
+  filename: string;
+  fileType: string;
+  fileSizeBytes: number;
+  source: "local" | "google_drive";
+  totalChunks: number;
+  selected: boolean;
+  strategy?: ChunkingStrategy;
+  status: DocumentLifecycleStatus;
+  progressPct: number;
+  errorDetails?: string | null;
+  createdAt?: string;
+}
+
+export interface CitationItem {
+  citation_index: number;
+  chunk_id: string;
+  document_id: string;
+  filename: string;
+  page_number?: number | null;
+  quote_snippet: string;
+  score: number;
+  retrieval_method?: string;
+}
+
+export interface RetrievedChunk {
+  chunk_id: string;
+  document_id: string;
+  text: string;
+  score: number;
+  filename: string;
+  page_number?: number | null;
+  chunk_index: number;
+  retrieval_method?: string;
+}
+
+export interface GuardrailReport {
+  input_safe: boolean;
+  unsupported_question: boolean;
+  is_grounded: boolean;
+  hallucination_risk: "low" | "medium" | "high";
+  grounding_score: number;
+  violations: string[];
+  warnings: string[];
+  tenant_user_id: string;
+}
+
+export interface ChatResponse {
+  answer: string;
+  conversation_id: string;
+  sources: RetrievedChunk[];
+  citations: CitationItem[];
+  guardrails?: GuardrailReport | null;
+  model: string;
+  conversation_mode?: "general_chat" | "rag";
+  retrieval_count: number;
+  strategy_used: string;
+  query_mode_used: string;
+  rewritten_query?: string | null;
+  sub_queries: string[];
+  execution_trace: string[];
+  suggested_follow_ups: string[];
+  execution_time_ms: number;
+  trace_id?: string | null;
+  experiment_id?: string | null;
+  variant_name?: string | null;
+}
+
+export interface ChatThreadItem {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  createdAt?: string;
+  streamStage?: string | null;
+  streamStageId?: string | null;
+  responseMeta?: ChatResponse;
+  feedbackScore?: number | null;
+  selectedContext?: string;
+  errorMessage?: string | null;
+}
+
+export type ChatMessage = ChatThreadItem;
+
+export interface ChatSession {
+  id: string;
+  workspaceId?: string;
+  title: string;
+  messages: ChatThreadItem[];
+  updatedAt: string;
+  messageCount?: number;
+  isPinned?: boolean;
+  isUnread?: boolean;
+  isArchived?: boolean;
+  pinnedAt?: string | null;
+}
+
+export interface GoogleDriveFile {
+  id: string;
+  name: string;
+  mime_type: string;
+  size_bytes: number;
+  modified_time?: string | null;
+  is_supported: boolean;
+  is_folder?: boolean;
+  parents?: string[];
+  web_view_link?: string | null;
+  thumbnail_link?: string | null;
+  ingested_status?: string | null;
+}
+
+export interface GoogleDriveBreadcrumb {
+  id: string;
+  name: string;
+}
+
+export interface GoogleDriveListResponse {
+  folder_id?: string | null;
+  breadcrumbs: GoogleDriveBreadcrumb[];
+  total_files: number;
+  files: GoogleDriveFile[];
+  next_page_token?: string | null;
+  search_query?: string | null;
+  connected_account_email?: string | null;
+  mode: string;
+}
+
+export interface GoogleDriveConnectorStatus {
+  provider: string;
+  mock_mode: boolean;
+  connected: boolean;
+  oauth_connected: boolean;
+  account_email?: string | null;
+  account_name?: string | null;
+  avatar_url?: string | null;
+  granted_scopes: string[];
+  default_folder_id?: string | null;
+  oauth_configured: boolean;
+  credentials_configured: boolean;
+  picker_configured: boolean;
+  app_id?: string | null;
+  needs_reauth: boolean;
+  sync_status: string;
+  last_sync_at?: string | null;
+  discovered_count: number;
+  synced_file_count: number;
+  indexed_count: number;
+  skipped_count: number;
+  failed_count: number;
+  last_error?: string | null;
+  connected_at?: string | null;
+  status: string;
+}
+
+export interface GoogleDrivePickerConfig {
+  enabled: boolean;
+  reason?: string | null;
+  access_token?: string | null;
+  developer_key?: string | null;
+  client_id?: string | null;
+  app_id?: string | null;
+  account_email?: string | null;
+}
+
+export interface DriveTestReport {
+  connected: boolean;
+  mode: string;
+  service_email?: string | null;
+  folder_id?: string | null;
+  folder_name?: string | null;
+  reachable_files: number;
+  error?: string | null;
+}
+
+export interface ObservabilityStats {
+  total_traces: number;
+  mean_duration_ms: number;
+  total_tokens_consumed: number;
+  total_estimated_cost_usd: number;
+  feedback_satisfaction_rate: number | null;
+  active_provider: string;
+  mock_mode: boolean;
+}
+
+export interface TraceSpan {
+  span_id: string;
+  parent_span_id?: string | null;
+  name: string;
+  span_type: string;
+  start_time?: string | null;
+  end_time?: string | null;
+  duration_ms: number;
+  level: string;
+  status?: "running" | "completed" | "failed" | "skipped" | "cancelled";
+  input_data?: Record<string, unknown> | null;
+  output_data?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown>;
+  status_message?: string | null;
+}
+
+export interface TraceRecord {
+  trace_id: string;
+  name: string;
+  session_id?: string | null;
+  user_id: string;
+  start_time: string;
+  end_time?: string | null;
+  status?: "running" | "completed" | "failed" | "cancelled";
+  error_details?: string | null;
+  total_duration_ms: number;
+  spans: TraceSpan[];
+  token_usage: {
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    estimated_cost_usd: number;
+  };
+  user_feedback_score?: number | null;
+}
+
+export interface StrategyBenchmarkSummary {
+  strategy_name: string;
+  total_samples: number;
+  mean_faithfulness: number;
+  mean_answer_relevance: number;
+  mean_context_precision: number;
+  mean_context_recall: number;
+  mean_semantic_similarity: number;
+  overall_rag_score: number;
+  mean_latency_ms: number;
+  pass_rate: number;
+}
+
+export interface BenchmarkRunResponse {
+  benchmark_id: string;
+  timestamp: string;
+  total_test_samples: number;
+  strategy_summaries: StrategyBenchmarkSummary[];
+  recommended_strategy: string;
+  summary_markdown_table: string;
+  status?: "queued" | "running" | "completed" | "partially_completed" | "failed" | "cancelled";
+  failed_cases?: { case_id: string; strategy: string; error: string }[];
+  progress?: EvaluationProgress;
+  error_details?: string | null;
+  detailed_results?: unknown[];
+}
+
+export interface EvaluationProgress {
+  total?: number;
+  completed?: number;
+  failed?: number;
+  running?: number;
+  pending?: number;
+  current_case?: string | null;
+  current_case_id?: string | null;
+  current_strategy?: string | null;
+  current_attempt?: number | null;
+  last_heartbeat_at?: string | null;
+  stage?: string;
+  strategy_progress?: Record<string, { total: number; completed: number; failed: number; running: number; pending: number }>;
+}
+
+export interface EvaluationSample {
+  id: string;
+  question: string;
+  ground_truth: string;
+  domain: string;
+}
+
+export interface EvaluationDataset {
+  id: string;
+  name: string;
+  description?: string | null;
+  items: EvaluationSample[];
+  created_at: string;
+}
+
+export interface EvaluationRunSummary {
+  id: string;
+  dataset_id?: string | null;
+  recommended_strategy?: string | null;
+  status: string;
+  error_details?: string | null;
+  strategy_summaries: StrategyBenchmarkSummary[];
+  progress?: EvaluationProgress;
+  created_at: string;
+}
+
+export interface EvaluationHistoryStats {
+  total_runs: number;
+  completed_runs: number;
+  failed_runs: number;
+  running_runs: number;
+}
+
+export interface VariantPerformanceSummary {
+  variant_name: string;
+  is_control: boolean;
+  total_impressions: number;
+  total_feedback_count: number;
+  positive_feedback_count: number;
+  satisfaction_rate: number | null;
+  mean_latency_ms: number;
+  total_tokens_consumed: number;
+  total_cost_usd: number;
+  unsupported_rate: number | null;
+}
+
+export interface ExperimentReport {
+  experiment_id: string;
+  name: string;
+  status: string;
+  total_traffic: number;
+  variant_summaries: VariantPerformanceSummary[];
+  winning_variant?: string | null;
+  statistical_significance_note?: string | null;
+}
+
+export interface DocxTextRun {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  code?: boolean;
+}
+
+export type DocxPreviewBlock =
+  | { type: "heading"; level: number; runs: DocxTextRun[] }
+  | { type: "paragraph"; runs: DocxTextRun[] }
+  | { type: "list"; ordered: boolean; items: DocxTextRun[][] }
+  | { type: "table"; rows: string[][] };
+
+export interface PreviewTableSheet {
+  name: string;
+  columns: string[];
+  rows: string[][];
+  total_rows: number;
+  truncated: boolean;
+}
+
+export interface DocumentPreviewResponse {
+  document_id: string;
+  filename: string;
+  file_type: string;
+  file_size_bytes: number;
+  mime_type: string;
+  kind: "pdf" | "docx" | "markdown" | "text" | "table" | "unsupported";
+  total_pages?: number | null;
+  pdf_base64?: string;
+  blocks?: DocxPreviewBlock[];
+  content?: string;
+  total_chars?: number;
+  sheets?: PreviewTableSheet[];
+  truncated?: boolean;
+  message?: string;
+}

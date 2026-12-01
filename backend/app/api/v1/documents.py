@@ -1,0 +1,615 @@
+"""Document Ingestion, Storage Vault, Lifecycle Status, Retry, Deletion, & Benchmarking."""
+
+from typing import Any, Dict, List, Optional
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
+from fastapi.responses import FileResponse
+import anyio
+from sqlalchemy.orm import Session
+
+from app.api.deps import (
+    get_bm25_index,
+    get_embedding_provider,
+    get_ingestion_pipeline,
+    get_vector_store,
+)
+from app.chunking.benchmark import BenchmarkReport, ChunkingBenchmark
+from app.chunking.factory import ChunkingStrategy
+from app.core.config import Settings, get_settings
+from app.core.errors import AppException, FileSizeLimitError
+from app.core.security import get_current_user, record_audit_event
+from app.db.database import get_db
+from app.db.models import DocumentRecord, User
+from app.embeddings.fastembed_bge import FastEmbedBGEProvider
+from app.ingestion.parsers import validate_file_content
+from app.ingestion.pipeline import IngestionPipeline
+from app.retrieval.sparse_bm25 import BM25Index
+from app.retrieval.vector_qdrant import QdrantVectorStore
+from app.schemas.document import DocumentRecordOut, DocumentStatusOut, IngestionResponse
+from app.services.document_ingestion import (
+    STORAGE_ROOT,
+    create_pending_document_record,
+    delete_stored_file,
+    process_document_lifecycle,
+    purge_document_vectors_and_chunks,
+    resolve_user_workspace,
+    sanitize_filename,
+    stream_upload_file,
+    to_document_record_out,
+)
+from app.services.document_preview import (
+    build_document_preview,
+    guess_media_type,
+    resolve_safe_storage_path,
+)
+from uuid import uuid4
+import os
+from pathlib import Path
+
+router = APIRouter(prefix="/documents", tags=["Documents"])
+
+
+@router.get(
+    "",
+    response_model=List[DocumentRecordOut],
+    summary="List tenant documents in a workspace",
+)
+async def list_documents(
+    workspace_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> List[DocumentRecordOut]:
+    query = db.query(DocumentRecord).filter(
+        DocumentRecord.owner_id == current_user.id,
+        DocumentRecord.is_deleted.is_(False),
+    )
+    if workspace_id:
+        query = query.filter(DocumentRecord.workspace_id == workspace_id)
+    rows = (
+        query.order_by(DocumentRecord.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return [to_document_record_out(r) for r in rows]
+
+
+@router.get(
+    "/limits",
+    summary="Retrieve configured document upload size limits and supported file extensions",
+)
+async def get_document_limits(
+    settings: Settings = Depends(get_settings),
+) -> Dict[str, Any]:
+    """Return maximum individual file upload limit in MB, bytes, and accepted extensions."""
+    return {
+        "max_upload_size_mb": settings.MAX_UPLOAD_SIZE_MB,
+        "max_upload_size_bytes": settings.MAX_UPLOAD_SIZE_BYTES,
+        "allowed_extensions": [".pdf", ".docx", ".txt", ".md", ".csv", ".xlsx"],
+    }
+
+
+@router.post(
+    "/upload",
+    response_model=IngestionResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload, validate, store, chunk, embed, and index a document",
+)
+async def upload_document(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(..., description="Document file (.pdf, .docx, .txt, .md, .csv, .xlsx)"),
+    strategy: ChunkingStrategy = Query(default="recursive", description="Chunking strategy"),
+    chunk_size: Optional[int] = Query(default=None, ge=50, le=4000, description="Custom chunk size"),
+    chunk_overlap: Optional[int] = Query(default=None, ge=0, le=1000, description="Custom chunk overlap"),
+    workspace_id: Optional[str] = Query(default=None, description="Target workspace ID"),
+    workspace_id_form: Optional[str] = Form(default=None),
+    async_process: bool = Query(default=False, description="Process in background and poll /status"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ingestion: IngestionPipeline = Depends(get_ingestion_pipeline),
+    embedder: FastEmbedBGEProvider = Depends(get_embedding_provider),
+    vector_store: QdrantVectorStore = Depends(get_vector_store),
+    bm25_index: BM25Index = Depends(get_bm25_index),
+) -> IngestionResponse:
+    """Receive document upload via stream, validate bytes, persist DB record + original file, and index."""
+    settings = get_settings()
+    filename = file.filename or "uploaded_document"
+    resolved_ws = resolve_user_workspace(db, current_user.id, workspace_id or workspace_id_form)
+    doc_id = str(uuid4())
+    safe_name = sanitize_filename(filename)
+    target_path = STORAGE_ROOT / current_user.id / doc_id / safe_name
+
+    try:
+        file_size, sha256_hash = await stream_upload_file(
+            file=file,
+            target_path=target_path,
+            max_bytes=settings.MAX_UPLOAD_SIZE_BYTES,
+        )
+        validate_file_content(filename=filename, file_path=target_path, content_type=file.content_type)
+    except FileSizeLimitError as e:
+        delete_stored_file(str(target_path))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=e.message,
+        ) from e
+    except AppException as e:
+        delete_stored_file(str(target_path))
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=e.message) from e
+    except Exception as e:
+        delete_stored_file(str(target_path))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed receiving file '{filename}': {str(e)}",
+        ) from e
+
+    eff_chunk_size = chunk_size or settings.DEFAULT_CHUNK_SIZE
+    eff_chunk_overlap = chunk_overlap if chunk_overlap is not None else settings.DEFAULT_CHUNK_OVERLAP
+
+    doc_row = DocumentRecord(
+        id=doc_id,
+        owner_id=current_user.id,
+        workspace_id=resolved_ws,
+        filename=filename,
+        file_type=os.path.splitext(filename)[1].lstrip(".").lower() or "bin",
+        mime_type=file.content_type,
+        file_size_bytes=file_size,
+        sha256_hash=sha256_hash,
+        source="local",
+        storage_path=str(target_path),
+        chunking_strategy=strategy,
+        chunk_size=eff_chunk_size,
+        chunk_overlap=eff_chunk_overlap,
+        status="queued",
+        progress_pct=10,
+        chunk_count=0,
+        embedding_status="pending",
+    )
+    db.add(doc_row)
+    record_audit_event(
+        db,
+        action="document.upload",
+        resource_type="document",
+        user_id=current_user.id,
+        resource_id=doc_row.id,
+        details={"filename": filename, "workspace_id": resolved_ws, "size_bytes": file_size},
+    )
+    db.commit()
+
+    if async_process:
+        background_tasks.add_task(
+            process_document_lifecycle,
+            doc_id=doc_row.id,
+            file_bytes=None,
+            ingestion=ingestion,
+            embedder=embedder,
+            vector_store=vector_store,
+            bm25_index=bm25_index,
+            file_path=str(target_path),
+        )
+        return IngestionResponse(
+            document_id=doc_row.id,
+            filename=filename,
+            total_chunks=0,
+            total_characters=0,
+            duration_ms=0.0,
+            status="queued",
+        )
+
+    resp, err = process_document_lifecycle(
+        doc_id=doc_row.id,
+        file_bytes=None,
+        ingestion=ingestion,
+        embedder=embedder,
+        vector_store=vector_store,
+        bm25_index=bm25_index,
+        file_path=str(target_path),
+    )
+    if err or not resp:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=err or f"Failed processing document '{filename}'.",
+        )
+    return resp
+
+
+@router.get(
+    "/{document_id}/status",
+    response_model=DocumentStatusOut,
+    summary="Poll real processing status of a document",
+)
+async def get_document_status(
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DocumentStatusOut:
+    doc_row = (
+        db.query(DocumentRecord)
+        .filter(
+            DocumentRecord.id == document_id,
+            DocumentRecord.owner_id == current_user.id,
+            DocumentRecord.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if not doc_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    return DocumentStatusOut(
+        document_id=doc_row.id,
+        filename=doc_row.filename,
+        status=doc_row.status,
+        progress_pct=doc_row.progress_pct,
+        chunk_count=doc_row.chunk_count,
+        chunking_strategy=doc_row.chunking_strategy,
+        embedding_status=doc_row.embedding_status,
+        error_details=doc_row.error_details,
+        updated_at=doc_row.updated_at.isoformat(),
+    )
+
+
+def _get_owned_document_or_404(db: Session, document_id: str, owner_id: str) -> DocumentRecord:
+    doc_row = (
+        db.query(DocumentRecord)
+        .filter(
+            DocumentRecord.id == document_id,
+            DocumentRecord.owner_id == owner_id,
+            DocumentRecord.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if not doc_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    return doc_row
+
+
+@router.get(
+    "/{document_id}/content",
+    summary="Stream or download the original stored file for an owned document",
+)
+async def get_document_content(
+    document_id: str,
+    download: bool = Query(default=False, description="Force attachment download disposition"),
+    raw: bool = Query(default=False, description="Serve as raw octet-stream without filename disposition"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    doc_row = _get_owned_document_or_404(db, document_id, current_user.id)
+    resolved_path = resolve_safe_storage_path(doc_row.storage_path)
+    if raw:
+        return FileResponse(path=resolved_path, media_type="application/octet-stream")
+    media_type = guess_media_type(doc_row.filename, doc_row.mime_type)
+    return FileResponse(
+        path=resolved_path,
+        media_type=media_type,
+        filename=doc_row.filename,
+        content_disposition_type="attachment" if download else "inline",
+    )
+
+
+@router.get(
+    "/{document_id}/preview",
+    summary="Retrieve structured preview metadata or parsed content for an owned document",
+)
+async def get_document_preview(
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    doc_row = _get_owned_document_or_404(db, document_id, current_user.id)
+    resolved_path = resolve_safe_storage_path(doc_row.storage_path)
+    return await anyio.to_thread.run_sync(
+        lambda: build_document_preview(
+            document_id=doc_row.id,
+            filename=doc_row.filename,
+            storage_path=resolved_path,
+            file_size_bytes=doc_row.file_size_bytes,
+            mime_type=doc_row.mime_type,
+        )
+    )
+
+
+@router.post(
+    "/{document_id}/rechunk",
+    response_model=IngestionResponse,
+    summary="Re-chunk and re-index an existing workspace document using a different chunking strategy",
+)
+async def rechunk_document(
+    document_id: str,
+    background_tasks: BackgroundTasks,
+    strategy: ChunkingStrategy = Query(..., description="New chunking strategy to apply"),
+    chunk_size: Optional[int] = Query(default=None, ge=50, le=4000),
+    chunk_overlap: Optional[int] = Query(default=None, ge=0, le=1000),
+    async_process: bool = Query(default=True),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ingestion: IngestionPipeline = Depends(get_ingestion_pipeline),
+    embedder: FastEmbedBGEProvider = Depends(get_embedding_provider),
+    vector_store: QdrantVectorStore = Depends(get_vector_store),
+    bm25_index: BM25Index = Depends(get_bm25_index),
+) -> IngestionResponse:
+    doc_row = (
+        db.query(DocumentRecord)
+        .filter(
+            DocumentRecord.id == document_id,
+            DocumentRecord.owner_id == current_user.id,
+            DocumentRecord.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if not doc_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+
+    if not doc_row.storage_path or not os.path.exists(doc_row.storage_path):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Stored source file is unavailable for re-chunking. Please re-upload the document.",
+        )
+
+    doc_row.chunking_strategy = strategy
+    if chunk_size is not None:
+        doc_row.chunk_size = chunk_size
+    if chunk_overlap is not None:
+        doc_row.chunk_overlap = chunk_overlap
+    doc_row.status = "queued"
+    doc_row.progress_pct = 10
+    doc_row.chunk_count = 0
+    doc_row.embedding_status = "pending"
+    doc_row.error_details = None
+    record_audit_event(
+        db,
+        action="document.rechunk",
+        resource_type="document",
+        user_id=current_user.id,
+        resource_id=doc_row.id,
+        details={"strategy": strategy, "chunk_size": doc_row.chunk_size},
+    )
+    db.commit()
+
+    if async_process:
+        background_tasks.add_task(
+            process_document_lifecycle,
+            doc_id=doc_row.id,
+            file_bytes=None,
+            ingestion=ingestion,
+            embedder=embedder,
+            vector_store=vector_store,
+            bm25_index=bm25_index,
+            file_path=doc_row.storage_path,
+        )
+        return IngestionResponse(
+            document_id=doc_row.id,
+            filename=doc_row.filename,
+            total_chunks=0,
+            total_characters=0,
+            duration_ms=0.0,
+            status="queued",
+        )
+
+    resp, err = process_document_lifecycle(
+        doc_id=doc_row.id,
+        file_bytes=None,
+        ingestion=ingestion,
+        embedder=embedder,
+        vector_store=vector_store,
+        bm25_index=bm25_index,
+        file_path=doc_row.storage_path,
+    )
+    if err or not resp:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=err or f"Failed re-chunking document '{doc_row.filename}'.",
+        )
+    return resp
+
+
+@router.post(
+    "/{document_id}/retry",
+    response_model=IngestionResponse,
+    summary="Safely retry failed or stale document indexing without duplicate chunks",
+)
+async def retry_document_ingestion(
+    document_id: str,
+    background_tasks: BackgroundTasks,
+    async_process: bool = Query(default=False),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ingestion: IngestionPipeline = Depends(get_ingestion_pipeline),
+    embedder: FastEmbedBGEProvider = Depends(get_embedding_provider),
+    vector_store: QdrantVectorStore = Depends(get_vector_store),
+    bm25_index: BM25Index = Depends(get_bm25_index),
+) -> IngestionResponse:
+    doc_row = (
+        db.query(DocumentRecord)
+        .filter(
+            DocumentRecord.id == document_id,
+            DocumentRecord.owner_id == current_user.id,
+            DocumentRecord.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if not doc_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+
+    doc_row.status = "queued"
+    doc_row.progress_pct = 10
+    doc_row.error_details = None
+    db.commit()
+
+    if async_process:
+        background_tasks.add_task(
+            process_document_lifecycle,
+            doc_id=doc_row.id,
+            file_bytes=None,
+            ingestion=ingestion,
+            embedder=embedder,
+            vector_store=vector_store,
+            bm25_index=bm25_index,
+        )
+        return IngestionResponse(
+            document_id=doc_row.id,
+            filename=doc_row.filename,
+            total_chunks=0,
+            total_characters=0,
+            duration_ms=0.0,
+            status="queued",
+        )
+
+    resp, err = process_document_lifecycle(
+        doc_id=doc_row.id,
+        file_bytes=None,
+        ingestion=ingestion,
+        embedder=embedder,
+        vector_store=vector_store,
+        bm25_index=bm25_index,
+    )
+    if err or not resp:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=err or "Retry failed.")
+    return resp
+
+
+@router.delete(
+    "/{document_id}",
+    status_code=status.HTTP_200_OK,
+    summary="Delete document record, vectors, BM25 chunks, and stored file",
+)
+async def delete_document(
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    vector_store: QdrantVectorStore = Depends(get_vector_store),
+    bm25_index: BM25Index = Depends(get_bm25_index),
+) -> Dict[str, Any]:
+    doc_row = (
+        db.query(DocumentRecord)
+        .filter(
+            DocumentRecord.id == document_id,
+            DocumentRecord.owner_id == current_user.id,
+            DocumentRecord.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if not doc_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+
+    doc_row.status = "deleting"
+    db.commit()
+
+    try:
+        purge_document_vectors_and_chunks(
+            db=db,
+            doc_id=doc_row.id,
+            owner_id=current_user.id,
+            vector_store=vector_store,
+            bm25_index=bm25_index,
+        )
+        delete_stored_file(doc_row.storage_path)
+    except Exception as exc:
+        doc_row.status = "failed"
+        doc_row.error_details = f"Deletion failed: {str(exc)}"
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to purge document vectors cleanly: {str(exc)}",
+        ) from exc
+
+    doc_row.is_deleted = True
+    doc_row.status = "deleted"
+    record_audit_event(
+        db,
+        action="document.delete",
+        resource_type="document",
+        user_id=current_user.id,
+        resource_id=doc_row.id,
+        details={"filename": doc_row.filename},
+    )
+    db.commit()
+    return {"status": "deleted", "document_id": document_id}
+
+
+@router.post(
+    "/benchmark",
+    response_model=BenchmarkReport,
+    summary="Benchmark all 4 chunking strategies on an uploaded document",
+)
+async def benchmark_chunking(
+    file: UploadFile = File(..., description="Document to benchmark"),
+    test_query: Optional[str] = Query(
+        default=None,
+        description="Optional query to test retrieval score differences across chunkers",
+    ),
+    chunk_size: int = Query(default=500, ge=50, le=4000),
+    chunk_overlap: int = Query(default=50, ge=0, le=1000),
+    current_user: User = Depends(get_current_user),
+    ingestion: IngestionPipeline = Depends(get_ingestion_pipeline),
+) -> BenchmarkReport:
+    """Run all 4 strategies (Fixed, Recursive, Semantic, Agentic) and return a comparison report."""
+    filename = file.filename or "benchmark_doc"
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty.",
+        )
+
+    try:
+        document, page_texts = ingestion.process_file(
+            file_bytes=file_bytes,
+            filename=filename,
+            content_type=file.content_type,
+        )
+        report = ChunkingBenchmark.run_full_benchmark(
+            document=document,
+            page_texts=page_texts,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            test_query=test_query,
+        )
+        return report
+    except AppException as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=e.message) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Benchmark execution failed: {str(e)}",
+        ) from e
+
+
+@router.get("/stats", response_model=Dict[str, Any], summary="Get tenant & global index statistics")
+async def get_document_stats(
+    workspace_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    vector_store: QdrantVectorStore = Depends(get_vector_store),
+    bm25_index: BM25Index = Depends(get_bm25_index),
+) -> Dict[str, Any]:
+    """Return persisted document/chunk stats scoped for the authenticated user plus vector store count."""
+    query = db.query(DocumentRecord).filter(
+        DocumentRecord.owner_id == current_user.id,
+        DocumentRecord.is_deleted.is_(False),
+    )
+    if workspace_id:
+        query = query.filter(DocumentRecord.workspace_id == workspace_id)
+    user_docs = query.all()
+    user_chunks = sum(d.chunk_count for d in user_docs)
+    completed_docs = sum(1 for d in user_docs if d.status == "completed")
+
+    dense_count = vector_store.count()
+    return {
+        "collection_name": vector_store.collection_name,
+        "user_documents": len(user_docs),
+        "user_completed_documents": completed_docs,
+        "user_indexed_chunks": user_chunks,
+        "total_indexed_chunks": dense_count,
+        "total_dense_vectors": dense_count,
+        "total_bm25_chunks": bm25_index.count(),
+    }

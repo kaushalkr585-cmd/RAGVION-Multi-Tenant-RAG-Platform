@@ -1,0 +1,10 @@
+-r requirements.txt
+
+# Tests and quality tooling; excluded from the production Docker image.
+bandit>=1.8,<2
+pip-audit>=2.9,<3
+pytest==9.1.1
+pytest-asyncio==1.4.0
+pytest-cov>=6,<8
+reportlab==5.0.1
+ruff>=0.12,<1

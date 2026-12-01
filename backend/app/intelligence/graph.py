@@ -1,0 +1,748 @@
+"""LangGraph RAG Workflow Orchestrator with Citations and Guardrails.
+
+Constructs an observable, stateful Directed Acyclic Graph (DAG) with conditional
+guardrail routing:
+START -> input_guard -> (refuse | query_intelligence) -> retrieval -> relevance_gate
+-> (unsupported_refusal | generation -> output_guard) -> END
+"""
+
+import asyncio
+from typing import Any, Dict, List, Optional, TypedDict
+import anyio
+from langgraph.graph import END, START, StateGraph
+
+from app.core.logging import get_logger
+from app.generation.groq_client import GroqLLMClient
+from app.guardrails.input_guard import InputGuardrail
+from app.guardrails.output_guard import OutputGuardrail
+from app.guardrails.relevance import (
+    RelevanceGate,
+    UNSUPPORTED_REFUSAL_MESSAGE,
+    is_document_overview_query,
+)
+from app.intelligence.memory import ConversationMemoryManager
+from app.intelligence.multi_retrieval import MultiQueryRetriever
+from app.intelligence.query_transform import QueryTransformer
+from app.intelligence.router import QueryRouter, RouteDecision
+from app.observability.langfuse import LangfuseObservabilityService
+from app.generation.prompt_templates import build_selected_context_query
+from app.retrieval.hybrid import HybridRetriever
+from app.schemas.chat import ChatMessage, RetrievedChunk
+from app.schemas.guardrails import CitationItem, GuardrailReport
+
+logger = get_logger(__name__)
+
+
+class RAGGraphState(TypedDict):
+    """Explicit shared state schema passed across LangGraph nodes."""
+
+    # Initial Inputs
+    query: str
+    selected_context: Optional[str]
+    conversation_id: str
+    history: List[ChatMessage]
+    strategy: str
+    query_mode: str
+    top_k: int
+    document_id: Optional[str]
+    workspace_id: Optional[str]
+    user_id: str
+    score_threshold: Optional[float]
+    enable_guardrails: bool
+
+    # Input Guardrail State
+    input_safe: bool
+    sanitized_query: str
+    blocked_reason: Optional[str]
+    violations: List[str]
+
+    # Query Transformation Intermediates
+    transformed_query: str
+    sub_queries: List[str]
+    hypothetical_doc: Optional[str]
+    step_back_query: Optional[str]
+
+    # Retrieved & Gated Context
+    retrieved_chunks: List[RetrievedChunk]
+    unsupported_question: bool
+    unsupported_reason: Optional[str]
+
+    # Outputs & Verification
+    answer: str
+    citations: List[CitationItem]
+    guardrail_report: Optional[GuardrailReport]
+    suggested_follow_ups: List[str]
+    execution_trace: List[str]
+    trace_id: Optional[str]
+
+    # Query Routing State
+    has_user_documents: bool
+    cached_last_mode: Optional[str]
+    conversation_mode: str
+    skip_retrieval: bool
+    explicit_doc_intent: bool
+    allow_general_fallback: bool
+    force_rag: bool
+    skip_follow_up_generation: bool
+    generation_llm: Optional[Any]
+
+
+class RAGWorkflowOrchestrator:
+    """Encapsulates LangGraph graph definition, guardrail routing, and execution."""
+
+    def __init__(
+        self,
+        retriever: HybridRetriever,
+        llm: GroqLLMClient,
+        transformer: Optional[QueryTransformer] = None,
+        memory: Optional[ConversationMemoryManager] = None,
+        input_guard: Optional[InputGuardrail] = None,
+        relevance_gate: Optional[RelevanceGate] = None,
+        output_guard: Optional[OutputGuardrail] = None,
+        observability: Optional[LangfuseObservabilityService] = None,
+        router: Optional[QueryRouter] = None,
+    ) -> None:
+        """Initialize workflow orchestrator with domain and guardrail services."""
+        self.retriever = retriever
+        self.llm = llm
+        self.transformer = transformer or QueryTransformer(llm_client=llm)
+        self.memory = memory or ConversationMemoryManager()
+        self.multi_retriever = MultiQueryRetriever(hybrid_retriever=retriever)
+        self.input_guard = input_guard or InputGuardrail()
+        self.relevance_gate = relevance_gate or RelevanceGate()
+        self.output_guard = output_guard or OutputGuardrail()
+        self.observability = observability or LangfuseObservabilityService()
+        self.router = router or QueryRouter()
+        self.graph = self._build_graph()
+
+    def _build_graph(self):
+        """Construct and compile the LangGraph StateGraph with conditional guardrail routing."""
+        builder = StateGraph(RAGGraphState)
+
+        # Register nodes
+        builder.add_node("input_guard", self._node_input_guard)
+        builder.add_node("guardrail_refusal", self._node_guardrail_refusal)
+        builder.add_node("query_router", self._node_query_router)
+        builder.add_node("general_generation", self._node_general_generation)
+        builder.add_node("query_intelligence", self._node_query_intelligence)
+        builder.add_node("retrieval", self._node_retrieval)
+        builder.add_node("relevance_gate", self._node_relevance_gate)
+        builder.add_node("unsupported_refusal", self._node_unsupported_refusal)
+        builder.add_node("generation", self._node_generation)
+        builder.add_node("output_guard", self._node_output_guard)
+
+        # Wire entry and conditional edges
+        builder.add_edge(START, "input_guard")
+        builder.add_conditional_edges(
+            "input_guard",
+            self._route_after_input_guard,
+            {
+                "blocked": "guardrail_refusal",
+                "proceed": "query_router",
+            },
+        )
+        builder.add_edge("guardrail_refusal", END)
+
+        builder.add_conditional_edges(
+            "query_router",
+            self._route_after_query_router,
+            {
+                "general_chat": "general_generation",
+                "rag": "query_intelligence",
+            },
+        )
+        builder.add_edge("general_generation", END)
+
+        builder.add_edge("query_intelligence", "retrieval")
+        builder.add_edge("retrieval", "relevance_gate")
+        builder.add_conditional_edges(
+            "relevance_gate",
+            self._route_after_relevance_gate,
+            {
+                "unsupported": "unsupported_refusal",
+                "general_fallback": "general_generation",
+                "supported": "generation",
+            },
+        )
+        builder.add_edge("unsupported_refusal", END)
+
+        builder.add_edge("generation", "output_guard")
+        builder.add_edge("output_guard", END)
+
+        return builder.compile()
+
+    @staticmethod
+    def _route_after_input_guard(state: RAGGraphState) -> str:
+        return "proceed" if state.get("input_safe", True) else "blocked"
+
+    @staticmethod
+    def _route_after_query_router(state: RAGGraphState) -> str:
+        return "general_chat" if state.get("skip_retrieval", False) else "rag"
+
+    @staticmethod
+    def _route_after_relevance_gate(state: RAGGraphState) -> str:
+        if state.get("unsupported_question", False):
+            if state.get("allow_general_fallback", False):
+                return "general_fallback"
+            return "unsupported"
+        return "supported"
+
+    async def _node_input_guard(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Validate input length, prompt injection signatures, and restricted topics."""
+        query = state["query"]
+        trace = list(state.get("execution_trace", []))
+        tid = state.get("trace_id")
+
+        if not state.get("enable_guardrails", True):
+            trace.append("input_guard:bypassed")
+            return {
+                "input_safe": True,
+                "sanitized_query": query.strip(),
+                "blocked_reason": None,
+                "violations": [],
+                "execution_trace": trace,
+            }
+
+        if tid:
+            with self.observability.span(tid, "input_guard"):
+                res = self.input_guard.validate(query)
+        else:
+            res = self.input_guard.validate(query)
+
+        trace.append(f"input_guard:{'pass' if res.is_safe else 'blocked'}")
+        return {
+            "input_safe": res.is_safe,
+            "sanitized_query": res.sanitized_query,
+            "blocked_reason": res.blocked_reason,
+            "violations": res.violations,
+            "execution_trace": trace,
+        }
+
+    async def _node_guardrail_refusal(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Return safe refusal immediately when input guardrail rejects the query."""
+        trace = list(state.get("execution_trace", []))
+        trace.append("guardrail_refusal")
+        reason = state.get("blocked_reason") or "Request violated safety policy."
+        report = GuardrailReport(
+            input_safe=False,
+            unsupported_question=False,
+            is_grounded=False,
+            hallucination_risk="low",
+            grounding_score=1.0,
+            violations=state.get("violations", []),
+            warnings=[reason],
+            tenant_user_id=state.get("user_id", "default"),
+        )
+        return {
+            "answer": f"I cannot process this request: {reason}",
+            "retrieved_chunks": [],
+            "citations": [],
+            "guardrail_report": report,
+            "suggested_follow_ups": [],
+            "execution_trace": trace,
+        }
+
+    async def _node_query_router(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Classify user intent between general conversational AI and grounded RAG."""
+        query = state.get("sanitized_query") or state["query"]
+        history = state.get("history", [])
+        conv_id = state.get("conversation_id", "default")
+        last_mode = state.get("cached_last_mode") or self.memory.get_last_mode(conv_id)
+        tid = state.get("trace_id")
+
+        if state.get("force_rag", False):
+            if tid:
+                with self.observability.span(
+                    tid, "query_router", metadata={"forced": "evaluation"}
+                ):
+                    decision = RouteDecision(
+                        mode="rag",
+                        reason="evaluation_forced_document_retrieval",
+                        skip_retrieval=False,
+                        explicit_doc_intent=True,
+                        allow_general_fallback=False,
+                        intent_category="document",
+                        confidence=1.0,
+                    )
+            else:
+                decision = RouteDecision(
+                    mode="rag",
+                    reason="evaluation_forced_document_retrieval",
+                    skip_retrieval=False,
+                    explicit_doc_intent=True,
+                    allow_general_fallback=False,
+                    intent_category="document",
+                    confidence=1.0,
+                )
+        elif tid:
+            with self.observability.span(tid, "query_router"):
+                decision = self.router.classify(
+                    query=query,
+                    history=history,
+                    has_user_documents=bool(state.get("has_user_documents", False)),
+                    cached_last_mode=last_mode,  # type: ignore[arg-type]
+                    is_llm_live=self.llm.is_live,
+                )
+        else:
+            decision = self.router.classify(
+                query=query,
+                history=history,
+                has_user_documents=bool(state.get("has_user_documents", False)),
+                cached_last_mode=last_mode,  # type: ignore[arg-type]
+                is_llm_live=self.llm.is_live,
+            )
+
+        trace = list(state.get("execution_trace", []))
+        trace.append(f"route:{decision.mode}:{decision.reason}")
+        return {
+            "conversation_mode": decision.mode,
+            "skip_retrieval": decision.skip_retrieval,
+            "explicit_doc_intent": decision.explicit_doc_intent,
+            "allow_general_fallback": decision.allow_general_fallback,
+            "execution_trace": trace,
+        }
+
+    async def _node_general_generation(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Generate natural multi-turn conversational response directly via Groq without RAG constraints."""
+        query = state.get("sanitized_query") or state["query"]
+        history = state.get("history", [])
+        conv_id = state.get("conversation_id", "default")
+        tid = state.get("trace_id")
+        trace = list(state.get("execution_trace", []))
+        trace.append("generation:general_chat")
+        generation_llm = state.get("generation_llm") or self.llm
+        generation_query = build_selected_context_query(
+            query, state.get("selected_context")
+        )
+
+        if tid:
+            with self.observability.span(tid, "general_generation"):
+                answer = await generation_llm.generate_general(
+                    query=generation_query, history=history
+                )
+        else:
+            answer = await generation_llm.generate_general(
+                query=generation_query, history=history
+            )
+
+        self.memory.add_turn(
+            conversation_id=conv_id, user_message=query, assistant_message=answer
+        )
+        self.memory.set_last_mode(conv_id, "general_chat")
+
+        report = GuardrailReport(
+            input_safe=state.get("input_safe", True),
+            unsupported_question=False,
+            is_grounded=True,
+            hallucination_risk="low",
+            grounding_score=1.0,
+            violations=state.get("violations", []),
+            warnings=["mode:general_chat"],
+            tenant_user_id=state.get("user_id", "default"),
+        )
+        return {
+            "answer": answer,
+            "conversation_mode": "general_chat",
+            "retrieved_chunks": [],
+            "citations": [],
+            "guardrail_report": report,
+            "suggested_follow_ups": [],
+            "execution_trace": trace,
+        }
+
+    async def _node_query_intelligence(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Apply the selected query transformation technique on the sanitized query."""
+        query = state.get("sanitized_query") or state["query"]
+        history = state.get("history", [])
+        mode = state.get("query_mode", "rewrite")
+        tid = state.get("trace_id")
+
+        trace = list(state.get("execution_trace", []))
+        trace.append(f"query_intelligence:{mode}")
+
+        transformed_query = query
+        sub_queries: List[str] = []
+        hypothetical_doc: Optional[str] = None
+        step_back_query: Optional[str] = None
+
+        async def _run_transform():
+            nonlocal transformed_query, sub_queries, hypothetical_doc, step_back_query
+            if mode == "direct":
+                transformed_query = query
+            elif mode == "rewrite":
+                transformed_query = await self.transformer.rewrite_query(
+                    query=query, history=history
+                )
+            elif mode == "decompose":
+                sub_queries = await self.transformer.decompose_query(query=query)
+            elif mode == "hyde":
+                hypothetical_doc = await self.transformer.generate_hyde(query=query)
+            elif mode == "step_back":
+                step_back_query = await self.transformer.generate_step_back_query(
+                    query=query
+                )
+            elif mode == "multi_query":
+                sub_queries = await self.transformer.generate_multi_queries(
+                    query=query, count=3
+                )
+
+        if tid:
+            with self.observability.span(tid, f"query_transform:{mode}"):
+                await _run_transform()
+        else:
+            await _run_transform()
+
+        return {
+            "transformed_query": transformed_query,
+            "sub_queries": sub_queries,
+            "hypothetical_doc": hypothetical_doc,
+            "step_back_query": step_back_query,
+            "execution_trace": trace,
+        }
+
+    async def _node_retrieval(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Execute tenant-isolated retrieval matching the transformed query."""
+        mode = state.get("query_mode", "rewrite")
+        strategy = state.get("strategy", "hybrid")
+        top_k = state.get("top_k", 4)
+        doc_id = state.get("document_id")
+        ws_id = state.get("workspace_id")
+        user_id = state.get("user_id", "default")
+        threshold = state.get("score_threshold")
+        tid = state.get("trace_id")
+
+        trace = list(state.get("execution_trace", []))
+        trace.append(f"retrieval:{strategy}:user={user_id}")
+
+        retrieved_chunks: List[RetrievedChunk] = []
+
+        async def _do_search() -> List[RetrievedChunk]:
+            if mode in ("decompose", "multi_query") and state.get("sub_queries"):
+                return await self.multi_retriever.execute_multi_search(
+                    queries=state["sub_queries"],
+                    top_k=top_k,
+                    strategy=strategy,
+                    document_id=doc_id,
+                    user_id=user_id,
+                    workspace_id=ws_id,
+                    score_threshold=threshold,
+                )
+            elif mode == "hyde" and state.get("hypothetical_doc"):
+                return await self.multi_retriever.execute_multi_search(
+                    queries=[
+                        state.get("sanitized_query") or state["query"],
+                        state["hypothetical_doc"],
+                    ],
+                    top_k=top_k,
+                    strategy=strategy,
+                    document_id=doc_id,
+                    user_id=user_id,
+                    workspace_id=ws_id,
+                    score_threshold=threshold,
+                )
+            elif mode == "step_back" and state.get("step_back_query"):
+                return await self.multi_retriever.execute_multi_search(
+                    queries=[
+                        state.get("sanitized_query") or state["query"],
+                        state["step_back_query"],
+                    ],
+                    top_k=top_k,
+                    strategy=strategy,
+                    document_id=doc_id,
+                    user_id=user_id,
+                    workspace_id=ws_id,
+                    score_threshold=threshold,
+                )
+            else:
+                active_q = (
+                    state.get("transformed_query")
+                    or state.get("sanitized_query")
+                    or state["query"]
+                )
+                eff_k = max(top_k, 8) if is_document_overview_query(active_q) else top_k
+
+                def record_retrieval_stage(**stage: Any) -> None:
+                    if tid:
+                        self.observability.record_span(
+                            trace_id=tid,
+                            name=stage["name"],
+                            start_time=stage["start_time"],
+                            end_time=stage["end_time"],
+                            duration_ms=stage["duration_ms"],
+                            metadata=stage.get("metadata"),
+                            status=stage.get("status", "completed"),
+                            status_message=stage.get("status_message"),
+                        )
+
+                def search_with_stage_metrics() -> List[RetrievedChunk]:
+                    return self.retriever.search_with_metrics(
+                        query=active_q,
+                        top_k=eff_k,
+                        strategy=strategy,
+                        document_id=doc_id,
+                        user_id=user_id,
+                        workspace_id=ws_id,
+                        score_threshold=threshold,
+                        stage_callback=record_retrieval_stage,
+                    ).results
+
+                return await anyio.to_thread.run_sync(search_with_stage_metrics)
+
+        if tid:
+            with self.observability.span(tid, f"retrieval:{strategy}"):
+                retrieved_chunks = await _do_search()
+        else:
+            retrieved_chunks = await _do_search()
+
+        return {
+            "retrieved_chunks": retrieved_chunks,
+            "execution_trace": trace,
+        }
+
+    async def _node_relevance_gate(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Enforce relevance score thresholds and detect unsupported questions."""
+        trace = list(state.get("execution_trace", []))
+        chunks = state.get("retrieved_chunks", [])
+        tid = state.get("trace_id")
+
+        if not state.get("enable_guardrails", True):
+            trace.append("relevance_gate:bypassed")
+            return {
+                "retrieved_chunks": chunks,
+                "unsupported_question": False,
+                "unsupported_reason": None,
+                "execution_trace": trace,
+            }
+
+        query_for_check = (
+            state.get("transformed_query")
+            or state.get("sanitized_query")
+            or state["query"]
+        )
+        if tid:
+            with self.observability.span(tid, "relevance_gate"):
+                surviving, is_supported, reason = self.relevance_gate.filter_and_assess(
+                    query=query_for_check,
+                    chunks=chunks,
+                    score_threshold=state.get("score_threshold"),
+                )
+        else:
+            surviving, is_supported, reason = self.relevance_gate.filter_and_assess(
+                query=query_for_check,
+                chunks=chunks,
+                score_threshold=state.get("score_threshold"),
+            )
+
+        trace.append(f"relevance_gate:{'supported' if is_supported else 'unsupported'}")
+        return {
+            "retrieved_chunks": surviving,
+            "unsupported_question": not is_supported,
+            "unsupported_reason": reason,
+            "execution_trace": trace,
+        }
+
+    async def _node_unsupported_refusal(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Handle unsupported document queries conversationally in live mode or strictly in offline testing."""
+        query = state.get("sanitized_query") or state["query"]
+        conv_id = state.get("conversation_id", "default")
+        tid = state.get("trace_id")
+        trace = list(state.get("execution_trace", []))
+        trace.append("unsupported_refusal")
+        reason = state.get("unsupported_reason") or "Insufficient relevant context."
+
+        generation_llm = state.get("generation_llm") or self.llm
+        generation_query = build_selected_context_query(
+            query, state.get("selected_context")
+        )
+        if generation_llm.is_live:
+            if state.get("has_user_documents", False):
+                if tid:
+                    with self.observability.span(tid, "conversational_gap"):
+                        answer = await generation_llm.generate_conversational_gap(
+                            query=generation_query,
+                            history=state.get("history", []),
+                        )
+                else:
+                    answer = await generation_llm.generate_conversational_gap(
+                        query=generation_query,
+                        history=state.get("history", []),
+                    )
+                self.memory.add_turn(conv_id, query, answer)
+                self.memory.set_last_mode(conv_id, "general_chat")
+            else:
+                answer = (
+                    "It looks like there aren't any documents uploaded in this workspace yet. "
+                    "You can upload or select a file in the Documents tab, or let me know if you'd like to explore this topic from general knowledge."
+                )
+        else:
+            answer = UNSUPPORTED_REFUSAL_MESSAGE
+
+        report = GuardrailReport(
+            input_safe=True,
+            unsupported_question=True,
+            is_grounded=False,
+            hallucination_risk="low",
+            grounding_score=1.0,
+            violations=[],
+            warnings=[reason],
+            tenant_user_id=state.get("user_id", "default"),
+        )
+        return {
+            "answer": answer,
+            "citations": [],
+            "guardrail_report": report,
+            "suggested_follow_ups": [],
+            "execution_trace": trace,
+        }
+
+    async def _node_generation(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Synthesize final grounded response and suggest follow-up questions."""
+        query = state.get("sanitized_query") or state["query"]
+        chunks = state.get("retrieved_chunks", [])
+        conv_id = state.get("conversation_id", "default")
+        tid = state.get("trace_id")
+        trace = list(state.get("execution_trace", []))
+        trace.append("generation:grounded_synthesis")
+        generation_llm = state.get("generation_llm") or self.llm
+        generation_query = build_selected_context_query(
+            query, state.get("selected_context")
+        )
+
+        if tid:
+            with self.observability.span(tid, "grounded_generation"):
+                answer = await generation_llm.generate(
+                    query=generation_query,
+                    context_chunks=chunks,
+                    history=state.get("history", []),
+                )
+        else:
+            answer = await generation_llm.generate(
+                query=generation_query,
+                context_chunks=chunks,
+                history=state.get("history", []),
+            )
+
+        follow_ups = []
+        if not state.get("skip_follow_up_generation", False):
+            follow_ups = await self.memory.suggest_follow_ups(
+                query=query,
+                answer=answer,
+                context_chunks=chunks,
+                llm_client=generation_llm,
+            )
+
+        self.memory.add_turn(
+            conversation_id=conv_id,
+            user_message=query,
+            assistant_message=answer,
+        )
+        self.memory.set_last_mode(conv_id, "rag")
+
+        return {
+            "answer": answer,
+            "conversation_mode": "rag",
+            "suggested_follow_ups": follow_ups,
+            "execution_trace": trace,
+        }
+
+    async def _node_output_guard(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Extract clickable citations, verify citation validity, and score hallucination risk."""
+        answer = state.get("answer", "")
+        chunks = state.get("retrieved_chunks", [])
+        trace = list(state.get("execution_trace", []))
+        tid = state.get("trace_id")
+
+        if tid:
+            with self.observability.span(tid, "output_guard"):
+                output_val, citations = self.output_guard.validate(
+                    answer=answer, chunks=chunks
+                )
+        else:
+            output_val, citations = self.output_guard.validate(
+                answer=answer, chunks=chunks
+            )
+
+        trace.append(f"output_guard:risk={output_val.hallucination_risk}")
+
+        report = GuardrailReport(
+            input_safe=state.get("input_safe", True),
+            unsupported_question=False,
+            is_grounded=output_val.is_grounded,
+            hallucination_risk=output_val.hallucination_risk,
+            grounding_score=output_val.grounding_score,
+            violations=state.get("violations", []),
+            warnings=output_val.warnings,
+            tenant_user_id=state.get("user_id", "default"),
+        )
+
+        return {
+            "citations": citations,
+            "guardrail_report": report,
+            "execution_trace": trace,
+        }
+
+    async def ainvoke(self, input_state: Dict[str, Any]) -> RAGGraphState:
+        """Run the compiled LangGraph workflow asynchronously to completion with root trace."""
+        conv_id = input_state.get("conversation_id", "default")
+        if not input_state.get("history"):
+            input_state["history"] = self.memory.get_history(conv_id)
+
+        input_state.setdefault("execution_trace", [])
+        input_state.setdefault("user_id", "default")
+        input_state.setdefault("enable_guardrails", True)
+        input_state.setdefault("has_user_documents", False)
+        input_state.setdefault("conversation_mode", "rag")
+        input_state.setdefault("force_rag", False)
+        input_state.setdefault("skip_follow_up_generation", False)
+        input_state.setdefault("generation_llm", None)
+        trace_model = getattr(
+            input_state.get("generation_llm") or self.llm, "model", self.llm.model
+        )
+
+        # Initialize root Langfuse trace
+        tid = input_state.get("trace_id")
+        trace_record = self.observability.create_trace(
+            name="rag_langgraph_pipeline",
+            session_id=conv_id,
+            user_id=input_state["user_id"],
+            tags=["langgraph", "rag", input_state.get("strategy", "hybrid")],
+            metadata={
+                "strategy": input_state.get("strategy", "hybrid"),
+                "query_mode": input_state.get("query_mode", "rewrite"),
+                "top_k": input_state.get("top_k", 4),
+                "force_rag": input_state.get("force_rag", False),
+                "model": trace_model,
+            },
+            trace_id=tid,
+        )
+        input_state["trace_id"] = trace_record.trace_id
+
+        try:
+            final_state = await self.graph.ainvoke(input_state)
+        except asyncio.CancelledError:
+            self.observability.finalize_trace(
+                trace_id=trace_record.trace_id,
+                prompt_text=input_state.get("query", ""),
+                model=trace_model,
+                status="cancelled",
+            )
+            raise
+        except Exception:
+            self.observability.finalize_trace(
+                trace_id=trace_record.trace_id,
+                prompt_text=input_state.get("query", ""),
+                model=trace_model,
+                status="failed",
+            )
+            raise
+
+        # Finalize root trace with token accounting
+        self.observability.finalize_trace(
+            trace_id=trace_record.trace_id,
+            prompt_text=input_state.get("query", ""),
+            output_text=final_state.get("answer", ""),
+            model=trace_model,
+        )
+
+        final_state["trace_id"] = trace_record.trace_id
+        return final_state

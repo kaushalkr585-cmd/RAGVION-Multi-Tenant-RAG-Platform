@@ -1,0 +1,1304 @@
+import {
+  AuthUser,
+  BenchmarkRunResponse,
+  ChatResponse,
+  ChunkingStrategy,
+  DocumentPreviewResponse,
+  DriveTestReport,
+  EvaluationDataset,
+  EvaluationRunSummary,
+  EvaluationHistoryStats,
+  EvaluationSample,
+  ExperimentReport,
+  GoogleDriveConnectorStatus,
+  GoogleDriveFile,
+  GoogleDriveListResponse,
+  GoogleDrivePickerConfig,
+  ManagedDocument,
+  ObservabilityStats,
+  QueryMode,
+  RagvionPreferences,
+  RetrievalStrategy,
+  TraceRecord,
+  UserAccountState,
+  WorkspaceItem,
+} from "./types";
+
+export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1";
+
+const ACCESS_KEY = "ragvion_access_token";
+const REFRESH_KEY = "ragvion_refresh_token";
+
+export function getStoredTokens(): { accessToken: string | null; refreshToken: string | null } {
+  if (typeof window === "undefined") return { accessToken: null, refreshToken: null };
+  return {
+    accessToken: window.sessionStorage.getItem(ACCESS_KEY),
+    refreshToken: window.localStorage.getItem(REFRESH_KEY),
+  };
+}
+
+export function setStoredTokens(accessToken?: string | null, refreshToken?: string | null): void {
+  if (typeof window === "undefined") return;
+  if (accessToken) window.sessionStorage.setItem(ACCESS_KEY, accessToken);
+  else if (accessToken === null) window.sessionStorage.removeItem(ACCESS_KEY);
+
+  if (refreshToken) window.localStorage.setItem(REFRESH_KEY, refreshToken);
+  else if (refreshToken === null) window.localStorage.removeItem(REFRESH_KEY);
+}
+
+export function clearStoredTokens(): void {
+  if (typeof window === "undefined") return;
+  window.sessionStorage.removeItem(ACCESS_KEY);
+  window.localStorage.removeItem(REFRESH_KEY);
+}
+
+function normalizeConnectionError(err: unknown): Error {
+  if (err instanceof DOMException && err.name === "AbortError") {
+    return err as unknown as Error;
+  }
+  if (err instanceof Error && err.name === "AbortError") {
+    return err;
+  }
+  const msg = err instanceof Error ? err.message : String(err || "");
+  if (
+    err instanceof TypeError ||
+    /failed to fetch|networkerror|err_connection_refused|load failed/i.test(msg)
+  ) {
+    return new Error(
+      `Cannot connect to Ragvion backend at ${API_BASE}. Make sure the FastAPI server is running on port 8001.`
+    );
+  }
+  return err instanceof Error ? err : new Error(msg || "Unexpected network error");
+}
+
+function linkAbortSignals(
+  externalSignal?: AbortSignal,
+  timeoutMs = 25000
+): { signal: AbortSignal; cleanup: () => void; didTimeout: () => boolean } {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    },
+  };
+}
+
+async function apiFetch(
+  path: string,
+  init: RequestInit = {},
+  retry = true,
+  timeoutMs = 30000
+): Promise<Response> {
+  const { accessToken } = getStoredTokens();
+  const headers = new Headers(init.headers || {});
+  if (accessToken && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${accessToken}`);
+  }
+
+  const { signal, cleanup, didTimeout } = linkAbortSignals(
+    init.signal ?? undefined,
+    timeoutMs
+  );
+
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers,
+      signal,
+      credentials: "include",
+    });
+  } catch (err) {
+    cleanup();
+    if (didTimeout()) {
+      throw new Error(`Request to ${path} timed out after ${Math.round(timeoutMs / 1000)}s.`);
+    }
+    throw normalizeConnectionError(err);
+  }
+  cleanup();
+
+  if (res.status === 401 && retry && !path.startsWith("/auth/")) {
+    const { refreshToken } = getStoredTokens();
+    const refreshRes = await fetch(`${API_BASE}/auth/refresh`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify(refreshToken ? { refresh_token: refreshToken } : {}),
+    }).catch(() => null);
+    if (refreshRes && refreshRes.ok) {
+      const data = await refreshRes.json();
+      setStoredTokens(data.access_token, data.refresh_token);
+      return apiFetch(path, init, false, timeoutMs);
+    }
+    clearStoredTokens();
+  }
+  return res;
+}
+
+async function parseJsonOrThrow<T>(res: Response, fallbackMsg: string): Promise<T> {
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    const detail = typeof err.detail === "string" ? err.detail : err.message;
+    throw new Error(detail || fallbackMsg);
+  }
+  return res.json();
+}
+
+export interface StreamHandlers {
+  onStatus?: (payload: { stage: string; message: string; request_id?: string }) => void;
+  onToken: (delta: string) => void;
+  onSources: (payload: { strategy?: string; sources?: any[]; citations?: any[] }) => void;
+  onMetadata: (payload: any) => void;
+  onDone: () => void;
+  onError: (err: string) => void;
+}
+
+// ---------- Authentication API ----------
+
+export interface AuthTokenResponse {
+  access_token: string;
+  refresh_token: string;
+  user: AuthUser;
+  verification_token_preview?: string | null;
+  redirect_to?: string | null;
+}
+
+export async function authRegister(params: {
+  name: string;
+  email: string;
+  password: string;
+}): Promise<AuthTokenResponse> {
+  const res = await apiFetch("/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonOrThrow<AuthTokenResponse>(res, "Registration failed");
+  setStoredTokens(data.access_token, data.refresh_token);
+  return data;
+}
+
+export async function authLogin(params: { email: string; password: string }): Promise<AuthTokenResponse> {
+  const res = await apiFetch("/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonOrThrow<AuthTokenResponse>(res, "Invalid email or password");
+  setStoredTokens(data.access_token, data.refresh_token);
+  return data;
+}
+
+export async function authLogout(): Promise<void> {
+  const { refreshToken } = getStoredTokens();
+  await apiFetch("/auth/logout", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ refresh_token: refreshToken }),
+  }).catch(() => {});
+  clearStoredTokens();
+}
+
+export async function authMe(): Promise<AuthUser> {
+  const res = await apiFetch("/auth/me");
+  return parseJsonOrThrow<AuthUser>(res, "Not authenticated");
+}
+
+export async function authForgotPassword(email: string): Promise<{ message: string; token_preview?: string }> {
+  const res = await apiFetch("/auth/forgot-password", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  return parseJsonOrThrow(res, "Password reset request failed");
+}
+
+export async function authResetPassword(token: string, newPassword: string): Promise<{ status: string }> {
+  const res = await apiFetch("/auth/reset-password", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token, new_password: newPassword }),
+  });
+  return parseJsonOrThrow(res, "Password reset failed");
+}
+
+export async function authVerifyEmail(token: string): Promise<AuthUser> {
+  const res = await apiFetch("/auth/verify-email", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token }),
+  });
+  return parseJsonOrThrow(res, "Email verification failed");
+}
+
+export async function authChangePassword(currentPassword: string, newPassword: string): Promise<void> {
+  const res = await apiFetch("/auth/change-password", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+  });
+  await parseJsonOrThrow(res, "Password update failed");
+}
+
+export async function authGetGoogleUrl(
+  redirectTo = "/"
+): Promise<{ authorization_url: string; state: string }> {
+  const safeDest = redirectTo.startsWith("/") ? redirectTo : "/";
+  const sp = new URLSearchParams({ redirect_to: safeDest });
+  if (typeof window !== "undefined" && window.location?.origin) {
+    sp.set("redirect_uri", `${window.location.origin}/auth/callback`);
+  }
+  const res = await apiFetch(`/auth/google/url?${sp.toString()}`);
+  const data = await parseJsonOrThrow<{
+    authorization_url?: string;
+    auth_url?: string;
+    state: string;
+  }>(res, "Google OAuth is not configured");
+  const targetUrl = data.authorization_url || data.auth_url;
+  if (!targetUrl || !targetUrl.startsWith("http")) {
+    throw new Error("Server returned an invalid Google OAuth authorization URL.");
+  }
+  return { authorization_url: targetUrl, state: data.state };
+}
+
+export async function authGoogleCallback(code: string, state: string): Promise<AuthTokenResponse> {
+  const redirectUri =
+    typeof window !== "undefined" && window.location?.origin
+      ? `${window.location.origin}/auth/callback`
+      : undefined;
+  const res = await apiFetch("/auth/google/callback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code, state, redirect_uri: redirectUri }),
+  });
+  const data = await parseJsonOrThrow<AuthTokenResponse>(res, "Google sign-in callback failed");
+  setStoredTokens(data.access_token, data.refresh_token);
+  return data;
+}
+
+// ---------- Health & Workspaces ----------
+
+export async function checkBackendHealth(): Promise<boolean> {
+  try {
+    const res = await fetch(`${API_BASE}/health`, { credentials: "include" });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function listWorkspaces(): Promise<WorkspaceItem[]> {
+  const res = await apiFetch("/workspaces");
+  return parseJsonOrThrow(res, "Failed to load workspaces");
+}
+
+export async function createWorkspace(name: string, description?: string): Promise<WorkspaceItem> {
+  const res = await apiFetch("/workspaces", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, description }),
+  });
+  return parseJsonOrThrow(res, "Failed to create workspace");
+}
+
+export async function deleteWorkspace(
+  workspaceId: string
+): Promise<{ status: string; workspace_id: string }> {
+  const res = await apiFetch(`/workspaces/${encodeURIComponent(workspaceId)}`, {
+    method: "DELETE",
+  });
+  return parseJsonOrThrow(res, "Failed to delete workspace");
+}
+
+// ---------- Documents & Ingestion Vault ----------
+
+export async function listDocuments(workspaceId?: string): Promise<ManagedDocument[]> {
+  const qs = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : "";
+  const res = await apiFetch(`/documents${qs}`);
+  const rows = await parseJsonOrThrow<any[]>(res, "Failed to load documents");
+  return rows.map((r) => ({
+    id: r.document_id,
+    workspaceId: r.workspace_id,
+    filename: r.filename,
+    fileType: r.file_type,
+    fileSizeBytes: r.file_size_bytes || 0,
+    source: r.source === "google_drive" ? "google_drive" : "local",
+    totalChunks: r.chunk_count || 0,
+    selected: r.status === "completed",
+    strategy: r.chunking_strategy,
+    status: r.status,
+    progressPct: r.progress_pct ?? 100,
+    errorDetails: r.error_details,
+    createdAt: r.created_at,
+  }));
+}
+
+export interface DocumentUploadLimits {
+  max_upload_size_mb: number;
+  max_upload_size_bytes: number;
+  allowed_extensions: string[];
+}
+
+export async function getDocumentLimits(): Promise<DocumentUploadLimits> {
+  try {
+    const res = await fetch(`${API_BASE}/documents/limits`);
+    if (res.ok) {
+      return await res.json();
+    }
+  } catch {
+    // network or backend down fallback
+  }
+  return {
+    max_upload_size_mb: 50,
+    max_upload_size_bytes: 50 * 1024 * 1024,
+    allowed_extensions: [".pdf", ".docx", ".txt", ".md", ".csv", ".xlsx"],
+  };
+}
+
+export async function uploadDocument(
+  file: File,
+  strategy: ChunkingStrategy = "recursive",
+  workspaceId?: string,
+  chunkSize = 500,
+  asyncProcess = true
+): Promise<{
+  document_id: string;
+  filename: string;
+  total_chunks: number;
+  duration_ms: number;
+  status: string;
+}> {
+  const formData = new FormData();
+  formData.append("file", file);
+
+  const params = new URLSearchParams({
+    strategy,
+    chunk_size: String(chunkSize),
+    async_process: String(asyncProcess),
+  });
+  if (workspaceId) params.set("workspace_id", workspaceId);
+
+  const res = await apiFetch(`/documents/upload?${params.toString()}`, {
+    method: "POST",
+    body: formData,
+  });
+  return parseJsonOrThrow(res, "Document upload failed");
+}
+
+export async function getDocumentStatus(documentId: string): Promise<{
+  document_id: string;
+  filename: string;
+  status: ManagedDocument["status"];
+  progress_pct: number;
+  chunk_count: number;
+  chunking_strategy?: ChunkingStrategy;
+  error_details?: string | null;
+}> {
+  const res = await apiFetch(`/documents/${encodeURIComponent(documentId)}/status`);
+  return parseJsonOrThrow(res, "Failed to fetch document status");
+}
+
+export async function rechunkDocument(
+  documentId: string,
+  strategy: ChunkingStrategy,
+  asyncProcess = true
+): Promise<any> {
+  const params = new URLSearchParams({
+    strategy,
+    async_process: String(asyncProcess),
+  });
+  const res = await apiFetch(
+    `/documents/${encodeURIComponent(documentId)}/rechunk?${params.toString()}`,
+    { method: "POST" }
+  );
+  return parseJsonOrThrow(res, "Failed to re-chunk document");
+}
+
+export async function retryDocument(documentId: string, asyncProcess = true): Promise<any> {
+  const res = await apiFetch(`/documents/${encodeURIComponent(documentId)}/retry?async_process=${asyncProcess}`, {
+    method: "POST",
+  });
+  return parseJsonOrThrow(res, "Failed to retry ingestion");
+}
+
+export async function deleteDocument(documentId: string): Promise<void> {
+  const res = await apiFetch(`/documents/${encodeURIComponent(documentId)}`, { method: "DELETE" });
+  await parseJsonOrThrow(res, "Failed to delete document");
+}
+
+// ---------- Conversations & Chat ----------
+
+export async function listConversations(workspaceId?: string, search?: string, archived = false): Promise<any[]> {
+  const params = new URLSearchParams();
+  if (workspaceId) params.set("workspace_id", workspaceId);
+  if (search) params.set("search", search);
+  if (archived) params.set("archived", "true");
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  const res = await apiFetch(`/chat/conversations${qs}`);
+  return parseJsonOrThrow(res, "Failed to load conversations");
+}
+
+export async function createConversation(title: string, workspaceId?: string): Promise<any> {
+  const res = await apiFetch("/chat/conversations", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title, workspace_id: workspaceId }),
+  });
+  return parseJsonOrThrow(res, "Failed to create conversation");
+}
+
+export async function renameConversation(conversationId: string, title: string): Promise<any> {
+  const res = await apiFetch(`/chat/conversations/${encodeURIComponent(conversationId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title }),
+  });
+  return parseJsonOrThrow(res, "Failed to rename conversation");
+}
+
+export async function deleteConversation(conversationId: string): Promise<void> {
+  const res = await apiFetch(`/chat/conversations/${encodeURIComponent(conversationId)}`, {
+    method: "DELETE",
+  });
+  await parseJsonOrThrow(res, "Failed to delete conversation");
+}
+
+export async function updateConversationState(
+  conversationId: string,
+  state: { is_pinned?: boolean; is_unread?: boolean; is_archived?: boolean }
+): Promise<any> {
+  const res = await apiFetch(`/chat/conversations/${encodeURIComponent(conversationId)}/state`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(state),
+  });
+  return parseJsonOrThrow(res, "Failed to update conversation");
+}
+
+export async function editConversationMessage(
+  conversationId: string,
+  messageId: string,
+  content: string
+): Promise<{ message_id: string; content: string; discarded_later_turns: number }> {
+  const res = await apiFetch(
+    `/chat/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content }),
+    }
+  );
+  return parseJsonOrThrow(res, "Failed to edit message");
+}
+
+export async function getConversationMessages(conversationId: string): Promise<any[]> {
+  const res = await apiFetch(`/chat/conversations/${encodeURIComponent(conversationId)}/messages`);
+  return parseJsonOrThrow(res, "Failed to load messages");
+}
+
+export async function sendChatCompletion(params: {
+  message: string;
+  selectedContext?: string;
+  conversationId?: string;
+  workspaceId?: string;
+  history?: { role: "user" | "assistant"; content: string }[];
+  strategy: RetrievalStrategy;
+  queryMode: QueryMode;
+  topK: number;
+  documentId?: string;
+  replaceMessageId?: string;
+  signal?: AbortSignal;
+}): Promise<ChatResponse> {
+  const res = await apiFetch("/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: params.signal,
+    body: JSON.stringify({
+      message: params.message,
+      selected_context: params.selectedContext || null,
+      context_type: params.selectedContext ? "text_selection" : null,
+      conversation_id: params.conversationId || null,
+      replace_message_id: params.replaceMessageId || null,
+      workspace_id: params.workspaceId || null,
+      history: params.history || null,
+      strategy: params.strategy,
+      query_mode: params.queryMode,
+      top_k: params.topK,
+      document_id: params.documentId || null,
+      enable_guardrails: true,
+    }),
+  });
+  return parseJsonOrThrow<ChatResponse>(res, "Chat request failed");
+}
+
+async function consumeSSEStream(
+  res: Response,
+  handlers: StreamHandlers,
+  externalSignal?: AbortSignal,
+  idleTimeoutMs = 35000
+): Promise<void> {
+  if (!res.body) {
+    throw new Error("Streaming response body missing from backend.");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let currentEvent = "message";
+  let dataLines: string[] = [];
+  let receivedDone = false;
+  let receivedAnyContent = false;
+
+  const flushEvent = () => {
+    if (dataLines.length === 0) {
+      currentEvent = "message";
+      return;
+    }
+
+    const jsonStr = dataLines.join("\n").trim();
+    const eventType = currentEvent;
+    currentEvent = "message";
+    dataLines = [];
+    if (!jsonStr) return;
+
+    let parsed: any;
+    try {
+      parsed = JSON.parse(jsonStr);
+    } catch {
+      return;
+    }
+
+    // IMPORTANT: Dispatch handlers OUTSIDE JSON.parse try/catch so thrown stream errors are never swallowed
+    if (eventType === "status") {
+      handlers.onStatus?.(parsed);
+    } else if (eventType === "token" && parsed.delta) {
+      receivedAnyContent = true;
+      handlers.onToken(parsed.delta);
+    } else if (eventType === "sources") {
+      handlers.onSources(parsed);
+    } else if (eventType === "metadata") {
+      handlers.onMetadata(parsed);
+    } else if (eventType === "done") {
+      receivedDone = true;
+      handlers.onDone();
+    } else if (eventType === "error") {
+      const stagePrefix = parsed.stage ? `[${parsed.stage}] ` : "";
+      handlers.onError(`${stagePrefix}${parsed.error || "RAG pipeline execution error"}`);
+    }
+  };
+
+  const dispatchLine = (rawLine: string) => {
+    const line = rawLine.replace(/\r$/, "");
+    if (!line.trim()) {
+      flushEvent();
+      return;
+    }
+    if (line.startsWith(":")) return; // SSE comment / keepalive
+    if (line.startsWith("event:")) {
+      currentEvent = line.slice(6).trim() || "message";
+      return;
+    }
+    if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+  };
+
+  try {
+    while (true) {
+      if (externalSignal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw new DOMException("Generation stopped by user.", "AbortError");
+      }
+
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const readResult = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            reader.cancel().catch(() => {});
+            reject(
+              new Error(
+                "Response stream timed out waiting for the backend. Click Retry to try again."
+              )
+            );
+          }, idleTimeoutMs);
+        }),
+      ]).finally(() => {
+        if (timeoutId) clearTimeout(timeoutId);
+      });
+
+      const { done, value } = readResult;
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+
+      for (const line of lines) {
+        dispatchLine(line);
+      }
+    }
+
+    if (buffer.trim()) {
+      dispatchLine(buffer);
+    }
+    flushEvent();
+
+    if (!receivedDone && !receivedAnyContent) {
+      throw new Error(
+        "The backend closed the stream before producing an answer. Check backend logs or retry."
+      );
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function streamChatCompletion(
+  params: {
+    message: string;
+    selectedContext?: string;
+    conversationId?: string;
+    workspaceId?: string;
+    history?: { role: "user" | "assistant"; content: string }[];
+    strategy: RetrievalStrategy;
+    queryMode: QueryMode;
+    topK: number;
+    documentId?: string;
+    replaceMessageId?: string;
+    signal?: AbortSignal;
+  },
+  handlers: StreamHandlers
+): Promise<void> {
+  const res = await apiFetch(
+    "/chat/stream",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: params.signal,
+      body: JSON.stringify({
+        message: params.message,
+        selected_context: params.selectedContext || null,
+        context_type: params.selectedContext ? "text_selection" : null,
+        conversation_id: params.conversationId || null,
+        replace_message_id: params.replaceMessageId || null,
+        workspace_id: params.workspaceId || null,
+        history: params.history || null,
+        strategy: params.strategy,
+        query_mode: params.queryMode,
+        top_k: params.topK,
+        document_id: params.documentId || null,
+        enable_guardrails: true,
+      }),
+    },
+    true,
+    45000
+  );
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Streaming endpoint error (HTTP ${res.status})`);
+  }
+
+  await consumeSSEStream(res, handlers, params.signal);
+}
+
+// ---------- Google Drive Connector (Per-User OAuth2, Picker & Browser) ----------
+
+export async function getDriveStatus(): Promise<GoogleDriveConnectorStatus> {
+  const res = await apiFetch("/connectors/gdrive/status");
+  return parseJsonOrThrow(res, "Failed to get Drive status");
+}
+
+export async function getDriveOAuthUrl(params?: {
+  redirectTo?: string;
+  redirectUri?: string;
+  scopeMode?: "full" | "picker_only";
+  switchAccount?: boolean;
+}): Promise<{ authorization_url: string; auth_url: string; state: string; redirect_uri: string }> {
+  const sp = new URLSearchParams();
+  if (params?.redirectTo) sp.set("redirect_to", params.redirectTo);
+  const resolvedRedirectUri =
+    params?.redirectUri ||
+    (typeof window !== "undefined" ? `${window.location.origin}/auth/callback` : undefined);
+  if (resolvedRedirectUri) sp.set("redirect_uri", resolvedRedirectUri);
+  if (params?.scopeMode) sp.set("scope_mode", params.scopeMode);
+  if (params?.switchAccount) sp.set("switch_account", "true");
+  const qs = sp.toString() ? `?${sp.toString()}` : "";
+  const res = await apiFetch(`/connectors/gdrive/oauth/url${qs}`);
+  return parseJsonOrThrow(res, "Failed to generate Google Drive authorization URL");
+}
+
+export async function completeDriveOAuthCallback(
+  code: string,
+  state: string,
+  redirectUri?: string
+): Promise<GoogleDriveConnectorStatus & { redirect_to?: string }> {
+  const resolvedRedirectUri =
+    redirectUri ||
+    (typeof window !== "undefined" ? `${window.location.origin}/auth/callback` : null);
+  const res = await apiFetch("/connectors/gdrive/oauth/callback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code, state, redirect_uri: resolvedRedirectUri }),
+  });
+  return parseJsonOrThrow(res, "Failed to complete Google Drive authorization");
+}
+
+export async function disconnectDriveConnector(): Promise<GoogleDriveConnectorStatus> {
+  const res = await apiFetch("/connectors/gdrive/disconnect", { method: "POST" });
+  return parseJsonOrThrow(res, "Failed to disconnect Google Drive");
+}
+
+export async function getDrivePickerConfig(): Promise<GoogleDrivePickerConfig> {
+  const res = await apiFetch("/connectors/gdrive/picker-config");
+  return parseJsonOrThrow(res, "Failed to fetch Google Picker configuration");
+}
+
+export async function testDriveConnection(folderId?: string): Promise<DriveTestReport> {
+  const qs = folderId ? `?folder_id=${encodeURIComponent(folderId)}` : "";
+  const res = await apiFetch(`/connectors/gdrive/test${qs}`, { method: "POST" });
+  return parseJsonOrThrow(res, "Drive connection test failed");
+}
+
+export async function updateDriveFolder(
+  folderId: string,
+  workspaceId?: string
+): Promise<{ folder_id: string; status: string }> {
+  const res = await apiFetch("/connectors/gdrive/folder", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ folder_id: folderId, workspace_id: workspaceId }),
+  });
+  return parseJsonOrThrow(res, "Failed to update Drive folder");
+}
+
+export async function syncGoogleDrive(params: {
+  folderId?: string;
+  workspaceId?: string;
+  strategy?: ChunkingStrategy;
+  fullResync?: boolean;
+}): Promise<{
+  total_requested: number;
+  successful_imports: number;
+  failed_imports: number;
+  total_chunks_created: number;
+}> {
+  const res = await apiFetch("/connectors/gdrive/sync", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      folder_id: params.folderId ?? null,
+      workspace_id: params.workspaceId || null,
+      strategy: params.strategy || "recursive",
+      full_resync: params.fullResync || false,
+    }),
+  }, true, 180000);
+  return parseJsonOrThrow(res, "Google Drive sync failed");
+}
+
+export async function listGoogleDriveFiles(params?: {
+  folderId?: string;
+  q?: string;
+  pageToken?: string;
+  pageSize?: number;
+  includeFolders?: boolean;
+}): Promise<GoogleDriveListResponse> {
+  const sp = new URLSearchParams();
+  if (params?.folderId) sp.set("folder_id", params.folderId);
+  if (params?.q) sp.set("q", params.q);
+  if (params?.pageToken) sp.set("page_token", params.pageToken);
+  if (params?.pageSize) sp.set("page_size", String(params.pageSize));
+  if (params?.includeFolders !== undefined) sp.set("include_folders", String(params.includeFolders));
+  const qs = sp.toString() ? `?${sp.toString()}` : "";
+  const res = await apiFetch(`/connectors/gdrive/files${qs}`);
+  return parseJsonOrThrow(res, "Failed to list Google Drive files");
+}
+
+export async function importGoogleDriveFile(
+  fileId: string,
+  strategy: ChunkingStrategy = "recursive"
+): Promise<{
+  file_id: string;
+  filename: string;
+  status: string;
+  ingestion?: { document_id: string; total_chunks: number };
+  error_message?: string;
+}> {
+  const res = await apiFetch("/connectors/gdrive/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ file_id: fileId, strategy }),
+  }, true, 180000);
+  return parseJsonOrThrow(res, "Google Drive import failed");
+}
+
+export async function batchImportGoogleDriveFiles(params: {
+  fileIds: string[];
+  workspaceId?: string;
+  strategy?: ChunkingStrategy;
+}): Promise<{
+  total_requested: number;
+  successful_imports: number;
+  failed_imports: number;
+  total_chunks_created: number;
+}> {
+  const res = await apiFetch("/connectors/gdrive/batch-import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      file_ids: params.fileIds,
+      workspace_id: params.workspaceId || null,
+      strategy: params.strategy || "recursive",
+    }),
+  }, true, 180000);
+  return parseJsonOrThrow(res, "Google Drive batch import failed");
+}
+
+// ---------- Evaluation, Observability & A/B Lab ----------
+
+export async function fetchObservabilityStats(): Promise<ObservabilityStats> {
+  const res = await apiFetch("/observability/stats");
+  return parseJsonOrThrow(res, "Failed to load observability stats");
+}
+
+export async function fetchRecentTraces(limit = 20): Promise<TraceRecord[]> {
+  const res = await apiFetch(`/observability/traces?limit=${limit}`);
+  return parseJsonOrThrow(res, "Failed to load traces");
+}
+
+export async function submitUserFeedback(traceId: string, score: number, comment?: string): Promise<void> {
+  const res = await apiFetch("/observability/feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ trace_id: traceId, score, comment }),
+  });
+  await parseJsonOrThrow(res, "Failed to submit feedback");
+}
+
+export async function submitResponseFeedback(params: {
+  responseId: string;
+  score: number;
+  reason?: string;
+  comment?: string;
+}): Promise<void> {
+  const res = await apiFetch("/observability/feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      trace_id: params.responseId,
+      score: params.score,
+      reason: params.reason || null,
+      comment: params.comment || null,
+    }),
+  });
+  await parseJsonOrThrow(res, "Failed to submit feedback");
+}
+
+export async function submitGuestResponseFeedback(params: {
+  guestSessionId: string;
+  responseId: string;
+  question: string;
+  answer: string;
+  score: number;
+  reason?: string;
+  comment?: string;
+}): Promise<void> {
+  const res = await fetch(`${API_BASE}/guest/feedback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      guest_session_id: params.guestSessionId,
+      response_id: params.responseId,
+      original_question: params.question,
+      response_content: params.answer,
+      score: params.score,
+      reason: params.reason || null,
+      comment: params.comment || null,
+    }),
+  });
+  await parseJsonOrThrow(res, "Failed to submit feedback");
+}
+
+export async function listEvalDatasets(): Promise<EvaluationDataset[]> {
+  const res = await apiFetch("/evaluation/datasets");
+  return parseJsonOrThrow(res, "Failed to load evaluation datasets");
+}
+
+export async function createEvalDataset(payload: {
+  name: string;
+  description?: string;
+  items: { id?: string; question: string; ground_truth: string; domain: string }[];
+}): Promise<EvaluationDataset> {
+  const res = await apiFetch("/evaluation/datasets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(res, "Failed to create evaluation dataset");
+}
+
+export async function updateEvalDataset(datasetId: string, payload: {
+  name: string;
+  description?: string;
+  items: { id?: string; question: string; ground_truth: string; domain: string }[];
+}): Promise<EvaluationDataset> {
+  const res = await apiFetch(`/evaluation/datasets/${encodeURIComponent(datasetId)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(res, "Failed to update evaluation dataset");
+}
+
+export async function duplicateEvalDataset(datasetId: string): Promise<EvaluationDataset> {
+  const res = await apiFetch(`/evaluation/datasets/${encodeURIComponent(datasetId)}/duplicate`, {
+    method: "POST",
+  });
+  return parseJsonOrThrow(res, "Failed to duplicate evaluation dataset");
+}
+
+export async function deleteEvalDataset(datasetId: string): Promise<void> {
+  const res = await apiFetch(`/evaluation/datasets/${encodeURIComponent(datasetId)}`, {
+    method: "DELETE",
+  });
+  await parseJsonOrThrow(res, "Failed to delete dataset");
+}
+
+export async function listEvalRuns(): Promise<EvaluationRunSummary[]> {
+  const res = await apiFetch("/evaluation/runs");
+  return parseJsonOrThrow(res, "Failed to load evaluation runs");
+}
+
+export async function fetchEvaluationHistoryStats(): Promise<EvaluationHistoryStats> {
+  const res = await apiFetch("/evaluation/stats");
+  return parseJsonOrThrow(res, "Failed to load evaluation history stats");
+}
+
+export async function fetchEvaluationRun(runId: string): Promise<BenchmarkRunResponse> {
+  const res = await apiFetch(`/evaluation/runs/${encodeURIComponent(runId)}`);
+  return parseJsonOrThrow(res, "Failed to load evaluation run");
+}
+
+export async function cancelEvaluationRun(runId: string): Promise<BenchmarkRunResponse> {
+  const res = await apiFetch(`/evaluation/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+  return parseJsonOrThrow(res, "Failed to cancel evaluation run");
+}
+
+export async function resumeEvaluationRun(
+  runId: string,
+  onProgress?: (run: BenchmarkRunResponse) => void
+): Promise<BenchmarkRunResponse> {
+  const res = await apiFetch(`/evaluation/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" });
+  const queued: BenchmarkRunResponse = await parseJsonOrThrow(res, "Failed to resume evaluation run");
+  onProgress?.(queued);
+  return watchEvaluationRun(runId, onProgress);
+}
+
+export async function watchEvaluationRun(
+  runId: string,
+  onProgress?: (run: BenchmarkRunResponse) => void
+): Promise<BenchmarkRunResponse> {
+  const terminal = new Set(["completed", "partially_completed", "failed", "cancelled"]);
+  while (true) {
+    const run = await fetchEvaluationRun(runId);
+    onProgress?.(run);
+    if (run.status && terminal.has(run.status)) return run;
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 1800));
+  }
+}
+
+export async function runEvaluationBenchmark(
+  datasetId?: string,
+  workspaceId?: string,
+  onProgress?: (run: BenchmarkRunResponse) => void
+): Promise<BenchmarkRunResponse> {
+  const params = new URLSearchParams();
+  if (datasetId) params.set("dataset_id", datasetId);
+  if (workspaceId) params.set("workspace_id", workspaceId);
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  const res = await apiFetch(`/evaluation/benchmark${qs}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      strategies: ["dense", "bm25", "hybrid", "hybrid_rerank"],
+      top_k: 3,
+    }),
+  });
+  const queued: BenchmarkRunResponse = await parseJsonOrThrow(res, "Evaluation benchmark failed");
+  onProgress?.(queued);
+  return watchEvaluationRun(queued.benchmark_id, onProgress);
+}
+
+export async function fetchExperimentReport(experimentId = "rag_retrieval_v1"): Promise<ExperimentReport> {
+  const res = await apiFetch(`/experiments/${encodeURIComponent(experimentId)}/report`);
+  return parseJsonOrThrow(res, "Failed to load experiment report");
+}
+
+export async function fetchGuestEvalDataset(): Promise<EvaluationSample[]> {
+  const res = await apiFetch("/guest/evaluation/dataset");
+  return parseJsonOrThrow(res, "Failed to load public evaluation dataset");
+}
+
+export async function runGuestEvaluationBenchmark(sampleIds?: string[]): Promise<BenchmarkRunResponse> {
+  const res = await apiFetch("/guest/evaluation/benchmark", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      strategies: ["dense", "bm25", "hybrid", "hybrid_rerank"],
+      sample_ids: sampleIds && sampleIds.length > 0 ? sampleIds : null,
+      top_k: 3,
+    }),
+  }, false, 120000);
+  return parseJsonOrThrow(res, "Public evaluation benchmark failed");
+}
+
+// ---------- Account & Settings ----------
+
+export async function fetchAccountProfile(): Promise<UserAccountState> {
+  const res = await apiFetch("/account/profile");
+  return parseJsonOrThrow(res, "Failed to load account profile");
+}
+
+export async function connectGoogleDriveAccount(
+  accountEmail: string,
+  folderId = ""
+): Promise<UserAccountState> {
+  const res = await apiFetch("/account/gdrive/connect", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ account_email: accountEmail, folder_id: folderId }),
+  });
+  return parseJsonOrThrow(res, "Google Drive connect failed");
+}
+
+export async function disconnectGoogleDriveAccount(): Promise<UserAccountState> {
+  const res = await apiFetch("/account/gdrive/disconnect", { method: "POST" });
+  return parseJsonOrThrow(res, "Google Drive disconnect failed");
+}
+
+export async function saveUserPreferences(prefs: RagvionPreferences): Promise<UserAccountState> {
+  const res = await apiFetch("/account/preferences", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(prefs),
+  });
+  return parseJsonOrThrow(res, "Failed to save preferences");
+}
+
+export async function uploadUserAvatar(file: File): Promise<UserAccountState> {
+  const formData = new FormData();
+  formData.append("file", file);
+  const res = await apiFetch("/account/avatar", {
+    method: "POST",
+    body: formData,
+  });
+  return parseJsonOrThrow(res, "Failed to upload profile picture");
+}
+
+export async function removeUserAvatar(): Promise<UserAccountState> {
+  const res = await apiFetch("/account/avatar", {
+    method: "DELETE",
+  });
+  return parseJsonOrThrow(res, "Failed to remove profile picture");
+}
+
+export async function deleteUserAccount(): Promise<{ status: string; deleted_user_id: string }> {
+  const res = await apiFetch("/account", { method: "DELETE" });
+  const out = await parseJsonOrThrow<{ status: string; deleted_user_id: string }>(
+    res,
+    "Account deletion failed"
+  );
+  clearStoredTokens();
+  return out;
+}
+
+// ---------- Ephemeral Guest Mode API (Zero Database/Storage Persistence) ----------
+
+export async function guestUploadDocument(
+  file: File,
+  guestSessionId: string,
+  strategy: ChunkingStrategy = "recursive"
+): Promise<{
+  document_id: string;
+  filename: string;
+  file_type: string;
+  file_size_bytes: number;
+  total_chunks: number;
+  ttl_minutes: number;
+  status: string;
+}> {
+  const formData = new FormData();
+  formData.append("file", file);
+  const params = new URLSearchParams({
+    guest_session_id: guestSessionId,
+    strategy,
+  });
+  const res = await fetch(`${API_BASE}/guest/documents/upload?${params.toString()}`, {
+    method: "POST",
+    body: formData,
+  });
+  return parseJsonOrThrow(res, "Temporary guest upload failed");
+}
+
+export async function guestDeleteDocument(documentId: string, guestSessionId: string): Promise<void> {
+  await fetch(
+    `${API_BASE}/guest/documents/${encodeURIComponent(documentId)}?guest_session_id=${encodeURIComponent(guestSessionId)}`,
+    { method: "DELETE" }
+  ).catch(() => {});
+}
+
+export async function guestClearSession(guestSessionId: string): Promise<void> {
+  await fetch(
+    `${API_BASE}/guest/session?guest_session_id=${encodeURIComponent(guestSessionId)}`,
+    { method: "DELETE" }
+  ).catch(() => {});
+}
+
+export async function guestStreamChatCompletion(
+  params: {
+    guestSessionId: string;
+    message: string;
+    selectedContext?: string;
+    history?: { role: "user" | "assistant"; content: string }[];
+    strategy: RetrievalStrategy;
+    queryMode: QueryMode;
+    topK: number;
+    documentId?: string;
+    signal?: AbortSignal;
+  },
+  handlers: StreamHandlers
+): Promise<void> {
+  const { signal, cleanup, didTimeout } = linkAbortSignals(params.signal, 45000);
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}/guest/chat/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal,
+      body: JSON.stringify({
+        guest_session_id: params.guestSessionId,
+        message: params.message,
+        selected_context: params.selectedContext || null,
+        context_type: params.selectedContext ? "text_selection" : null,
+        history: params.history || [],
+        strategy: params.strategy,
+        query_mode: params.queryMode,
+        top_k: params.topK,
+        document_id: params.documentId || null,
+        include_demo_knowledge: true,
+      }),
+    });
+  } catch (err) {
+    cleanup();
+    if (didTimeout()) {
+      throw new Error("Guest chat request timed out contacting the backend.");
+    }
+    throw normalizeConnectionError(err);
+  }
+  cleanup();
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Guest streaming endpoint unavailable (HTTP ${res.status})`);
+  }
+
+  await consumeSSEStream(res, handlers, params.signal);
+}
+
+// ---------- Document Preview & Download API (Authenticated + Guest) ----------
+
+export async function fetchDocumentPreview(
+  documentId: string,
+  opts?: { isGuest?: boolean; guestSessionId?: string; signal?: AbortSignal }
+): Promise<DocumentPreviewResponse> {
+  if (opts?.isGuest) {
+    const gid = encodeURIComponent(opts.guestSessionId || "");
+    const res = await fetch(
+      `${API_BASE}/guest/documents/${encodeURIComponent(documentId)}/preview?guest_session_id=${gid}`,
+      { signal: opts.signal }
+    );
+    return parseJsonOrThrow<DocumentPreviewResponse>(res, "Failed to load document preview.");
+  }
+  const res = await apiFetch(
+    `/documents/${encodeURIComponent(documentId)}/preview`,
+    { signal: opts?.signal },
+    true,
+    45000
+  );
+  return parseJsonOrThrow<DocumentPreviewResponse>(res, "Failed to load document preview.");
+}
+
+export async function fetchDocumentBinary(
+  documentId: string,
+  opts?: { isGuest?: boolean; guestSessionId?: string; download?: boolean; signal?: AbortSignal }
+): Promise<Blob> {
+  const dlParam = opts?.download ? "download=true&raw=true" : "download=false&raw=true";
+  let res: Response;
+  if (opts?.isGuest) {
+    const gid = encodeURIComponent(opts.guestSessionId || "");
+    res = await fetch(
+      `${API_BASE}/guest/documents/${encodeURIComponent(documentId)}/content?guest_session_id=${gid}&${dlParam}`,
+      { signal: opts.signal }
+    );
+  } else {
+    res = await apiFetch(
+      `/documents/${encodeURIComponent(documentId)}/content?${dlParam}`,
+      { signal: opts?.signal },
+      true,
+      60000
+    );
+  }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    const detail = typeof err.detail === "string" ? err.detail : err.message;
+    throw new Error(detail || `Failed to load file content (HTTP ${res.status}).`);
+  }
+  return res.blob();
+}
+
+export async function downloadDocumentFile(
+  documentId: string,
+  filename: string,
+  opts?: { isGuest?: boolean; guestSessionId?: string }
+): Promise<void> {
+  const blob = await fetchDocumentBinary(documentId, {
+    ...opts,
+    download: true,
+  });
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = filename || "document";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
+}

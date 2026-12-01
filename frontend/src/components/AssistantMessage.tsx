@@ -1,0 +1,420 @@
+"use client";
+
+import React, { useState } from "react";
+import {
+  AlertTriangle,
+  Copy,
+  Check,
+  RotateCcw,
+  ThumbsUp,
+  ThumbsDown,
+  Loader2,
+  FileText,
+  Activity,
+} from "@/components/icons";
+import { ChatMessage, CitationItem } from "@/lib/types";
+import { formatMessageTimestamp } from "@/lib/formatMessageTimestamp";
+import { MarkdownRenderer } from "./MarkdownRenderer";
+import { RagvionLogo } from "./shared/RagvionLogo";
+import { ThinkingIndicator } from "./ThinkingIndicator";
+
+interface AssistantMessageProps {
+  message: ChatMessage;
+  isStreaming?: boolean;
+  previousUserPrompt?: string;
+  previousUserMessageId?: string;
+  onRetry?: (prompt: string, userMessageId?: string) => void;
+  onFeedback?: (payload: { messageId: string; responseId: string; score: number; question: string; answer: string; reason?: string; comment?: string }) => Promise<void>;
+  onCitationClick?: (cit: CitationItem) => void;
+  onOpenSources?: () => void;
+  onOpenTrace?: () => void;
+  onFollowUpClick?: (prompt: string) => void;
+  activeCitationIndex?: number | null;
+  isGuest?: boolean;
+}
+
+export const AssistantMessage = React.memo(
+  function AssistantMessage({
+    message,
+    isStreaming = false,
+    previousUserPrompt = "",
+    previousUserMessageId,
+    onRetry,
+    onFeedback,
+    onCitationClick,
+    onOpenSources,
+    onOpenTrace,
+    onFollowUpClick,
+    activeCitationIndex,
+    isGuest = false,
+  }: AssistantMessageProps) {
+  const [copied, setCopied] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackReason, setFeedbackReason] = useState("");
+  const [feedbackComment, setFeedbackComment] = useState("");
+  const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
+  const [feedbackError, setFeedbackError] = useState("");
+  const [feedbackSubmitted, setFeedbackSubmitted] = useState(false);
+
+  const meta = message.responseMeta;
+  const citations = meta?.citations || [];
+  const followUps = meta?.suggested_follow_ups || [];
+  const traceId = meta?.trace_id;
+
+  const formatDuration = (ms: number) => {
+    if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+    return `${ms.toFixed(0)}ms`;
+  };
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(message.content);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Fallback
+    }
+  };
+
+  const submitFeedback = async (score: number, reason?: string, comment?: string) => {
+    if (!onFeedback || !traceId || feedbackSubmitting) return;
+    setFeedbackSubmitting(true);
+    setFeedbackError("");
+    try {
+      await onFeedback({
+        messageId: message.id,
+        responseId: traceId,
+        score,
+        question: previousUserPrompt,
+        answer: message.content,
+        reason,
+        comment,
+      });
+      setFeedbackSubmitted(true);
+      setFeedbackOpen(false);
+    } catch (error) {
+      setFeedbackError(error instanceof Error ? error.message : "Feedback could not be submitted. Please try again.");
+    } finally {
+      setFeedbackSubmitting(false);
+    }
+  };
+
+  // If message failed with an error (preserve any partial streamed content above the error banner)
+  if (message.errorMessage) {
+    return (
+      <div className="my-5 group w-full space-y-3">
+        {message.content && (
+          <div className="text-ink">
+            <MarkdownRenderer
+              content={message.content}
+              citations={citations}
+              onCitationClick={onCitationClick}
+              activeCitationIndex={activeCitationIndex}
+            />
+          </div>
+        )}
+        <div className="rounded-2xl p-4 border border-red-500/25 bg-red-500/[0.04] space-y-2.5 max-w-3xl">
+          <div className="flex items-center gap-2 text-xs font-semibold text-red-600 dark:text-red-400">
+            <AlertTriangle className="w-4 h-4" />
+            <span>Generation Interrupted</span>
+          </div>
+          <p className="text-[14px] text-ink m-0 leading-relaxed">{message.errorMessage}</p>
+        </div>
+        <div className="flex items-center justify-between gap-3 text-xs transition-opacity duration-150 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100">
+          <time dateTime={message.createdAt} className="font-mono text-[10.5px] text-muted/75">
+            {formatMessageTimestamp(message.createdAt)}
+          </time>
+          <div className="ml-auto flex items-center gap-0.5">
+            {message.content && (
+              <button
+                type="button"
+                onClick={handleCopy}
+                aria-label={copied ? "Response copied" : "Copy response"}
+                title={copied ? "Copied" : "Copy response"}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] transition-colors duration-150"
+              >
+                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              </button>
+            )}
+            {previousUserPrompt && onRetry && (
+              <button
+                type="button"
+                onClick={() => onRetry(previousUserPrompt, previousUserMessageId)}
+                aria-label="Retry response"
+                title="Retry"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] transition-colors duration-150"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="my-5 group w-full min-w-0">
+      {/* Minimal Header bar: Ragvion identity on left, streaming indicator / timing & Trace action on right */}
+      <div className="flex items-center justify-between gap-2 mb-3 text-xs">
+        <div className="flex items-center gap-2">
+          <RagvionLogo showWordmark={false} size="xs" />
+          <span className="font-sans font-semibold text-ink text-[13px] tracking-tight">Ragvion</span>
+          {isStreaming && message.content && (
+            <span
+              className="inline-block w-1.5 h-1.5 rounded-full bg-ink/55 animate-pulse"
+              aria-label="Generating response"
+            />
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 font-mono text-[11px] text-muted">
+          {meta?.execution_time_ms !== undefined && meta.execution_time_ms > 0 && (
+            <span>{formatDuration(meta.execution_time_ms)}</span>
+          )}
+          {onOpenTrace && (
+            <button
+              type="button"
+              onClick={onOpenTrace}
+              className="px-2 py-0.5 rounded-md hover:bg-stone dark:hover:bg-white/[0.08] text-muted hover:text-ink transition cursor-pointer flex items-center gap-1 font-sans"
+              title="View execution trace, grounding check, and pipeline stages"
+            >
+              <Activity className="w-3 h-3" />
+              <span>Trace</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Main Content Area — Full comfortable reading width */}
+      <div className="text-ink">
+        {message.content ? (
+          <MarkdownRenderer
+            content={message.content}
+            isStreaming={isStreaming}
+            citations={citations}
+            onCitationClick={onCitationClick}
+            activeCitationIndex={activeCitationIndex}
+          />
+        ) : isStreaming ? (
+          <ThinkingIndicator stageId={message.streamStageId} />
+        ) : (
+          <div className="text-sm text-muted italic">No response received.</div>
+        )}
+
+        {/* Grouped Citation Badges Row (One pill per document, clickable per passage index) */}
+        {citations.length > 0 && (() => {
+          const groupedByDoc = citations.reduce<
+            {
+              key: string;
+              filename: string;
+              items: CitationItem[];
+              pages: number[];
+            }[]
+          >((acc, cit) => {
+            const key = cit.document_id || cit.filename;
+            const page = cit.page_number || 1;
+            let entry = acc.find((g) => g.key === key);
+            if (!entry) {
+              entry = { key, filename: cit.filename, items: [], pages: [] };
+              acc.push(entry);
+            }
+            entry.items.push(cit);
+            if (!entry.pages.includes(page)) entry.pages.push(page);
+            return acc;
+          }, []);
+
+          return (
+            <div className="mt-4 pt-3 border-t border-black/[0.06] dark:border-white/[0.06] flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-muted mr-0.5 flex items-center gap-1">
+                <FileText className="w-3 h-3" /> Sources:
+              </span>
+              {groupedByDoc.map((group) => {
+                const sortedPages = [...group.pages].sort((a, b) => a - b);
+                const pageLabel =
+                  sortedPages.length === 1
+                    ? `p.${sortedPages[0]}`
+                    : `p.${sortedPages[0]}–${sortedPages[sortedPages.length - 1]}`;
+                const hasActive = group.items.some((it) => it.citation_index === activeCitationIndex);
+
+                return (
+                  <div
+                    key={group.key}
+                    className={`text-[11.5px] pl-2.5 pr-1.5 py-1 rounded-full border transition inline-flex items-center gap-1.5 max-w-full ${
+                      hasActive
+                        ? "border-black/25 dark:border-white/25 bg-stone/80 dark:bg-white/[0.08] text-ink"
+                        : "bg-paper dark:bg-white/[0.04] border-black/[0.08] dark:border-white/[0.08] text-ink/85"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onCitationClick?.(group.items[0])}
+                      className="inline-flex items-center gap-1 min-w-0 cursor-pointer hover:text-ink text-left"
+                      title={`Inspect excerpts from ${group.filename} (${pageLabel})`}
+                    >
+                      <span className="truncate max-w-[165px] font-medium">{group.filename}</span>
+                      <span className="text-muted font-mono shrink-0">&middot; {pageLabel}</span>
+                    </button>
+                    <span className="inline-flex items-center gap-1 shrink-0">
+                      {group.items.map((cit) => {
+                        const isActive = activeCitationIndex === cit.citation_index;
+                        return (
+                          <button
+                            key={cit.citation_index}
+                            type="button"
+                            onClick={() => onCitationClick?.(cit)}
+                            className={`font-mono text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full transition cursor-pointer ${
+                              isActive
+                                ? "bg-obsidian text-alabaster"
+                                : "bg-black/[0.06] dark:bg-white/[0.08] text-ink/80 hover:bg-obsidian hover:text-alabaster"
+                            }`}
+                            title={`Jump to passage [${cit.citation_index}] (${cit.filename}, p.${cit.page_number || 1})`}
+                          >
+                            {cit.citation_index}
+                          </button>
+                        );
+                      })}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
+
+        {/* Suggested Follow-up Questions */}
+        {followUps.length > 0 && (
+          <div className="mt-3.5 flex flex-wrap gap-1.5">
+            {followUps.map((prompt: string, fIdx: number) => (
+              <button
+                key={fIdx}
+                type="button"
+                onClick={() => onFollowUpClick?.(prompt)}
+                className="text-[12px] px-3 py-1 rounded-full border border-black/[0.08] dark:border-white/[0.09] bg-paper/60 hover:bg-paper text-muted hover:text-ink transition cursor-pointer inline-flex items-center shadow-2xs hover:border-black/20 dark:hover:border-white/20 select-none"
+              >
+                <span>{prompt}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Message actions stay below the response and do not change its layout on hover. */}
+        {message.content && (
+          <div
+            className={`mt-2 flex items-center justify-between gap-3 text-xs transition-opacity duration-150 ${
+              isStreaming ? "opacity-70" : "opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100"
+            }`}
+          >
+            <time dateTime={message.createdAt} className="min-w-0 truncate font-mono text-[10.5px] text-muted/75">
+              {formatMessageTimestamp(message.createdAt)}
+            </time>
+            <div className="ml-auto flex shrink-0 items-center gap-0.5 text-muted">
+              {/* Copy button */}
+              <button
+                type="button"
+                onClick={handleCopy}
+                aria-label={copied ? "Response copied" : "Copy response"}
+                title="Copy response to clipboard"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] transition-colors duration-150 cursor-pointer"
+              >
+                {copied ? (
+                  <Check className="w-3.5 h-3.5" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+              </button>
+
+              {/* Regenerate button */}
+              {!isStreaming && previousUserPrompt && onRetry && (
+                <button
+                  type="button"
+                  onClick={() => onRetry(previousUserPrompt, previousUserMessageId)}
+                  aria-label="Retry response"
+                  title="Regenerate this response"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] transition-colors duration-150 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              {/* Feedback buttons */}
+              {!isStreaming && traceId && onFeedback && (
+                <div className="flex items-center gap-0.5 ml-1 pl-1 border-l border-black/[0.08] dark:border-white/[0.08]">
+                  <button
+                    type="button"
+                    disabled={feedbackSubmitting || message.feedbackScore === 1.0}
+                    onClick={() => void submitFeedback(1.0)}
+                    aria-label="Good response"
+                    className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition cursor-pointer ${
+                      message.feedbackScore === 1.0
+                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                        : "hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-muted hover:text-ink"
+                    }`}
+                    title="Good response"
+                  >
+                    <ThumbsUp className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={feedbackSubmitting}
+                    onClick={() => { setFeedbackSubmitted(false); setFeedbackError(""); setFeedbackOpen(true); }}
+                    aria-label="Poor response"
+                    className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition cursor-pointer ${
+                      message.feedbackScore === 0.0 || feedbackSubmitted
+                        ? "bg-red-500/15 text-red-600 dark:text-red-400"
+                        : "hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-muted hover:text-ink"
+                    }`}
+                    title="Poor response"
+                  >
+                    <ThumbsDown className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            {/* Quick link to Sources if citations exist */}
+            {!isStreaming && citations.length > 0 && onOpenSources && (
+              <button
+                type="button"
+                onClick={onOpenSources}
+                className="h-8 px-2 rounded-lg text-[11.5px] text-muted hover:text-ink hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors duration-150 cursor-pointer flex items-center gap-1 font-medium"
+              >
+                <span>Inspect Sources ({citations.length})</span>
+              </button>
+            )}
+            </div>
+          </div>
+        )}
+        {feedbackSubmitted ? (
+          <p role="status" className="mt-2 text-xs text-emerald-700 dark:text-emerald-400">Thanks for your feedback. It helps us improve Ragvion.</p>
+        ) : feedbackOpen && (
+          <div className="mt-3 max-w-lg rounded-xl border border-black/[0.09] dark:border-white/[0.12] bg-paper dark:bg-[#202522] p-4 shadow-sm">
+            <p className="m-0 mb-3 text-sm font-semibold text-ink">What went wrong?</p>
+            <label className="block text-xs text-muted mb-1.5" htmlFor={`feedback-reason-${message.id}`}>Reason (optional)</label>
+            <select id={`feedback-reason-${message.id}`} value={feedbackReason} onChange={(event) => setFeedbackReason(event.target.value)} className="w-full rounded-lg border border-black/10 dark:border-white/10 bg-transparent px-3 py-2 text-sm text-ink">
+              <option value="">Select a reason</option>
+              {[
+                "Inaccurate answer", "Irrelevant response", "Incomplete answer", "Poor explanation",
+                "Outdated information", "Formatting issue", "Other",
+              ].map((reason) => <option key={reason} value={reason}>{reason}</option>)}
+            </select>
+            <label className="block text-xs text-muted mt-3 mb-1.5" htmlFor={`feedback-comment-${message.id}`}>Tell us what went wrong (optional)</label>
+            <textarea id={`feedback-comment-${message.id}`} value={feedbackComment} onChange={(event) => setFeedbackComment(event.target.value)} maxLength={2000} rows={3} className="w-full resize-y rounded-lg border border-black/10 dark:border-white/10 bg-transparent px-3 py-2 text-sm text-ink placeholder:text-muted/70" placeholder="Share a little more context" />
+            {feedbackError && <p role="alert" className="mt-2 text-xs text-red-600 dark:text-red-400">{feedbackError}</p>}
+            <div className="mt-3 flex justify-end gap-2">
+              <button type="button" disabled={feedbackSubmitting} onClick={() => setFeedbackOpen(false)} className="rounded-lg px-3 py-2 text-xs text-muted hover:bg-black/[0.05] disabled:opacity-50">Cancel</button>
+              <button type="button" disabled={feedbackSubmitting} onClick={() => void submitFeedback(0, feedbackReason || undefined, feedbackComment || undefined)} className="inline-flex items-center gap-2 rounded-lg bg-obsidian px-3 py-2 text-xs font-medium text-alabaster disabled:opacity-60">
+                {feedbackSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}{feedbackSubmitting ? "Submitting…" : "Submit feedback"}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+},
+  (prev, next) =>
+    prev.message === next.message &&
+    prev.isStreaming === next.isStreaming &&
+    prev.activeCitationIndex === next.activeCitationIndex &&
+    prev.isGuest === next.isGuest &&
+    prev.previousUserPrompt === next.previousUserPrompt
+);

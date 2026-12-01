@@ -1,0 +1,1 @@
+export const MAX_SELECTION_CONTEXT_CHARS = 12000;

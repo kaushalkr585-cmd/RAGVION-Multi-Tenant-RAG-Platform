@@ -1,0 +1,385 @@
+"""Application Configuration Module using Pydantic Settings.
+
+Loads, validates, and provides type-safe configuration values from environment variables
+and .env files with sensible defaults.
+"""
+
+from functools import lru_cache
+from typing import Any, Literal
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Central application settings schema.
+
+    All properties are type-checked at initialization. If an invalid value is supplied,
+    Pydantic raises a ValidationError at startup, preventing runtime failures.
+    """
+
+    # --- Application Identity ---
+    APP_NAME: str = Field(
+        default="Ragvion", description="Name of the application service"
+    )
+    APP_TAGLINE: str = Field(
+        default="Enterprise Production RAG Platform with Observability, Citations & Guardrails",
+        description="Official platform tagline",
+    )
+    APP_ENV: Literal["development", "testing", "production"] = Field(
+        default="development", description="Operational environment"
+    )
+    DEBUG: bool = Field(default=False, description="Debug mode flag")
+    API_V1_STR: str = Field(
+        default="/api/v1", description="URL prefix for version 1 API routes"
+    )
+
+    # --- Relational Database (SQLite / PostgreSQL) ---
+    DATABASE_URL: str = Field(
+        default="sqlite:///./rag_app.db",
+        description="SQL connection string (SQLite for local, PostgreSQL for cloud/Neon/Supabase).",
+    )
+
+    # --- Authentication (Google OAuth2 & JWT) ---
+    GOOGLE_CLIENT_ID: str = Field(default="", description="Google OAuth2 Client ID")
+    GOOGLE_CLIENT_SECRET: str = Field(
+        default="", description="Google OAuth2 Client Secret"
+    )
+    FRONTEND_URL: str = Field(
+        default="http://localhost:3000", description="Primary frontend origin URL"
+    )
+    GOOGLE_OAUTH_REDIRECT_URI: str = Field(
+        default="http://localhost:3000/auth/callback",
+        description="Google OAuth2 callback URI matching Google Cloud Console",
+    )
+    CORS_ORIGINS: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000",
+        description="Comma-separated allowed CORS origins",
+    )
+    JWT_SECRET_KEY: str = Field(
+        default="temporary_development_secret_key_change_in_production",
+        description="Secret key for signing JWT tokens",
+    )
+    JWT_ALGORITHM: str = Field(
+        default="HS256", description="JWT cryptographic algorithm"
+    )
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(
+        default=60, description="Short-lived access token lifetime (minutes)"
+    )
+    REFRESH_TOKEN_EXPIRE_DAYS: int = Field(
+        default=14, description="Refresh token lifetime (days)"
+    )
+    GUEST_DOC_TTL_MINUTES: int = Field(
+        default=30,
+        ge=1,
+        le=240,
+        description="Ephemeral TTL for temporary guest document sessions (minutes)",
+    )
+
+    # --- Cloudinary Storage (Avatars, Thumbnails, Profile Images) ---
+    CLOUDINARY_CLOUD_NAME: str = Field(
+        default="", description="Cloudinary account cloud name"
+    )
+    CLOUDINARY_API_KEY: str = Field(default="", description="Cloudinary API key")
+    CLOUDINARY_API_SECRET: str = Field(default="", description="Cloudinary API secret")
+
+    # --- Groq LLM Inference Settings ---
+    GROQ_API_KEY: str = Field(
+        default="",
+        description="API key for Groq Cloud. Can be left empty for mocked/offline testing.",
+    )
+    GROQ_MODEL: str = Field(
+        default="openai/gpt-oss-120b",
+        description="Default Groq LLM model identifier for generation.",
+    )
+    GROQ_TEMPERATURE: float = Field(
+        default=0.1,
+        ge=0.0,
+        le=2.0,
+        description="Sampling temperature. Low values (0.1) enforce deterministic factual grounding.",
+    )
+    GROQ_MAX_TOKENS: int = Field(
+        default=1024,
+        ge=64,
+        le=8192,
+        description="Maximum number of completion tokens generated per query.",
+    )
+    GROQ_MAX_CONCURRENT_REQUESTS: int = Field(default=1, ge=1, le=32)
+    GROQ_MIN_REQUEST_INTERVAL_SECONDS: float = Field(default=2.2, ge=0.0, le=60.0)
+    GROQ_MAX_RETRIES: int = Field(default=4, ge=0, le=8)
+    GROQ_MAX_RATE_LIMIT_RETRIES: int = Field(default=1, ge=0, le=3)
+    GROQ_REQUEST_TIMEOUT_SECONDS: float = Field(default=30.0, ge=5.0, le=300.0)
+    # Benchmark answer generation and evaluation judging. Normal chat stays on Groq.
+    NVIDIA_API_KEY: str = Field(
+        default="", description="NVIDIA NIM API key for benchmark evaluation."
+    )
+    NVIDIA_NEMOTRON_MODEL: str = Field(default="nvidia/nemotron-3-ultra-550b-a55b")
+    NVIDIA_NIM_BASE_URL: str = Field(default="https://integrate.api.nvidia.com/v1")
+    NVIDIA_EVALUATION_MAX_TOKENS: int = Field(default=1024, ge=64, le=8192)
+    NVIDIA_REQUEST_TIMEOUT_SECONDS: float = Field(default=60.0, ge=5.0, le=300.0)
+    NVIDIA_EVALUATION_MAX_CONCURRENCY: int = Field(default=3, ge=1, le=16)
+    EVALUATION_MAX_CONCURRENCY: int = Field(default=1, ge=1, le=16)
+    EVALUATION_CASE_TIMEOUT_SECONDS: float = Field(default=180.0, ge=10.0, le=3600.0)
+    EVALUATION_PROVIDER_WAIT_TIMEOUT_SECONDS: float = Field(
+        default=300.0, ge=0.0, le=1800.0
+    )
+    EVALUATION_HEARTBEAT_INTERVAL_SECONDS: float = Field(default=10.0, ge=2.0, le=120.0)
+
+    # --- Embedding Model Settings ---
+    EMBEDDING_MODEL_NAME: str = Field(
+        default="BAAI/bge-small-en-v1.5",
+        description="Identifier for FastEmbed ONNX embedding model (~90MB RAM footprint).",
+    )
+    EMBEDDING_DIMENSION: int = Field(
+        default=384,
+        description="Vector dimensionality of the embedding model (384 for bge-small, 768 for bge-base).",
+    )
+
+    # --- Qdrant Vector Database Settings ---
+    QDRANT_URL: str = Field(
+        default=":memory:",
+        description="Qdrant connection string: ':memory:' for tests, local path, or cloud cluster URL.",
+    )
+    QDRANT_API_KEY: str = Field(
+        default="",
+        description="API key for authenticated Qdrant Cloud clusters (optional for local/memory mode).",
+    )
+    QDRANT_COLLECTION_NAME: str = Field(
+        default="production_rag_docs",
+        description="Name of the Qdrant collection storing document chunk vectors.",
+    )
+    QDRANT_TIMEOUT_SECONDS: float = Field(
+        default=45.0,
+        ge=5.0,
+        le=300.0,
+        description="Network and SSL request timeout in seconds for Qdrant operations.",
+    )
+    QDRANT_PREFER_GRPC: bool = Field(
+        default=True,
+        description="Prefer persistent gRPC channel over HTTP REST for lower latency and TLS reuse.",
+    )
+    QDRANT_MAX_RETRIES: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description="Maximum retry attempts on transient network or SSL timeout errors.",
+    )
+
+    # --- Advanced Retrieval & Reranking Settings ---
+    RETRIEVAL_DEFAULT_STRATEGY: str = Field(
+        default="hybrid",
+        description="Default strategy: 'dense', 'bm25', 'hybrid', or 'hybrid_rerank'.",
+    )
+    RRF_K: int = Field(
+        default=60,
+        ge=1,
+        le=200,
+        description="Reciprocal Rank Fusion smoothing constant k (standard literature default: 60).",
+    )
+    RERANKER_MODEL_NAME: str = Field(
+        default="cross-encoder/ms-marco-MiniLM-L-6-v2",
+        description="Cross-encoder model for re-ranking candidates (~80MB footprint, fast CPU inference).",
+    )
+    RETRIEVAL_SCORE_THRESHOLD: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Relevance score gating threshold to discard noise passages before LLM synthesis.",
+    )
+
+    # --- Query Intelligence & Conversation Memory ---
+    DEFAULT_QUERY_MODE: str = Field(
+        default="rewrite",
+        description="Query processing strategy: 'direct', 'rewrite', 'decompose', 'hyde', 'step_back', 'multi_query'.",
+    )
+    MAX_CONVERSATION_TURNS: int = Field(
+        default=6,
+        ge=1,
+        le=30,
+        description="Maximum turns of historical dialogue retained for coreference and context window management.",
+    )
+
+    # --- Citations & Guardrails (Milestone 5) ---
+    GUARDRAILS_ENABLED: bool = Field(
+        default=True,
+        description="Master switch for input/output guardrails and prompt injection checks.",
+    )
+    MAX_QUERY_LENGTH: int = Field(
+        default=4096,
+        ge=50,
+        le=16384,
+        description="Maximum allowed characters in a user query.",
+    )
+    MIN_DENSE_RELEVANCE_SCORE: float = Field(
+        default=0.25,
+        ge=-1.0,
+        le=1.0,
+        description="Minimum Cosine similarity score required to consider dense retrieval grounded.",
+    )
+    MIN_BM25_RELEVANCE_SCORE: float = Field(
+        default=0.05,
+        ge=0.0,
+        description="Minimum BM25 score required to consider lexical retrieval grounded.",
+    )
+    MIN_RRF_RELEVANCE_SCORE: float = Field(
+        default=0.005,
+        ge=0.0,
+        description="Minimum RRF score required to consider hybrid retrieval grounded.",
+    )
+    BLOCKED_TOPICS: str = Field(
+        default="malware_creation,csam,self_harm,bomb_making,illegal_exploitation",
+        description="Comma-separated list of restricted topic keywords/categories.",
+    )
+    HALLUCINATION_RISK_HIGH_THRESHOLD: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        description="Minimum lexical/entity overlap grounding score below which hallucination risk is flagged high.",
+    )
+
+    # --- Ingestion & Chunking Defaults ---
+    DEFAULT_CHUNK_SIZE: int = Field(
+        default=500,
+        ge=50,
+        le=4000,
+        description="Default target chunk size in characters for recursive chunking.",
+    )
+    DEFAULT_CHUNK_OVERLAP: int = Field(
+        default=50,
+        ge=0,
+        le=1000,
+        description="Default character overlap between adjacent chunks to maintain context continuity.",
+    )
+    MAX_UPLOAD_SIZE_MB: int = Field(
+        default=50,
+        ge=1,
+        le=1024,
+        description="Maximum allowable file upload size in megabytes.",
+    )
+    MAX_UPLOAD_SIZE_BYTES: int = Field(
+        default=50 * 1024 * 1024,  # 50 MB
+        description="Maximum allowable file upload size in bytes (protects memory).",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def sync_upload_limits(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            mb = data.get("MAX_UPLOAD_SIZE_MB")
+            raw_bytes = data.get("MAX_UPLOAD_SIZE_BYTES")
+            if mb is not None:
+                try:
+                    mb_int = int(mb)
+                    # If MAX_UPLOAD_SIZE_MB is explicitly specified, calculate MAX_UPLOAD_SIZE_BYTES
+                    if (
+                        raw_bytes is None
+                        or raw_bytes == 10485760
+                        or raw_bytes == "10485760"
+                    ):
+                        data["MAX_UPLOAD_SIZE_BYTES"] = mb_int * 1024 * 1024
+                except (ValueError, TypeError):
+                    pass
+            elif raw_bytes is not None:
+                try:
+                    b_int = int(raw_bytes)
+                    data["MAX_UPLOAD_SIZE_MB"] = max(1, b_int // (1024 * 1024))
+                except (ValueError, TypeError):
+                    pass
+        return data
+
+    # --- Cloud Connectors (Milestone 5B: Google Drive) ---
+    GOOGLE_DRIVE_SERVICE_ACCOUNT_INFO: str = Field(
+        default="",
+        description="Optional JSON string or path to Google Cloud service account credentials file.",
+    )
+    GOOGLE_DRIVE_FOLDER_ID: str = Field(
+        default="",
+        description="Optional default Google Drive folder ID to filter sync or browsing.",
+    )
+    GOOGLE_DRIVE_REDIRECT_URI: str = Field(
+        default="",
+        description="Google Drive OAuth redirect URI (defaults to GOOGLE_OAUTH_REDIRECT_URI).",
+    )
+    GOOGLE_PICKER_API_KEY: str = Field(
+        default="",
+        description="Google API key restricted for Google Picker browser integration.",
+    )
+    GOOGLE_API_KEY: str = Field(
+        default="",
+        description="Fallback Google Cloud API key if GOOGLE_PICKER_API_KEY is unset.",
+    )
+    GOOGLE_APP_ID: str = Field(
+        default="",
+        description="Google Cloud Project Number for Picker (defaults to prefix of GOOGLE_CLIENT_ID).",
+    )
+    DRIVE_TOKEN_ENCRYPTION_KEY: str = Field(
+        default="",
+        description="Dedicated encryption secret for per-user OAuth tokens (falls back to derived JWT_SECRET_KEY).",
+    )
+    GOOGLE_DRIVE_MOCK_MODE: bool = Field(
+        default=True,
+        description="Whether to use mock Google Drive responses when real credentials are not supplied.",
+    )
+
+    # --- Observability with Langfuse (Milestone 7) ---
+    LANGFUSE_PUBLIC_KEY: str = Field(
+        default="",
+        description="Langfuse project public API key for telemetry publishing.",
+    )
+    LANGFUSE_SECRET_KEY: str = Field(
+        default="",
+        description="Langfuse project secret API key.",
+    )
+    LANGFUSE_HOST: str = Field(
+        default="https://cloud.langfuse.com",
+        description="Langfuse cloud or self-hosted server instance endpoint.",
+    )
+    LANGFUSE_ENABLED: bool = Field(
+        default=True,
+        description="Master switch for Langfuse distributed tracing and span capture.",
+    )
+    LANGFUSE_MOCK_MODE: bool = Field(
+        default=True,
+        description="Fallback to in-memory trace recorder when live keys are not configured.",
+    )
+    LANGFUSE_MASK_PII: bool = Field(
+        default=True,
+        description="Mask emails, phone numbers, and potential secrets in traces before export.",
+    )
+
+    # --- Owner notifications ---
+    RESEND_API_KEY: str = Field(default="", description="Backend-only Resend API key.")
+    OWNER_NOTIFICATION_EMAIL: str = Field(
+        default="", description="Destination for negative response feedback alerts."
+    )
+    EMAIL_FROM: str = Field(default="", description="Verified Resend sender address.")
+
+    # --- A/B Testing & Pipeline Optimization (Milestone 8) ---
+    EXPERIMENTS_ENABLED: bool = Field(
+        default=True,
+        description="Master switch for A/B testing and dynamic pipeline routing.",
+    )
+    DEFAULT_EXPERIMENT_NAME: str = Field(
+        default="rag_retrieval_v1",
+        description="Active default experiment identifier for unassigned traffic.",
+    )
+    EXPERIMENT_FALLBACK_STRATEGY: str = Field(
+        default="hybrid",
+        description="Fallback retrieval strategy if an experimental variant encounters an error.",
+    )
+
+    model_config = SettingsConfigDict(
+        env_file=(".env", "backend/.env"),
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+        extra="ignore",
+    )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return a cached, singleton instance of application Settings.
+
+    Using @lru_cache ensures .env is read and validated exactly once during the
+    application lifecycle, eliminating redundant disk I/O.
+    """
+    return Settings()

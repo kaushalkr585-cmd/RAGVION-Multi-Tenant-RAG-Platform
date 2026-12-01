@@ -1,0 +1,1767 @@
+"""Chat, Persistent Conversation Threads, and SSE Streaming Endpoints."""
+
+import asyncio
+import json
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, AsyncIterator, Dict, List, Optional
+from uuid import uuid4
+
+import anyio
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.api.deps import (
+    get_experiment_manager,
+    get_input_guardrail,
+    get_llm_client,
+    get_query_transformer,
+    get_rag_workflow,
+)
+from app.core.config import Settings, get_settings
+from app.core.errors import AppException, LLMInferenceError, VectorStoreError
+from app.core.logging import get_logger
+from app.core.security import get_current_user
+from app.db.database import SessionLocal, get_db
+from app.db.models import (
+    Conversation,
+    ConversationPinOrderRecord,
+    ConversationStateRecord,
+    DocumentRecord,
+    MessageRecord,
+    User,
+)
+from app.experiments.manager import ExperimentManager
+from app.generation.groq_client import GroqLLMClient
+from app.generation.prompt_templates import build_selected_context_query
+from app.guardrails.input_guard import InputGuardrail
+from app.guardrails.relevance import (
+    UNSUPPORTED_REFUSAL_MESSAGE,
+    is_document_overview_query,
+)
+from app.intelligence.graph import RAGWorkflowOrchestrator
+from app.intelligence.query_transform import QueryTransformer
+from app.schemas.chat import (
+    ChatMessage,
+    ChatRequest,
+    ChatResponse,
+    ConversationCreateRequest,
+    ConversationOut,
+    ConversationStateUpdateRequest,
+    ConversationUpdateRequest,
+    EditMessageRequest,
+    MessageOut,
+    QueryModeType,
+)
+from app.schemas.guardrails import GuardrailReport, InputValidationResult
+from app.services.document_ingestion import resolve_user_workspace
+
+router = APIRouter(prefix="/chat", tags=["Chat"])
+logger = get_logger(__name__)
+
+
+def _ensure_user_conversation(
+    db: Session,
+    owner_id: str,
+    conversation_id: Optional[str],
+    workspace_id: Optional[str],
+    first_prompt: Optional[str] = None,
+) -> Conversation:
+    resolved_ws = resolve_user_workspace(db, owner_id, workspace_id)
+    if conversation_id:
+        existing = (
+            db.query(Conversation)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.owner_id == owner_id,
+                Conversation.is_deleted.is_(False),
+            )
+            .first()
+        )
+        if existing:
+            return existing
+        # Verify caller is not trying to hijack someone else's existing conversation ID
+        other = (
+            db.query(Conversation).filter(Conversation.id == conversation_id).first()
+        )
+        if other and other.owner_id != owner_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied to requested conversation.",
+            )
+
+    title = (first_prompt or "New Conversation").strip()[:72] or "New Conversation"
+    conv = Conversation(
+        id=conversation_id or str(uuid4()),
+        owner_id=owner_id,
+        workspace_id=resolved_ws,
+        title=title,
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    return conv
+
+
+def _user_has_documents(
+    owner_id: str,
+    workspace_id: str,
+    document_id: Optional[str],
+) -> bool:
+    """Return True if the active user workspace contains at least one uploaded document."""
+    with SessionLocal() as bg_db:
+        q = bg_db.query(DocumentRecord).filter(
+            DocumentRecord.owner_id == owner_id,
+            DocumentRecord.is_deleted.is_(False),
+        )
+        if document_id:
+            q = q.filter(DocumentRecord.id == document_id)
+        elif workspace_id:
+            q = q.filter(DocumentRecord.workspace_id == workspace_id)
+        return q.count() > 0
+
+
+def _diagnose_empty_retrieval(
+    owner_id: str,
+    workspace_id: str,
+    document_id: Optional[str],
+) -> tuple[str, str]:
+    """Distinguish empty workspace vs pending/failed ingestion vs zero vector matches."""
+    with SessionLocal() as bg_db:
+        q = bg_db.query(DocumentRecord).filter(
+            DocumentRecord.owner_id == owner_id,
+            DocumentRecord.is_deleted.is_(False),
+        )
+        if document_id:
+            q = q.filter(DocumentRecord.id == document_id)
+        elif workspace_id:
+            q = q.filter(DocumentRecord.workspace_id == workspace_id)
+        docs = q.all()
+
+    if not docs:
+        return (
+            "no_documents_uploaded",
+            "No documents are currently uploaded in this workspace. Please upload a PDF, DOCX, CSV, XLSX, TXT, or Markdown file first.",
+        )
+
+    pending = [
+        d
+        for d in docs
+        if d.status
+        in ("queued", "validating", "extracting", "chunking", "embedding", "indexing")
+    ]
+    if pending:
+        names = ", ".join(d.filename for d in pending[:3])
+        return (
+            "ingestion_in_progress",
+            f"Uploaded document(s) ({names}) are still being indexed (current stage: {pending[0].status}). Please try again in a few seconds.",
+        )
+
+    failed = [d for d in docs if d.status == "failed" or d.chunk_count == 0]
+    completed = [d for d in docs if d.status == "completed" and d.chunk_count > 0]
+    if failed and not completed:
+        err = failed[0].error_details or "Zero text chunks produced."
+        return (
+            "ingestion_failed_or_not_indexed",
+            f"Document '{failed[0].filename}' has no indexed chunks ({err}). Check the Documents tab and click Retry.",
+        )
+
+    return (
+        "no_matching_passages",
+        "Zero relevant passages were retrieved from your indexed documents (retrieved_chunks=0). Try rephrasing or widening your selected documents.",
+    )
+
+
+def _persist_chat_exchange(
+    db: Session,
+    conv: Conversation,
+    user_message: str,
+    assistant_message: str,
+    sources: List[Dict[str, Any]],
+    citations: List[Dict[str, Any]],
+    guardrails: Optional[Dict[str, Any]],
+    execution_trace: List[str],
+    strategy_used: str,
+    query_mode_used: str,
+    latency_ms: float,
+    trace_id: Optional[str],
+    variant_name: Optional[str] = None,
+    conversation_mode: str = "rag",
+    replace_message_id: Optional[str] = None,
+) -> None:
+    prompt_toks = max(1, len(user_message) // 4)
+    comp_toks = max(1, len(assistant_message) // 4)
+    g_payload = dict(guardrails) if guardrails else {}
+    g_payload["execution_trace"] = execution_trace
+    g_payload["query_mode_used"] = query_mode_used
+    g_payload["conversation_mode"] = conversation_mode
+    exchange_time = datetime.now(timezone.utc)
+
+    if replace_message_id:
+        user_row = (
+            db.query(MessageRecord)
+            .filter(
+                MessageRecord.id == replace_message_id,
+                MessageRecord.conversation_id == conv.id,
+                MessageRecord.owner_id == conv.owner_id,
+                MessageRecord.role == "user",
+            )
+            .first()
+        )
+        if not user_row:
+            raise HTTPException(status_code=404, detail="Edited message not found.")
+        user_row.content = user_message
+    else:
+        db.add(
+            MessageRecord(
+                conversation_id=conv.id,
+                owner_id=conv.owner_id,
+                role="user",
+                content=user_message,
+                created_at=exchange_time,
+            )
+        )
+    db.add(
+        MessageRecord(
+            conversation_id=conv.id,
+            owner_id=conv.owner_id,
+            role="assistant",
+            content=assistant_message,
+            sources_json=sources,
+            citations_json=citations,
+            guardrails_json=g_payload,
+            strategy_used=strategy_used,
+            variant_name=variant_name,
+            prompt_tokens=prompt_toks,
+            completion_tokens=comp_toks,
+            latency_ms=round(latency_ms, 2),
+            trace_id=trace_id,
+            created_at=exchange_time + timedelta(microseconds=1),
+        )
+    )
+    if conv.title == "New Conversation" and user_message.strip():
+        conv.title = user_message.strip()[:72]
+    conv.updated_at = datetime.now(timezone.utc)
+    db.commit()
+
+
+@router.get(
+    "/conversations",
+    response_model=List[ConversationOut],
+    summary="List persisted conversations",
+)
+async def list_conversations(
+    workspace_id: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    archived: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> List[ConversationOut]:
+    query = (
+        db.query(Conversation)
+        .outerjoin(
+            ConversationStateRecord,
+            ConversationStateRecord.conversation_id == Conversation.id,
+        )
+        .outerjoin(
+            ConversationPinOrderRecord,
+            ConversationPinOrderRecord.conversation_id == Conversation.id,
+        )
+        .filter(
+            Conversation.owner_id == current_user.id,
+            Conversation.is_deleted.is_(False),
+            func.coalesce(ConversationStateRecord.is_archived, False).is_(archived),
+        )
+    )
+    if workspace_id:
+        query = query.filter(Conversation.workspace_id == workspace_id)
+    if search and search.strip():
+        query = query.filter(Conversation.title.ilike(f"%{search.strip()}%"))
+    convs = (
+        query.order_by(
+            func.coalesce(ConversationStateRecord.is_pinned, False).desc(),
+            ConversationPinOrderRecord.pinned_at.desc().nullslast(),
+            Conversation.updated_at.desc(),
+        )
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    states = (
+        {
+            state.conversation_id: state
+            for state in db.query(ConversationStateRecord)
+            .filter(ConversationStateRecord.conversation_id.in_([c.id for c in convs]))
+            .all()
+        }
+        if convs
+        else {}
+    )
+    pin_orders = (
+        {
+            pin.conversation_id: pin
+            for pin in db.query(ConversationPinOrderRecord)
+            .filter(
+                ConversationPinOrderRecord.conversation_id.in_([c.id for c in convs])
+            )
+            .all()
+        }
+        if convs
+        else {}
+    )
+
+    result: List[ConversationOut] = []
+    for c in convs:
+        msg_count = (
+            db.query(MessageRecord)
+            .filter(MessageRecord.conversation_id == c.id)
+            .count()
+        )
+        result.append(
+            ConversationOut(
+                id=c.id,
+                workspace_id=c.workspace_id,
+                title=c.title,
+                message_count=msg_count,
+                created_at=c.created_at.isoformat(),
+                updated_at=c.updated_at.isoformat(),
+                is_pinned=bool(getattr(states.get(c.id), "is_pinned", False)),
+                is_unread=bool(getattr(states.get(c.id), "is_unread", False)),
+                is_archived=bool(getattr(states.get(c.id), "is_archived", False)),
+                pinned_at=pin_orders[c.id].pinned_at.isoformat()
+                if c.id in pin_orders
+                else None,
+            )
+        )
+    return result
+
+
+@router.post(
+    "/conversations",
+    response_model=ConversationOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create new conversation",
+)
+async def create_conversation(
+    payload: ConversationCreateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ConversationOut:
+    conv = _ensure_user_conversation(
+        db=db,
+        owner_id=current_user.id,
+        conversation_id=None,
+        workspace_id=payload.workspace_id,
+        first_prompt=payload.title,
+    )
+    return ConversationOut(
+        id=conv.id,
+        workspace_id=conv.workspace_id,
+        title=conv.title,
+        message_count=0,
+        created_at=conv.created_at.isoformat(),
+        updated_at=conv.updated_at.isoformat(),
+    )
+
+
+@router.patch(
+    "/conversations/{conversation_id}",
+    response_model=ConversationOut,
+    summary="Rename conversation",
+)
+async def update_conversation(
+    conversation_id: str,
+    payload: ConversationUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ConversationOut:
+    conv = (
+        db.query(Conversation)
+        .filter(
+            Conversation.id == conversation_id,
+            Conversation.owner_id == current_user.id,
+            Conversation.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if not conv:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found."
+        )
+    conv.title = payload.title.strip()
+    conv.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(conv)
+    msg_count = (
+        db.query(MessageRecord).filter(MessageRecord.conversation_id == conv.id).count()
+    )
+    return ConversationOut(
+        id=conv.id,
+        workspace_id=conv.workspace_id,
+        title=conv.title,
+        message_count=msg_count,
+        created_at=conv.created_at.isoformat(),
+        updated_at=conv.updated_at.isoformat(),
+    )
+
+
+@router.delete(
+    "/conversations/{conversation_id}",
+    status_code=status.HTTP_200_OK,
+    summary="Delete conversation",
+)
+async def delete_conversation(
+    conversation_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    conv = (
+        db.query(Conversation)
+        .filter(
+            Conversation.id == conversation_id,
+            Conversation.owner_id == current_user.id,
+            Conversation.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if not conv:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found."
+        )
+    db.delete(conv)
+    db.commit()
+    return {"status": "deleted", "conversation_id": conversation_id, "permanent": True}
+
+
+@router.patch(
+    "/conversations/{conversation_id}/messages/{message_id}",
+    summary="Edit a user message and discard its later turns",
+)
+async def edit_user_message(
+    conversation_id: str,
+    message_id: str,
+    payload: EditMessageRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    conv = (
+        db.query(Conversation)
+        .filter(
+            Conversation.id == conversation_id,
+            Conversation.owner_id == current_user.id,
+            Conversation.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    rows = (
+        db.query(MessageRecord)
+        .filter(MessageRecord.conversation_id == conv.id)
+        .order_by(MessageRecord.created_at.asc(), MessageRecord.id.asc())
+        .all()
+    )
+    edit_index = next((i for i, row in enumerate(rows) if row.id == message_id), None)
+    if (
+        edit_index is None
+        or rows[edit_index].owner_id != current_user.id
+        or rows[edit_index].role != "user"
+    ):
+        raise HTTPException(status_code=404, detail="User message not found.")
+    edited_content = payload.content.strip()
+    if not edited_content:
+        raise HTTPException(status_code=422, detail="Message cannot be empty.")
+    rows[edit_index].content = edited_content
+    for row in rows[edit_index + 1 :]:
+        db.delete(row)
+    conv.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return {
+        "message_id": message_id,
+        "content": edited_content,
+        "discarded_later_turns": len(rows) - edit_index - 1,
+    }
+
+
+@router.patch(
+    "/conversations/{conversation_id}/state",
+    response_model=ConversationOut,
+    summary="Update sidebar conversation state",
+)
+async def update_conversation_state(
+    conversation_id: str,
+    payload: ConversationStateUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ConversationOut:
+    conv = (
+        db.query(Conversation)
+        .filter(
+            Conversation.id == conversation_id,
+            Conversation.owner_id == current_user.id,
+            Conversation.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    state = (
+        db.query(ConversationStateRecord)
+        .filter_by(conversation_id=conversation_id)
+        .first()
+    )
+    if not state:
+        state = ConversationStateRecord(conversation_id=conversation_id)
+        db.add(state)
+    was_pinned = bool(state.is_pinned)
+    for field in ("is_pinned", "is_unread", "is_archived"):
+        value = getattr(payload, field)
+        if value is not None:
+            setattr(state, field, value)
+    pin_order = (
+        db.query(ConversationPinOrderRecord)
+        .filter_by(conversation_id=conversation_id)
+        .first()
+    )
+    if payload.is_pinned is True and (not was_pinned or pin_order is None):
+        if pin_order is None:
+            pin_order = ConversationPinOrderRecord(conversation_id=conversation_id)
+            db.add(pin_order)
+        pin_order.pinned_at = datetime.now(timezone.utc)
+    elif payload.is_pinned is False and pin_order is not None:
+        db.delete(pin_order)
+    db.commit()
+    db.refresh(state)
+    if pin_order is not None and state.is_pinned:
+        db.refresh(pin_order)
+    count = (
+        db.query(MessageRecord).filter(MessageRecord.conversation_id == conv.id).count()
+    )
+    return ConversationOut(
+        id=conv.id,
+        workspace_id=conv.workspace_id,
+        title=conv.title,
+        message_count=count,
+        created_at=conv.created_at.isoformat(),
+        updated_at=conv.updated_at.isoformat(),
+        is_pinned=state.is_pinned,
+        is_unread=state.is_unread,
+        is_archived=state.is_archived,
+        pinned_at=pin_order.pinned_at.isoformat()
+        if state.is_pinned and pin_order
+        else None,
+    )
+
+
+@router.get(
+    "/conversations/{conversation_id}/messages",
+    response_model=List[MessageOut],
+    summary="Load persisted messages",
+)
+async def get_conversation_messages(
+    conversation_id: str,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> List[MessageOut]:
+    conv = (
+        db.query(Conversation)
+        .filter(
+            Conversation.id == conversation_id,
+            Conversation.owner_id == current_user.id,
+            Conversation.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if not conv:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found."
+        )
+
+    rows = (
+        db.query(MessageRecord)
+        .filter(MessageRecord.conversation_id == conv.id)
+        .order_by(MessageRecord.created_at.asc(), MessageRecord.id.asc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return [
+        MessageOut(
+            id=r.id,
+            conversation_id=r.conversation_id,
+            role=r.role,
+            content=r.content,
+            sources=r.sources_json or [],
+            citations=r.citations_json or [],
+            guardrails={
+                k: v
+                for k, v in (r.guardrails_json or {}).items()
+                if k not in ("execution_trace", "query_mode_used", "conversation_mode")
+            }
+            if r.guardrails_json
+            else None,
+            execution_trace=(r.guardrails_json or {}).get("execution_trace", []),
+            strategy_used=r.strategy_used,
+            query_mode_used=(r.guardrails_json or {}).get("query_mode_used"),
+            conversation_mode=(r.guardrails_json or {}).get("conversation_mode"),
+            tokens_used=(r.prompt_tokens + r.completion_tokens)
+            if (r.prompt_tokens or r.completion_tokens)
+            else None,
+            latency_ms=r.latency_ms,
+            trace_id=r.trace_id,
+            created_at=r.created_at.isoformat(),
+        )
+        for r in rows
+    ]
+
+
+@router.post(
+    "/completions",
+    response_model=ChatResponse,
+    summary="Ask a question against tenant-isolated documents with citations & guardrails",
+)
+async def chat_completions(
+    request: ChatRequest,
+    x_experiment_id: Optional[str] = Header(default=None, alias="X-Experiment-Id"),
+    x_variant_override: Optional[str] = Header(
+        default=None, alias="X-Variant-Override"
+    ),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    workflow: RAGWorkflowOrchestrator = Depends(get_rag_workflow),
+    experiment_mgr: ExperimentManager = Depends(get_experiment_manager),
+    settings: Settings = Depends(get_settings),
+) -> ChatResponse:
+    """Execute end-to-end question answering through compiled guarded LangGraph state machine."""
+    start_time = time.perf_counter()
+    active_user_id = current_user.id
+    conv = _ensure_user_conversation(
+        db=db,
+        owner_id=active_user_id,
+        conversation_id=request.conversation_id,
+        workspace_id=request.workspace_id,
+        first_prompt=request.message,
+    )
+    if request.replace_message_id:
+        edited_row = (
+            db.query(MessageRecord)
+            .filter(
+                MessageRecord.id == request.replace_message_id,
+                MessageRecord.conversation_id == conv.id,
+                MessageRecord.owner_id == active_user_id,
+                MessageRecord.role == "user",
+            )
+            .first()
+        )
+        if not edited_row or edited_row.content != request.message:
+            raise HTTPException(status_code=404, detail="Edited message not found.")
+        workflow.memory.clear(conv.id)
+
+    exp_id = x_experiment_id or request.experiment_id
+    var_override = x_variant_override or request.variant_override
+    assignment = experiment_mgr.assign_variant(
+        experiment_id=exp_id,
+        user_id=active_user_id,
+        session_id=conv.id,
+        override_variant=var_override,
+    )
+
+    effective_strategy = request.strategy or assignment.config.retrieval_strategy
+    effective_query_mode = request.query_mode or assignment.config.query_mode
+    effective_top_k = request.top_k or assignment.config.top_k
+    effective_threshold = request.score_threshold
+
+    try:
+        has_user_docs = _user_has_documents(
+            active_user_id, conv.workspace_id, request.document_id
+        )
+        history = (
+            request.history
+            if request.history is not None
+            else workflow.memory.get_history(conv.id)
+        )
+        recalled_memory = workflow.memory.get_relevant_memory_message(
+            owner_id=active_user_id,
+            query=request.message,
+            exclude_conversation_id=conv.id,
+        )
+        if recalled_memory:
+            history = [*history[-7:], recalled_memory]
+        input_state: Dict[str, Any] = {
+            "query": request.message,
+            "selected_context": request.selected_context,
+            "conversation_id": conv.id,
+            "history": history,
+            "strategy": effective_strategy,
+            "query_mode": effective_query_mode,
+            "top_k": effective_top_k,
+            "document_id": request.document_id,
+            "workspace_id": conv.workspace_id,
+            "user_id": active_user_id,
+            "has_user_documents": has_user_docs,
+            "cached_last_mode": workflow.memory.get_last_mode(conv.id),
+            "score_threshold": effective_threshold,
+            "enable_guardrails": request.enable_guardrails
+            and settings.GUARDRAILS_ENABLED,
+            "metadata": {
+                "experiment_id": assignment.experiment_id,
+                "variant_name": assignment.variant_name,
+            },
+        }
+
+        final_state = await workflow.ainvoke(input_state)
+        duration_ms = (time.perf_counter() - start_time) * 1000.0
+        conv_mode = final_state.get("conversation_mode", "rag")
+
+        trace_id = final_state.get("trace_id")
+        guardrail_report = final_state.get("guardrail_report")
+        unsupported = (
+            guardrail_report.unsupported_question if guardrail_report else False
+        )
+        experiment_mgr.record_impression(
+            experiment_id=assignment.experiment_id,
+            variant_name=assignment.variant_name,
+            user_id=active_user_id,
+            trace_id=trace_id,
+            latency_ms=duration_ms,
+            unsupported=unsupported,
+        )
+
+        sources = final_state.get("retrieved_chunks", [])
+        citations = final_state.get("citations", [])
+        logger.info(
+            f"[llm-route] endpoint=completions mode={conv_mode} retrieval_triggered={not final_state.get('skip_retrieval', False)} "
+            f"retrieved_chunks={len(sources)} llm_provider=groq llm_model={workflow.llm.model} total_ms={duration_ms:.1f}"
+        )
+        _persist_chat_exchange(
+            db=db,
+            conv=conv,
+            user_message=request.message,
+            assistant_message=final_state["answer"],
+            sources=[s.model_dump() for s in sources],
+            citations=[c.model_dump() for c in citations],
+            guardrails=guardrail_report.model_dump() if guardrail_report else None,
+            execution_trace=final_state.get("execution_trace", []),
+            strategy_used=effective_strategy,
+            query_mode_used=effective_query_mode,
+            latency_ms=duration_ms,
+            trace_id=trace_id,
+            conversation_mode=conv_mode,
+            replace_message_id=request.replace_message_id,
+        )
+
+        return ChatResponse(
+            answer=final_state["answer"],
+            conversation_id=conv.id,
+            sources=sources,
+            citations=citations,
+            guardrails=guardrail_report,
+            model=workflow.llm.model,
+            conversation_mode=conv_mode,  # type: ignore[arg-type]
+            retrieval_count=len(sources),
+            strategy_used=effective_strategy,
+            query_mode_used=effective_query_mode,
+            rewritten_query=final_state.get("transformed_query"),
+            sub_queries=final_state.get("sub_queries", []),
+            execution_trace=final_state.get("execution_trace", []),
+            suggested_follow_ups=final_state.get("suggested_follow_ups", []),
+            execution_time_ms=round(duration_ms, 2),
+            trace_id=trace_id,
+            experiment_id=assignment.experiment_id,
+            variant_name=assignment.variant_name,
+        )
+
+    except LLMInferenceError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=e.message
+        ) from e
+    except AppException as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=e.message
+        ) from e
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Chat generation failed: {str(e)}",
+        ) from e
+
+
+@router.post(
+    "/stream",
+    summary="Stream guarded answer tokens in real time via Server-Sent Events (SSE)",
+)
+async def chat_stream(
+    request: ChatRequest,
+    http_request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    workflow: RAGWorkflowOrchestrator = Depends(get_rag_workflow),
+    experiment_mgr: ExperimentManager = Depends(get_experiment_manager),
+    llm: GroqLLMClient = Depends(get_llm_client),
+    settings: Settings = Depends(get_settings),
+) -> StreamingResponse:
+    """Stream answer token deltas followed by verified citations, trace telemetry, and DB persistence."""
+    request_id = uuid4().hex[:12]
+    start_time = time.perf_counter()
+    active_user_id = current_user.id
+    conv = _ensure_user_conversation(
+        db=db,
+        owner_id=active_user_id,
+        conversation_id=request.conversation_id,
+        workspace_id=request.workspace_id,
+        first_prompt=request.message,
+    )
+    conv_id = conv.id
+    conv_ws_id = conv.workspace_id
+    if request.replace_message_id:
+        edited_row = (
+            db.query(MessageRecord)
+            .filter(
+                MessageRecord.id == request.replace_message_id,
+                MessageRecord.conversation_id == conv_id,
+                MessageRecord.owner_id == active_user_id,
+                MessageRecord.role == "user",
+            )
+            .first()
+        )
+        if not edited_row or edited_row.content != request.message:
+            raise HTTPException(status_code=404, detail="Edited message not found.")
+        workflow.memory.clear(conv_id)
+
+    assignment = experiment_mgr.assign_variant(
+        experiment_id=request.experiment_id,
+        user_id=active_user_id,
+        session_id=conv_id,
+        override_variant=request.variant_override,
+    )
+
+    guardrails_active = request.enable_guardrails and settings.GUARDRAILS_ENABLED
+    effective_strategy = (
+        request.strategy or assignment.config.retrieval_strategy or "hybrid"
+    )
+    effective_query_mode = (
+        request.query_mode or assignment.config.query_mode or "rewrite"
+    )
+    effective_top_k = request.top_k or assignment.config.top_k
+    effective_threshold = request.score_threshold
+
+    async def event_generator() -> AsyncIterator[str]:
+        trace_record = workflow.observability.create_trace(
+            name="rag_stream_pipeline",
+            session_id=conv_id,
+            user_id=active_user_id,
+            tags=["stream", "rag", effective_strategy],
+            metadata={
+                "request_id": request_id,
+                "strategy": effective_strategy,
+                "query_mode": effective_query_mode,
+                "top_k": effective_top_k,
+            },
+        )
+        trace_id = trace_record.trace_id
+        stage = "init"
+        query_transform_ms = 0.0
+        embed_ms = 0.0
+        retrieval_ms = 0.0
+        rerank_ms = 0.0
+        llm_ms = 0.0
+        retrieved_count = 0
+
+        async def _emit_response_delivery(
+            events: List[str], prompt_text: str, response_text: str
+        ) -> AsyncIterator[str]:
+            with workflow.observability.span(
+                trace_id,
+                "Response Delivery",
+                metadata={"event_count": len(events)},
+            ) as delivery_span:
+                delivery_span.output_data = {"event_count": len(events)}
+                for event in events:
+                    yield event
+            workflow.observability.finalize_trace(
+                trace_id, prompt_text, response_text, model=llm.model
+            )
+
+        try:
+            trace: List[str] = ["1.request_received"]
+            sanitized_query = request.message
+
+            if guardrails_active:
+                stage = "input_guard"
+                with workflow.observability.span(
+                    trace_id,
+                    "Input Validation",
+                    span_type="guardrail",
+                    input_data={"query": request.message},
+                    metadata={"guardrails_enabled": True},
+                ) as input_span:
+                    input_res = workflow.input_guard.validate(request.message)
+                    input_span.output_data = {
+                        "is_safe": input_res.is_safe,
+                        "violations": input_res.violations,
+                    }
+                trace.append(
+                    f"input_guard:{'pass' if input_res.is_safe else 'blocked'}"
+                )
+                if not input_res.is_safe:
+                    refusal = (
+                        f"I cannot process this request: {input_res.blocked_reason}"
+                    )
+                    yield f"event: token\ndata: {json.dumps({'delta': refusal})}\n\n"
+                    report = GuardrailReport(
+                        input_safe=False,
+                        is_grounded=False,
+                        hallucination_risk="low",
+                        violations=input_res.violations,
+                        warnings=[input_res.blocked_reason or "Blocked"],
+                        tenant_user_id=active_user_id,
+                    )
+                    dur = (time.perf_counter() - start_time) * 1000.0
+                    with SessionLocal() as bg_db:
+                        c_row = (
+                            bg_db.query(Conversation)
+                            .filter(Conversation.id == conv_id)
+                            .first()
+                        )
+                        if c_row:
+                            _persist_chat_exchange(
+                                bg_db,
+                                c_row,
+                                request.message,
+                                refusal,
+                                [],
+                                [],
+                                report.model_dump(),
+                                trace,
+                                effective_strategy,
+                                effective_query_mode,
+                                dur,
+                                trace_id,
+                                replace_message_id=request.replace_message_id,
+                            )
+                    async for event in _emit_response_delivery(
+                        [
+                            f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': [], 'citations': []})}\n\n",
+                            f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'execution_trace': trace})}\n\n",
+                            "event: done\ndata: {}\n\n",
+                        ],
+                        request.message,
+                        refusal,
+                    ):
+                        yield event
+                    return
+                sanitized_query = input_res.sanitized_query
+
+            # Stage 1: Intent Routing & Query Transformation
+            stage = "query_routing"
+            history = (
+                request.history
+                if request.history is not None
+                else workflow.memory.get_history(conv_id)
+            )
+            recalled_memory = workflow.memory.get_relevant_memory_message(
+                owner_id=active_user_id,
+                query=sanitized_query,
+                exclude_conversation_id=conv_id,
+            )
+            if recalled_memory:
+                history = [*history[-7:], recalled_memory]
+            has_user_docs = _user_has_documents(
+                active_user_id, conv_ws_id, request.document_id
+            )
+            last_mode = workflow.memory.get_last_mode(conv_id)
+            with workflow.observability.span(
+                trace_id,
+                "Query Routing",
+                input_data={"query": sanitized_query},
+                metadata={"has_user_documents": has_user_docs},
+            ) as route_span:
+                route_decision = workflow.router.classify(
+                    query=sanitized_query,
+                    history=history,
+                    has_user_documents=has_user_docs,
+                    cached_last_mode=last_mode,
+                    is_llm_live=llm.is_live,
+                )
+                route_span.output_data = {
+                    "mode": route_decision.mode,
+                    "skip_retrieval": route_decision.skip_retrieval,
+                }
+            trace.append(f"route:{route_decision.mode}:{route_decision.reason}")
+
+            async def _finish_general_chat(
+                fallback_reason: Optional[str] = None,
+            ) -> AsyncIterator[str]:
+                nonlocal stage, llm_ms
+                if fallback_reason:
+                    trace.append(f"route_fallback:general_chat:{fallback_reason}")
+                stage = "generating"
+                yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Generating response via Groq...', 'request_id': request_id})}\n\n"
+                trace.append("generation:general_chat")
+                t_gen0 = time.perf_counter()
+                gen_parts: List[str] = []
+                with workflow.observability.span(
+                    trace_id,
+                    "LLM Generation and Streaming",
+                    span_type="generation",
+                    input_data={"query": sanitized_query},
+                    metadata={"model": llm.model, "mode": "general_chat"},
+                ) as generation_span:
+                    async for tok in llm.generate_general_stream(
+                        query=build_selected_context_query(
+                            sanitized_query, request.selected_context
+                        ),
+                        history=history,
+                    ):
+                        if await http_request.is_disconnected():
+                            generation_span.status = "cancelled"
+                            return
+                        gen_parts.append(tok)
+                        yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
+                    generation_span.output_data = {
+                        "completion_characters": sum(len(part) for part in gen_parts)
+                    }
+                llm_ms = (time.perf_counter() - t_gen0) * 1000.0
+                complete = "".join(gen_parts)
+                workflow.memory.add_turn(conv_id, sanitized_query, complete)
+                workflow.memory.set_last_mode(conv_id, "general_chat")
+
+                dur = (time.perf_counter() - start_time) * 1000.0
+                trace.append(f"10.response_delivered:{dur:.1f}ms")
+                g_report = GuardrailReport(
+                    input_safe=True,
+                    unsupported_question=False,
+                    is_grounded=True,
+                    hallucination_risk="low",
+                    grounding_score=1.0,
+                    warnings=["mode:general_chat"],
+                    tenant_user_id=active_user_id,
+                )
+                experiment_mgr.record_impression(
+                    experiment_id=assignment.experiment_id,
+                    variant_name=assignment.variant_name,
+                    user_id=active_user_id,
+                    trace_id=trace_id,
+                    latency_ms=dur,
+                )
+                with SessionLocal() as bg_db:
+                    c_row = (
+                        bg_db.query(Conversation)
+                        .filter(Conversation.id == conv_id)
+                        .first()
+                    )
+                    if c_row:
+                        _persist_chat_exchange(
+                            bg_db,
+                            c_row,
+                            sanitized_query,
+                            complete,
+                            [],
+                            [],
+                            g_report.model_dump(),
+                            trace,
+                            effective_strategy,
+                            effective_query_mode,
+                            dur,
+                            trace_id,
+                            conversation_mode="general_chat",
+                            replace_message_id=request.replace_message_id,
+                        )
+                logger.info(
+                    f"[llm-route request_id={request_id}] mode=general_chat retrieval_triggered={not route_decision.skip_retrieval} "
+                    f"retrieved_chunks=0 llm_provider=groq llm_model={llm.model} llm_ms={llm_ms:.1f} total_ms={dur:.1f}"
+                )
+                meta_json = json.dumps(
+                    {
+                        "conversation_id": conv_id,
+                        "trace_id": trace_id,
+                        "request_id": request_id,
+                        "model": llm.model,
+                        "conversation_mode": "general_chat",
+                        "latency_ms": round(dur, 2),
+                        "strategy": effective_strategy,
+                        "query_mode": effective_query_mode,
+                        "citations": [],
+                        "guardrails": g_report.model_dump(),
+                        "suggested_follow_ups": [],
+                        "execution_trace": trace,
+                        "experiment_id": assignment.experiment_id,
+                        "variant_name": assignment.variant_name,
+                    }
+                )
+                async for event in _emit_response_delivery(
+                    [
+                        f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': [], 'citations': []})}\n\n",
+                        f"event: metadata\ndata: {meta_json}\n\n",
+                        "event: done\ndata: {}\n\n",
+                    ],
+                    sanitized_query,
+                    complete,
+                ):
+                    yield event
+
+            if route_decision.skip_retrieval and route_decision.mode == "general_chat":
+                async for sse_evt in _finish_general_chat():
+                    yield sse_evt
+                return
+
+            stage = "query_processing"
+            yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Analyzing query & conversation context...', 'request_id': request_id})}\n\n"
+
+            t_qt0 = time.perf_counter()
+            trace.append(f"query_intelligence:{effective_query_mode}")
+            transformed_query = sanitized_query
+            sub_queries: List[str] = []
+
+            with workflow.observability.span(
+                trace_id,
+                "Query Processing",
+                input_data={"query": sanitized_query},
+                metadata={"query_mode": effective_query_mode},
+            ) as query_span:
+                if effective_query_mode == "rewrite":
+                    transformed_query = await workflow.transformer.rewrite_query(
+                        sanitized_query, history
+                    )
+                elif effective_query_mode == "decompose":
+                    sub_queries = await workflow.transformer.decompose_query(
+                        sanitized_query
+                    )
+                elif effective_query_mode == "multi_query":
+                    sub_queries = await workflow.transformer.generate_multi_queries(
+                        sanitized_query
+                    )
+                elif effective_query_mode == "hyde":
+                    hypo = await workflow.transformer.generate_hyde(sanitized_query)
+                    sub_queries = [sanitized_query, hypo]
+                elif effective_query_mode == "step_back":
+                    sb = await workflow.transformer.generate_step_back_query(
+                        sanitized_query
+                    )
+                    sub_queries = [sanitized_query, sb]
+                query_span.output_data = {
+                    "rewritten": transformed_query != sanitized_query,
+                    "sub_query_count": len(sub_queries),
+                }
+            query_transform_ms = (time.perf_counter() - t_qt0) * 1000.0
+
+            if await http_request.is_disconnected():
+                logger.info(
+                    f"[rag request_id={request_id}] Client disconnected after query_processing"
+                )
+                return
+
+            # Stage 2: Embedding, Vector Retrieval & Reranking (off event loop!)
+            stage = "retrieving"
+            yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Retrieving passages & reranking evidence...', 'request_id': request_id})}\n\n"
+
+            retrieval_top_k = (
+                max(effective_top_k, 8)
+                if is_document_overview_query(transformed_query)
+                else effective_top_k
+            )
+            t_ret0 = time.perf_counter()
+            dense_ms = 0.0
+            embed_ms = 0.0
+            rerank_ms = 0.0
+            retrieval_failed = False
+            retrieval_error_msg = ""
+            retrieved_chunks = []
+
+            with workflow.observability.span(
+                trace_id,
+                "Retrieval",
+                span_type="retrieval",
+                input_data={"query": transformed_query},
+                metadata={"strategy": effective_strategy, "top_k": retrieval_top_k},
+            ) as retrieval_span:
+                try:
+                    if sub_queries:
+                        retrieved_chunks = (
+                            await workflow.multi_retriever.execute_multi_search(
+                                queries=sub_queries,
+                                top_k=retrieval_top_k,
+                                strategy=effective_strategy,
+                                document_id=request.document_id,
+                                user_id=active_user_id,
+                                workspace_id=conv_ws_id,
+                                score_threshold=effective_threshold,
+                            )
+                        )
+                    else:
+                        ret_resp = await anyio.to_thread.run_sync(
+                            lambda: workflow.retriever.search_with_metrics(
+                                query=transformed_query,
+                                top_k=retrieval_top_k,
+                                strategy=effective_strategy,
+                                document_id=request.document_id,
+                                user_id=active_user_id,
+                                workspace_id=conv_ws_id,
+                                score_threshold=effective_threshold,
+                                stage_callback=lambda **stage_data: (
+                                    workflow.observability.record_span(
+                                        trace_id=trace_id,
+                                        parent_span_id=retrieval_span.span_id,
+                                        **stage_data,
+                                    )
+                                ),
+                            )
+                        )
+                        retrieved_chunks = ret_resp.results
+                        embed_ms = float(ret_resp.metrics.embed_latency_ms or 0.0)
+                        dense_ms = float(ret_resp.metrics.dense_latency_ms or 0.0)
+                        rerank_ms = float(ret_resp.metrics.rerank_latency_ms or 0.0)
+                        retrieval_span.metadata.update(
+                            {
+                                "embed_latency_ms": ret_resp.metrics.embed_latency_ms,
+                                "dense_latency_ms": ret_resp.metrics.dense_latency_ms,
+                                "bm25_latency_ms": ret_resp.metrics.bm25_latency_ms,
+                                "rerank_latency_ms": ret_resp.metrics.rerank_latency_ms,
+                            }
+                        )
+                    retrieval_span.output_data = {
+                        "returned_count": len(retrieved_chunks)
+                    }
+                except VectorStoreError as vs_err:
+                    retrieval_span.status = "failed"
+                    retrieval_span.level = "ERROR"
+                    retrieval_span.status_message = str(vs_err)
+                    retrieval_failed = True
+                    retrieval_error_msg = f"Vector database retrieval failed: {vs_err}"
+                    logger.error(
+                        f"[rag request_id={request_id}] VectorStoreError: {vs_err}"
+                    )
+                except Exception as gen_err:
+                    retrieval_span.status = "failed"
+                    retrieval_span.level = "ERROR"
+                    retrieval_span.status_message = str(gen_err)
+                    retrieval_failed = True
+                    retrieval_error_msg = f"Retrieval failed unexpectedly: {gen_err}"
+                    logger.error(
+                        f"[rag request_id={request_id}] Retrieval exception: {gen_err}"
+                    )
+
+            retrieval_ms = (time.perf_counter() - t_ret0) * 1000.0
+
+            if retrieval_failed:
+                trace.append(f"retrieval_error:{retrieval_error_msg[:60]}")
+                yield f"event: status\ndata: {json.dumps({'stage': 'error', 'message': retrieval_error_msg, 'request_id': request_id})}\n\n"
+                yield f"event: token\ndata: {json.dumps({'delta': retrieval_error_msg})}\n\n"
+                report = GuardrailReport(
+                    input_safe=True,
+                    unsupported_question=False,  # Database / network failure, NOT unsupported question
+                    is_grounded=False,
+                    hallucination_risk="low",
+                    warnings=[retrieval_error_msg],
+                    tenant_user_id=active_user_id,
+                )
+                dur = (time.perf_counter() - start_time) * 1000.0
+                workflow.observability.finalize_trace(
+                    trace_id,
+                    sanitized_query,
+                    retrieval_error_msg,
+                    model=llm.model,
+                    status="failed",
+                )
+                yield f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': [], 'citations': []})}\n\n"
+                yield f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'execution_trace': trace})}\n\n"
+                yield "event: done\ndata: {}\n\n"
+                return
+
+            retrieved_count = len(retrieved_chunks)
+            trace.append(f"2.query_embedded:{embed_ms:.1f}ms")
+            trace.append(f"3.vector_search_completed:{dense_ms:.1f}ms")
+            trace.append(f"4.retrieved_chunks:{retrieved_count}")
+            trace.append(f"5.reranking_completed:{rerank_ms:.1f}ms")
+
+            if await http_request.is_disconnected():
+                logger.info(
+                    f"[rag request_id={request_id}] Client disconnected after retrieval"
+                )
+                return
+
+            async def _finish_conversational_gap(
+                gap_reason: str, avail_files: Optional[List[str]] = None
+            ) -> AsyncIterator[str]:
+                nonlocal stage
+                if llm.is_live:
+                    stage = "generating"
+                    yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Reviewing context & responding...', 'request_id': request_id})}\n\n"
+                    trace.append(f"conversational_gap:{gap_reason}")
+                    gap_parts: List[str] = []
+                    async for tok in llm.generate_conversational_gap_stream(
+                        query=sanitized_query,
+                        history=history,
+                        available_filenames=avail_files,
+                    ):
+                        if await http_request.is_disconnected():
+                            return
+                        gap_parts.append(tok)
+                        yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
+                    gap_answer = "".join(gap_parts)
+                    workflow.memory.add_turn(conv_id, sanitized_query, gap_answer)
+                    workflow.memory.set_last_mode(conv_id, "general_chat")
+                else:
+                    gap_answer = UNSUPPORTED_REFUSAL_MESSAGE
+                    yield f"event: token\ndata: {json.dumps({'delta': gap_answer})}\n\n"
+
+                report = GuardrailReport(
+                    input_safe=True,
+                    unsupported_question=True,
+                    is_grounded=False,
+                    hallucination_risk="low",
+                    warnings=[gap_reason],
+                    tenant_user_id=active_user_id,
+                )
+                dur = (time.perf_counter() - start_time) * 1000.0
+                experiment_mgr.record_impression(
+                    experiment_id=assignment.experiment_id,
+                    variant_name=assignment.variant_name,
+                    user_id=active_user_id,
+                    trace_id=trace_id,
+                    latency_ms=dur,
+                    unsupported=True,
+                )
+                with SessionLocal() as bg_db:
+                    c_row = (
+                        bg_db.query(Conversation)
+                        .filter(Conversation.id == conv_id)
+                        .first()
+                    )
+                    if c_row:
+                        _persist_chat_exchange(
+                            bg_db,
+                            c_row,
+                            sanitized_query,
+                            gap_answer,
+                            [],
+                            [],
+                            report.model_dump(),
+                            trace,
+                            effective_strategy,
+                            effective_query_mode,
+                            dur,
+                            trace_id,
+                            replace_message_id=request.replace_message_id,
+                        )
+                logger.info(
+                    f"[rag request_id={request_id}] conversational_gap user={active_user_id} "
+                    f"qt_ms={query_transform_ms:.1f} embed_ms={embed_ms:.1f} ret_ms={retrieval_ms:.1f} "
+                    f"rerank_ms={rerank_ms:.1f} total_ms={dur:.1f} chunks={retrieved_count} reason={gap_reason}"
+                )
+                async for event in _emit_response_delivery(
+                    [
+                        f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': [], 'citations': []})}\n\n",
+                        f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'execution_trace': trace})}\n\n",
+                        "event: done\ndata: {}\n\n",
+                    ],
+                    sanitized_query,
+                    gap_answer,
+                ):
+                    yield event
+
+            if retrieved_count == 0:
+                if route_decision.allow_general_fallback and llm.is_live:
+                    async for sse_evt in _finish_general_chat("empty_retrieval"):
+                        yield sse_evt
+                    return
+                diag_code, diag_msg = _diagnose_empty_retrieval(
+                    active_user_id, conv_ws_id, request.document_id
+                )
+                if diag_code == "no_matching_passages" and llm.is_live:
+                    async for sse_evt in _finish_conversational_gap(
+                        "no_matching_passages"
+                    ):
+                        yield sse_evt
+                    return
+                trace.append(f"retrieval_empty:{diag_code}")
+                yield f"event: token\ndata: {json.dumps({'delta': diag_msg})}\n\n"
+                is_unsupported = diag_code == "no_matching_passages"
+                report = GuardrailReport(
+                    input_safe=True,
+                    unsupported_question=is_unsupported,
+                    is_grounded=False,
+                    hallucination_risk="low",
+                    warnings=[diag_code],
+                    tenant_user_id=active_user_id,
+                )
+                dur = (time.perf_counter() - start_time) * 1000.0
+                with SessionLocal() as bg_db:
+                    c_row = (
+                        bg_db.query(Conversation)
+                        .filter(Conversation.id == conv_id)
+                        .first()
+                    )
+                    if c_row:
+                        _persist_chat_exchange(
+                            bg_db,
+                            c_row,
+                            sanitized_query,
+                            diag_msg,
+                            [],
+                            [],
+                            report.model_dump(),
+                            trace,
+                            effective_strategy,
+                            effective_query_mode,
+                            dur,
+                            trace_id,
+                            replace_message_id=request.replace_message_id,
+                        )
+                async for event in _emit_response_delivery(
+                    [
+                        f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': [], 'citations': []})}\n\n",
+                        f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'execution_trace': trace})}\n\n",
+                        "event: done\ndata: {}\n\n",
+                    ],
+                    sanitized_query,
+                    diag_msg,
+                ):
+                    yield event
+                return
+
+            # Retrieval Observability Logging
+            dense_scores = [
+                round(c.dense_score, 4)
+                for c in retrieved_chunks
+                if c.dense_score is not None
+            ]
+            final_scores = [round(c.score, 4) for c in retrieved_chunks]
+            logger.info(
+                f"[rag-observability request_id={request_id}] "
+                f"doc_id={request.document_id} collection={settings.QDRANT_COLLECTION_NAME} "
+                f"model={settings.EMBEDDING_MODEL_NAME} dim={settings.EMBEDDING_DIMENSION} "
+                f"embed_ms={embed_ms:.1f} dense_ms={dense_ms:.1f} rerank_ms={rerank_ms:.1f} "
+                f"retrieval_ms={retrieval_ms:.1f} chunks={retrieved_count} "
+                f"dense_scores={dense_scores} final_scores={final_scores} "
+                f"context_chars={sum(len(c.text) for c in retrieved_chunks)}"
+            )
+
+            if guardrails_active:
+                stage = "relevance_gate"
+                with workflow.observability.span(
+                    trace_id,
+                    "Relevance Filtering",
+                    span_type="guardrail",
+                    metadata={"score_threshold": effective_threshold},
+                ) as relevance_span:
+                    surviving, is_supported, reason = (
+                        workflow.relevance_gate.filter_and_assess(
+                            query=transformed_query,
+                            chunks=retrieved_chunks,
+                            score_threshold=effective_threshold,
+                        )
+                    )
+                    relevance_span.output_data = {
+                        "supported": is_supported,
+                        "input_count": len(retrieved_chunks),
+                        "returned_count": len(surviving),
+                    }
+                trace.append(
+                    f"relevance_gate:{'supported' if is_supported else 'unsupported'}"
+                )
+                if not is_supported:
+                    if route_decision.allow_general_fallback and llm.is_live:
+                        async for sse_evt in _finish_general_chat(
+                            "irrelevant_docs_for_general_query"
+                        ):
+                            yield sse_evt
+                        return
+                    candidate_files = list(
+                        dict.fromkeys(
+                            c.filename for c in retrieved_chunks if c.filename
+                        )
+                    )
+                    async for sse_evt in _finish_conversational_gap(
+                        reason or "Unsupported question", avail_files=candidate_files
+                    ):
+                        yield sse_evt
+                    return
+                retrieved_chunks = surviving
+
+            # Stage 3: Context Assembly & LLM Token Streaming
+            with workflow.observability.span(
+                trace_id,
+                "Context Assembly",
+                input_data={"retrieved_count": len(retrieved_chunks)},
+            ) as context_span:
+                context_chars = sum(len(c.text) for c in retrieved_chunks)
+                context_span.output_data = {"context_characters": context_chars}
+            trace.append(
+                f"6.context_assembled:chunks={len(retrieved_chunks)}:chars={context_chars}"
+            )
+            if settings.DEBUG or settings.APP_ENV == "development":
+                chunk_summary = [
+                    (
+                        c.filename,
+                        c.page_number,
+                        round(c.score, 4),
+                        round(c.dense_score, 4) if c.dense_score is not None else None,
+                    )
+                    for c in retrieved_chunks
+                ]
+                logger.info(
+                    f"[rag request_id={request_id}] context_assembled chunks={chunk_summary} context_chars={context_chars}"
+                )
+
+            stage = "generating"
+            yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Synthesizing grounded response...', 'request_id': request_id})}\n\n"
+            trace.append("7.llm_generation_started")
+
+            t_llm0 = time.perf_counter()
+            full_answer_parts: List[str] = []
+            with workflow.observability.span(
+                trace_id,
+                "LLM Generation and Streaming",
+                span_type="generation",
+                input_data={"query": sanitized_query},
+                metadata={"model": llm.model},
+            ) as generation_span:
+                async for token in llm.generate_stream(
+                    query=build_selected_context_query(
+                        sanitized_query, request.selected_context
+                    ),
+                    context_chunks=retrieved_chunks,
+                    history=history,
+                ):
+                    if await http_request.is_disconnected():
+                        generation_span.status = "cancelled"
+                        logger.info(
+                            f"[rag request_id={request_id}] Client disconnected mid-stream"
+                        )
+                        return
+                    full_answer_parts.append(token)
+                    yield f"event: token\ndata: {json.dumps({'delta': token})}\n\n"
+                generation_span.output_data = {
+                    "completion_characters": sum(
+                        len(part) for part in full_answer_parts
+                    )
+                }
+            llm_ms = (time.perf_counter() - t_llm0) * 1000.0
+            trace.append(f"8.llm_generation_completed:{llm_ms:.1f}ms")
+
+            stage = "output_guard"
+            complete_answer = "".join(full_answer_parts)
+            with workflow.observability.span(
+                trace_id,
+                "Grounding Validation and Citation Extraction",
+                span_type="guardrail",
+            ) as validation_span:
+                output_val, citations = workflow.output_guard.validate(
+                    answer=complete_answer, chunks=retrieved_chunks
+                )
+                validation_span.output_data = {
+                    "is_grounded": output_val.is_grounded,
+                    "grounding_score": output_val.grounding_score,
+                    "citation_count": len(citations),
+                }
+            trace.append(
+                f"9.grounding_validated:risk={output_val.hallucination_risk}:score={output_val.grounding_score}"
+            )
+
+            is_refusal = (
+                not output_val.is_grounded
+                or "do not have enough relevant information" in complete_answer.lower()
+                or UNSUPPORTED_REFUSAL_MESSAGE.lower() in complete_answer.lower()
+            )
+
+            guardrail_report = GuardrailReport(
+                input_safe=True,
+                unsupported_question=is_refusal,
+                is_grounded=output_val.is_grounded and not is_refusal,
+                hallucination_risk=output_val.hallucination_risk,
+                grounding_score=output_val.grounding_score if not is_refusal else 0.0,
+                warnings=output_val.warnings,
+                tenant_user_id=active_user_id,
+            )
+
+            follow_ups = await workflow.memory.suggest_follow_ups(
+                query=sanitized_query,
+                answer=complete_answer,
+                context_chunks=retrieved_chunks,
+                llm_client=llm,
+            )
+            workflow.memory.add_turn(
+                conversation_id=conv_id,
+                user_message=sanitized_query,
+                assistant_message=complete_answer,
+            )
+            workflow.memory.set_last_mode(conv_id, "rag")
+
+            duration_ms = (time.perf_counter() - start_time) * 1000.0
+            trace.append(f"10.response_delivered:{duration_ms:.1f}ms")
+            prompt_toks = max(1, len(sanitized_query) // 4)
+            comp_toks = max(1, len(complete_answer) // 4)
+            experiment_mgr.record_impression(
+                experiment_id=assignment.experiment_id,
+                variant_name=assignment.variant_name,
+                user_id=active_user_id,
+                trace_id=trace_id,
+                latency_ms=duration_ms,
+                unsupported=guardrail_report.unsupported_question,
+            )
+
+            sources_dicts = [c.model_dump() for c in retrieved_chunks]
+            citations_dicts = [cit.model_dump() for cit in citations]
+
+            with SessionLocal() as bg_db:
+                c_row = (
+                    bg_db.query(Conversation).filter(Conversation.id == conv_id).first()
+                )
+                if c_row:
+                    _persist_chat_exchange(
+                        bg_db,
+                        c_row,
+                        sanitized_query,
+                        complete_answer,
+                        sources_dicts,
+                        citations_dicts,
+                        guardrail_report.model_dump(),
+                        trace,
+                        effective_strategy,
+                        effective_query_mode,
+                        duration_ms,
+                        trace_id,
+                        conversation_mode="rag",
+                        replace_message_id=request.replace_message_id,
+                    )
+
+            logger.info(
+                f"[llm-route request_id={request_id}] mode=rag retrieval_triggered=True retrieved_chunks={len(sources_dicts)} "
+                f"llm_provider=groq llm_model={llm.model} llm_ms={llm_ms:.1f} total_ms={duration_ms:.1f} strategy={effective_strategy}"
+            )
+
+            metadata_payload = json.dumps(
+                {
+                    "conversation_id": conv_id,
+                    "trace_id": trace_id,
+                    "request_id": request_id,
+                    "model": llm.model,
+                    "conversation_mode": "rag",
+                    "latency_ms": round(duration_ms, 2),
+                    "strategy": effective_strategy,
+                    "query_mode": effective_query_mode,
+                    "rewritten_query": transformed_query,
+                    "sub_queries": sub_queries,
+                    "citations": citations_dicts,
+                    "guardrails": guardrail_report.model_dump(),
+                    "suggested_follow_ups": follow_ups,
+                    "execution_trace": trace,
+                    "experiment_id": assignment.experiment_id,
+                    "variant_name": assignment.variant_name,
+                }
+            )
+            async for event in _emit_response_delivery(
+                [
+                    f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': sources_dicts, 'citations': citations_dicts})}\n\n",
+                    f"event: metadata\ndata: {metadata_payload}\n\n",
+                    "event: done\ndata: {}\n\n",
+                ],
+                sanitized_query,
+                complete_answer,
+            ):
+                yield event
+
+        except asyncio.CancelledError:
+            logger.info(
+                f"[rag request_id={request_id}] Stream cancelled cleanly at stage={stage}"
+            )
+            workflow.observability.finalize_trace(
+                trace_id,
+                sanitized_query if "sanitized_query" in locals() else request.message,
+                model=llm.model,
+                status="cancelled",
+            )
+            return
+        except Exception as e:
+            fail_ms = (time.perf_counter() - start_time) * 1000.0
+            logger.error(
+                f"[rag request_id={request_id}] FAILED stage={stage} user={active_user_id} "
+                f"total_ms={fail_ms:.1f} err={type(e).__name__}: {e}"
+            )
+            workflow.observability.finalize_trace(
+                trace_id,
+                sanitized_query if "sanitized_query" in locals() else request.message,
+                model=llm.model,
+                status="failed",
+            )
+            yield f"event: error\ndata: {json.dumps({'error': str(e), 'stage': stage, 'request_id': request_id})}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post(
+    "/transform", summary="Directly inspect query intelligence transformations"
+)
+async def test_query_transformation(
+    query: str = Query(..., min_length=1, description="Query string to transform"),
+    mode: QueryModeType = Query(default="rewrite", description="Transformation mode"),
+    current_user: User = Depends(get_current_user),
+    transformer: QueryTransformer = Depends(get_query_transformer),
+) -> Dict[str, Any]:
+    if mode == "rewrite":
+        sample_history = [
+            ChatMessage(role="user", content="Tell me about Qdrant vector database."),
+            ChatMessage(
+                role="assistant",
+                content="Qdrant is an open-source vector similarity search engine.",
+            ),
+        ]
+        result = await transformer.rewrite_query(query=query, history=sample_history)
+        return {"mode": mode, "input_query": query, "output": result}
+    elif mode == "decompose":
+        return {
+            "mode": mode,
+            "input_query": query,
+            "sub_queries": await transformer.decompose_query(query=query),
+        }
+    elif mode == "hyde":
+        return {
+            "mode": mode,
+            "input_query": query,
+            "hypothetical_document": await transformer.generate_hyde(query=query),
+        }
+    elif mode == "step_back":
+        return {
+            "mode": mode,
+            "input_query": query,
+            "step_back_query": await transformer.generate_step_back_query(query=query),
+        }
+    elif mode == "multi_query":
+        return {
+            "mode": mode,
+            "input_query": query,
+            "query_variants": await transformer.generate_multi_queries(query=query),
+        }
+    return {"mode": mode, "input_query": query, "output": query}
+
+
+@router.post(
+    "/guardrails/check",
+    response_model=InputValidationResult,
+    summary="Inspect input guardrail validation (prompt injection & topic restrictions)",
+)
+async def check_input_guardrails(
+    query: str = Query(
+        ..., description="User query to inspect against safety policies"
+    ),
+    current_user: User = Depends(get_current_user),
+    input_guard: InputGuardrail = Depends(get_input_guardrail),
+) -> InputValidationResult:
+    return input_guard.validate(query)

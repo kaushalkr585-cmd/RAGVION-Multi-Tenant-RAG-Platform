@@ -1,0 +1,357 @@
+"""Unified Hybrid Retrieval Orchestrator.
+
+Combines Dense Semantic Vector Search (Qdrant), Sparse Lexical Search (BM25),
+Reciprocal Rank Fusion (RRF), and Cross-Encoder neural reranking with configurable
+strategy dispatching and score threshold gating.
+"""
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+from collections import OrderedDict
+from threading import Lock
+import time
+from typing import Any, Callable, Dict, Generator, List, Optional
+from app.core.config import get_settings
+from app.core.logging import get_logger
+from app.embeddings.base import BaseEmbeddingProvider
+from app.reranking.base import BaseReranker
+from app.retrieval.fusion import reciprocal_rank_fusion
+from app.retrieval.sparse_bm25 import BM25Index
+from app.retrieval.vector_qdrant import QdrantVectorStore
+from app.schemas.chat import RetrievedChunk
+from app.schemas.retrieval import (
+    RetrievalComparisonResponse,
+    RetrievalMetrics,
+    RetrievalResponse,
+    RetrievalStrategy,
+    StrategyComparisonItem,
+)
+
+logger = get_logger(__name__)
+
+
+def _deduplicate_chunks(chunks: List[RetrievedChunk]) -> List[RetrievedChunk]:
+    """Remove duplicate or near-identical passages based on normalized prefix."""
+    seen: set[str] = set()
+    unique: List[RetrievedChunk] = []
+    for c in chunks:
+        norm = " ".join((c.text or "").strip().lower().split()[:30])
+        if norm and norm in seen:
+            continue
+        if norm:
+            seen.add(norm)
+        unique.append(c)
+    return unique
+
+
+class HybridRetriever:
+    """Enterprise multi-stage retrieval orchestrator."""
+
+    def __init__(
+        self,
+        vector_store: QdrantVectorStore,
+        embedder: BaseEmbeddingProvider,
+        bm25_index: BM25Index,
+        reranker: Optional[BaseReranker] = None,
+    ) -> None:
+        """Initialize hybrid retriever with underlying storage and models."""
+        self.vector_store = vector_store
+        self.embedder = embedder
+        self.bm25_index = bm25_index
+        self.reranker = reranker
+        self.settings = get_settings()
+        self._query_embedding_cache: OrderedDict[tuple[str, str], tuple[float, ...]] = OrderedDict()
+        self._query_embedding_lock = Lock()
+
+    def _embed_query_cached(self, query: str) -> List[float]:
+        """Reuse workspace-independent query vectors across strategy comparisons."""
+        model_name = str(getattr(self.embedder, "_model_name", type(self.embedder).__name__))
+        fingerprint = hashlib.sha256(query.encode("utf-8")).hexdigest()
+        key = (model_name, fingerprint)
+        with self._query_embedding_lock:
+            vector = self._query_embedding_cache.get(key)
+            if vector is None:
+                vector = tuple(float(value) for value in self.embedder.embed_query(query))
+                self._query_embedding_cache[key] = vector
+                if len(self._query_embedding_cache) > 1024:
+                    self._query_embedding_cache.popitem(last=False)
+            else:
+                self._query_embedding_cache.move_to_end(key)
+        return list(vector)
+
+    def search(
+        self,
+        query: str,
+        top_k: int = 4,
+        strategy: RetrievalStrategy = "hybrid",
+        document_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        score_threshold: Optional[float] = None,
+    ) -> List[RetrievedChunk]:
+        """Execute retrieval across the chosen strategy.
+        
+        Args:
+            query: User search query.
+            top_k: Number of final passages to return.
+            strategy: 'dense', 'bm25', 'hybrid', or 'hybrid_rerank'.
+            document_id: Optional document scope filter.
+            user_id: Optional tenant scope filter for document access isolation.
+            workspace_id: Optional workspace scope filter.
+            score_threshold: Minimum acceptable relevance score.
+            
+        Returns:
+            Ranked list of context passages.
+        """
+        response = self.search_with_metrics(
+            query=query,
+            top_k=top_k,
+            strategy=strategy,
+            document_id=document_id,
+            user_id=user_id,
+            workspace_id=workspace_id,
+            score_threshold=score_threshold,
+        )
+        return response.results
+
+    def search_with_metrics(
+        self,
+        query: str,
+        top_k: int = 4,
+        strategy: RetrievalStrategy = "hybrid",
+        document_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        score_threshold: Optional[float] = None,
+        stage_callback: Optional[Callable[..., None]] = None,
+    ) -> RetrievalResponse:
+        """Execute retrieval and compute granular stage latencies and candidate metrics."""
+        start_time = time.perf_counter()
+        embed_latency_ms: Optional[float] = None
+        dense_latency_ms: Optional[float] = None
+        bm25_latency_ms: Optional[float] = None
+        rerank_latency_ms: Optional[float] = None
+        total_candidates = 0
+
+        @contextmanager
+        def measured_stage(name: str, metadata: Optional[Dict[str, Any]] = None) -> Generator[None, None, None]:
+            started_perf = time.perf_counter()
+            started_at = datetime.now(timezone.utc)
+            status_value = "completed"
+            error_message = None
+            try:
+                yield
+            except Exception as exc:
+                status_value = "failed"
+                error_message = str(exc)
+                raise
+            finally:
+                ended_at = datetime.now(timezone.utc)
+                duration_ms = (time.perf_counter() - started_perf) * 1000.0
+                if stage_callback:
+                    stage_callback(
+                        name=name,
+                        start_time=started_at,
+                        end_time=ended_at,
+                        duration_ms=duration_ms,
+                        metadata=metadata or {},
+                        status=status_value,
+                        status_message=error_message,
+                    )
+
+        # Effective score threshold from param or global settings
+        cutoff = score_threshold if score_threshold is not None else self.settings.RETRIEVAL_SCORE_THRESHOLD
+
+        if strategy == "dense":
+            te = time.perf_counter()
+            with measured_stage("Query Embedding", {"provider": type(self.embedder).__name__}):
+                query_vector = self._embed_query_cached(query)
+            embed_latency_ms = (time.perf_counter() - te) * 1000.0
+            t0 = time.perf_counter()
+            with measured_stage("Vector Search", {"top_k": top_k}):
+                results = self.vector_store.search(
+                    query_vector=query_vector,
+                    top_k=top_k,
+                    document_id=document_id,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                )
+            for r in results:
+                r.dense_score = r.score
+            dense_latency_ms = (time.perf_counter() - t0) * 1000.0
+            total_candidates = len(results)
+
+        elif strategy == "bm25":
+            t0 = time.perf_counter()
+            with measured_stage("BM25 Retrieval", {"top_k": top_k}):
+                results = self.bm25_index.search(
+                    query=query,
+                    top_k=top_k,
+                    document_id=document_id,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                )
+            bm25_latency_ms = (time.perf_counter() - t0) * 1000.0
+            total_candidates = len(results)
+
+        elif strategy in ("hybrid", "hybrid_rerank"):
+            candidate_pool_size = max(top_k * 3, 15)
+
+            # Stage 1: Query Embedding + Dense Retrieval
+            te = time.perf_counter()
+            with measured_stage("Query Embedding", {"provider": type(self.embedder).__name__}):
+                query_vector = self._embed_query_cached(query)
+            embed_latency_ms = (time.perf_counter() - te) * 1000.0
+            t0 = time.perf_counter()
+            with measured_stage("Vector Search", {"top_k": candidate_pool_size}):
+                dense_candidates = self.vector_store.search(
+                    query_vector=query_vector,
+                    top_k=candidate_pool_size,
+                    document_id=document_id,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                )
+            dense_latency_ms = (time.perf_counter() - t0) * 1000.0
+
+            # Stage 2: BM25 Sparse Retrieval
+            t1 = time.perf_counter()
+            with measured_stage("BM25 Retrieval", {"top_k": candidate_pool_size}):
+                bm25_candidates = self.bm25_index.search(
+                    query=query,
+                    top_k=candidate_pool_size,
+                    document_id=document_id,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                )
+            bm25_latency_ms = (time.perf_counter() - t1) * 1000.0
+
+            # Stage 3: Reciprocal Rank Fusion (preserving underlying Qdrant cosine score)
+            dense_score_by_id = {c.chunk_id: c.score for c in dense_candidates}
+            with measured_stage("Reciprocal Rank Fusion", {"rrf_k": self.settings.RRF_K}):
+                fused_candidates = reciprocal_rank_fusion(
+                    ranked_lists=[dense_candidates, bm25_candidates],
+                    k=self.settings.RRF_K,
+                )
+            for fc in fused_candidates:
+                fc.dense_score = dense_score_by_id.get(fc.chunk_id)
+            fused_candidates = _deduplicate_chunks(fused_candidates)
+            total_candidates = len(fused_candidates)
+
+            if strategy == "hybrid_rerank" and self.reranker:
+                # Stage 4: Cross-Encoder Reranking
+                t2 = time.perf_counter()
+                rerank_pool = fused_candidates[:candidate_pool_size]
+                with measured_stage("Cross-Encoder Reranking", {"candidate_count": len(rerank_pool), "top_k": top_k}):
+                    results = self.reranker.rerank(
+                        query=query,
+                        chunks=rerank_pool,
+                        top_k=top_k,
+                    )
+                results = _deduplicate_chunks(results)
+                rerank_latency_ms = (time.perf_counter() - t2) * 1000.0
+            else:
+                results = fused_candidates[:top_k]
+
+        else:
+            raise ValueError(f"Unsupported retrieval strategy: '{strategy}'")
+
+        # Apply score threshold gating
+        if cutoff > 0.0:
+            with measured_stage("Relevance Filtering", {"score_threshold": cutoff, "input_count": len(results)}):
+                results = [c for c in results if c.score >= cutoff]
+
+        total_latency_ms = (time.perf_counter() - start_time) * 1000.0
+
+        metrics = RetrievalMetrics(
+            strategy=strategy,
+            total_candidates_considered=total_candidates,
+            returned_count=len(results),
+            latency_ms=round(total_latency_ms, 2),
+            embed_latency_ms=round(embed_latency_ms, 2) if embed_latency_ms is not None else None,
+            dense_latency_ms=round(dense_latency_ms, 2) if dense_latency_ms is not None else None,
+            bm25_latency_ms=round(bm25_latency_ms, 2) if bm25_latency_ms is not None else None,
+            rerank_latency_ms=round(rerank_latency_ms, 2) if rerank_latency_ms is not None else None,
+        )
+
+        logger.info(
+            f"Executed strategy '{strategy}' for query: '{query[:60]}' | "
+            f"returned={len(results)} | latency={metrics.latency_ms}ms"
+        )
+
+        return RetrievalResponse(
+            query=query,
+            strategy=strategy,
+            results=results,
+            metrics=metrics,
+        )
+
+    def compare_strategies(
+        self,
+        query: str,
+        top_k: int = 4,
+        document_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> RetrievalComparisonResponse:
+        """Run all 4 strategies on the same query to compare ranking, overlap, and latencies."""
+        strategies: List[RetrievalStrategy] = ["dense", "bm25", "hybrid", "hybrid_rerank"]
+        outputs: Dict[str, StrategyComparisonItem] = {}
+
+        for strat in strategies:
+            resp = self.search_with_metrics(
+                query=query,
+                top_k=top_k,
+                strategy=strat,
+                document_id=document_id,
+                user_id=user_id,
+                workspace_id=workspace_id,
+            )
+            top_chunk = resp.results[0] if resp.results else None
+            outputs[strat] = StrategyComparisonItem(
+                strategy=strat,
+                chunks=resp.results,
+                top_chunk_id=top_chunk.chunk_id if top_chunk else None,
+                top_chunk_score=top_chunk.score if top_chunk else None,
+                latency_ms=resp.metrics.latency_ms,
+            )
+
+        # Compute Jaccard overlap between retrieved chunk ID sets
+        dense_ids = set(c.chunk_id for c in outputs["dense"].chunks)
+        bm25_ids = set(c.chunk_id for c in outputs["bm25"].chunks)
+        hybrid_ids = set(c.chunk_id for c in outputs["hybrid"].chunks)
+        rerank_ids = set(c.chunk_id for c in outputs["hybrid_rerank"].chunks)
+
+        def jaccard(s1: set, s2: set) -> float:
+            if not s1 and not s2:
+                return 1.0
+            union = s1.union(s2)
+            if not union:
+                return 0.0
+            return round(len(s1.intersection(s2)) / len(union), 4)
+
+        overlap_analysis: Dict[str, Any] = {
+            "dense_count": len(dense_ids),
+            "bm25_count": len(bm25_ids),
+            "dense_bm25_overlap_ratio": jaccard(dense_ids, bm25_ids),
+            "hybrid_dense_overlap_ratio": jaccard(hybrid_ids, dense_ids),
+            "hybrid_bm25_overlap_ratio": jaccard(hybrid_ids, bm25_ids),
+            "rerank_vs_hybrid_overlap_ratio": jaccard(rerank_ids, hybrid_ids),
+            "rank_agreement_top_1": (
+                outputs["dense"].top_chunk_id == outputs["bm25"].top_chunk_id
+            ),
+        }
+
+        summary = (
+            f"Comparison completed for query '{query[:50]}...'. "
+            f"Dense & BM25 overlap is {round(overlap_analysis['dense_bm25_overlap_ratio'] * 100, 1)}%. "
+            f"Hybrid RRF combined both into {len(hybrid_ids)} distinct chunks. "
+            f"Cross-Encoder reranked the candidate pool in {outputs['hybrid_rerank'].latency_ms} ms."
+        )
+
+        return RetrievalComparisonResponse(
+            query=query,
+            strategies=outputs,
+            overlap_analysis=overlap_analysis,
+            summary=summary,
+        )

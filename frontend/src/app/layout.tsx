@@ -1,0 +1,57 @@
+import type { Metadata } from "next";
+import "katex/dist/katex.min.css";
+import "./globals.css";
+
+export const metadata: Metadata = {
+  title: "Ragvion",
+  description:
+    "Enterprise Production RAG Platform with Hybrid Retrieval, Inline Citations, Guardrails, RAGAS Evaluation, and Langfuse Observability.",
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <html
+      lang="en"
+      suppressHydrationWarning
+      className="dark"
+    >
+      <head>
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
+        <link
+          href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,300..600,0..1,-50..200&icon_names=add,archive,arrow_back,arrow_downward,arrow_upward,attach_file,cable,cancel,chat,check,check_circle,chevron_left,chevron_right,close,code,content_copy,dark_mode,delete,description,download,edit,error,expand_less,expand_more,folder,insert_drive_file,key,light_mode,lock,login,logout,mail,menu,monitoring,more_horiz,open_in_new,palette,person,person_add,photo_camera,play_arrow,progress_activity,push_pin,radio_button_checked,refresh,remove,right_panel_open,search,settings,shield,stop,swap_horiz,sync,table_view,task_alt,thumb_down,thumb_up,tune,unarchive,unfold_more,upload,view_sidebar,visibility,visibility_off,warning&display=block"
+          rel="stylesheet"
+        />
+        <link
+          href="https://fonts.googleapis.com/css2?family=Instrument+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&family=Newsreader:ital,opsz,wght@0,6..72,300;0,6..72,400;0,6..72,500;1,6..72,400&family=Source+Serif+4:ital,opsz,wght@0,8..60,300;0,8..60,400;0,8..60,500;0,8..60,600;1,8..60,400&family=JetBrains+Mono:wght@400;500;600&display=swap"
+          rel="stylesheet"
+        />
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `(function(){try{var t=localStorage.getItem('ragvion_theme')||'dark';if(t==='dark'){document.documentElement.classList.add('dark')}else{document.documentElement.classList.remove('dark')}}catch(e){document.documentElement.classList.add('dark')}})();`,
+          }}
+        />
+      </head>
+      <body className="font-sans sunlit-canvas text-ink">
+        <div className="sunlit-shadows" aria-hidden="true" />
+        {/* Delicate Botanical Sunlit Leaf Silhouette */}
+        <svg
+          aria-hidden="true"
+          className="fixed -top-12 -right-12 w-[55vw] max-w-[680px] h-[75vh] pointer-events-none opacity-[0.06] blur-[22px] z-0"
+          style={{ width: "55vw", maxWidth: "680px", height: "75vh", opacity: 0.06, pointerEvents: "none" }}
+          viewBox="0 0 400 400"
+          fill="none"
+        >
+          <path d="M290 -20 C240 60, 210 150, 260 230 C300 180, 350 90, 290 -20Z" fill="#1F1F1D" />
+          <path d="M360 30 C280 90, 220 190, 210 290 C280 250, 360 150, 360 30Z" fill="#1F1F1D" />
+          <path d="M410 140 C310 160, 240 240, 200 340 C290 320, 380 230, 410 140Z" fill="#1F1F1D" />
+        </svg>
+        <div className="relative z-10 min-h-[100dvh] flex flex-col">{children}</div>
+      </body>
+    </html>
+  );
+}

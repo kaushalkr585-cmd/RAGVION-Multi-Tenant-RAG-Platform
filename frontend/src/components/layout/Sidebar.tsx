@@ -1,0 +1,725 @@
+"use client";
+
+import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import Link from "next/link";
+import {
+  Activity,
+  Archive,
+  ArchiveRestore,
+  ChevronsUpDown,
+  Folder,
+  LogIn,
+  LogOut,
+  MoreHorizontal,
+  PanelLeft,
+  Pin,
+  Pencil,
+  Plus,
+  Search,
+  CircleDot,
+  Settings,
+  Trash2,
+  X,
+} from "@/components/icons";
+import { ActiveTab, ChatSession } from "@/lib/types";
+import { RagvionLogo } from "../shared/RagvionLogo";
+import { UserAvatar } from "../shared/UserAvatar";
+import { ConfirmDialog } from "../shared/ConfirmDialog";
+
+interface SidebarProps {
+  collapsed: boolean;
+  onToggleCollapse: () => void;
+  mobileOpen: boolean;
+  onCloseMobile: () => void;
+  activeTab: ActiveTab;
+  onSelectTab: (tab: ActiveTab) => void;
+  onNewChat: () => void;
+  onOpenSearch: () => void;
+  documentCount: number;
+  sessions: ChatSession[];
+  activeSessionId: string;
+  isLanding: boolean;
+  onSelectSession: (id: string) => void;
+  onRenameSession: (id: string, title: string) => Promise<void>;
+  onDeleteSession: (id: string) => Promise<void>;
+  onUpdateSessionState: (id: string, state: { is_pinned?: boolean; is_unread?: boolean; is_archived?: boolean }) => Promise<void>;
+  onClearGuestSession: () => void;
+  isGuest: boolean;
+  userName: string;
+  userEmail: string;
+  avatarUrl?: string | null;
+  onSignOut: () => Promise<void>;
+}
+
+export function Sidebar({
+  collapsed,
+  onToggleCollapse,
+  mobileOpen,
+  onCloseMobile,
+  activeTab,
+  onSelectTab,
+  onNewChat,
+  onOpenSearch,
+  documentCount,
+  sessions,
+  activeSessionId,
+  isLanding,
+  onSelectSession,
+  onRenameSession,
+  onDeleteSession,
+  onUpdateSessionState,
+  onClearGuestSession,
+  isGuest,
+  userName,
+  userEmail,
+  avatarUrl,
+  onSignOut,
+}: SidebarProps) {
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [openMenuSessionId, setOpenMenuSessionId] = useState<string | null>(null);
+  const [sessionMenuPosition, setSessionMenuPosition] = useState<{ top: number; left: number } | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+  const [showingArchived, setShowingArchived] = useState(false);
+  const [deleteSessionTarget, setDeleteSessionTarget] = useState<ChatSession | null>(null);
+  const [deletingSession, setDeletingSession] = useState(false);
+  const [deleteSessionError, setDeleteSessionError] = useState("");
+
+  const profileMenuRef = useRef<HTMLDivElement>(null);
+  const sessionMenuRef = useRef<HTMLDivElement>(null);
+  const sessionMenuPortalRef = useRef<HTMLDivElement>(null);
+
+  // Close popovers on outside click or Escape
+  useEffect(() => {
+    const handlePointerDown = (e: MouseEvent) => {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
+        setProfileMenuOpen(false);
+      }
+      if (
+        !sessionMenuRef.current?.contains(e.target as Node) &&
+        !sessionMenuPortalRef.current?.contains(e.target as Node)
+      ) {
+        setOpenMenuSessionId(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setProfileMenuOpen(false);
+        setOpenMenuSessionId(null);
+        setEditingId(null);
+        if (mobileOpen) onCloseMobile();
+      }
+    };
+    const handleScroll = () => setOpenMenuSessionId(null);
+    document.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("scroll", handleScroll, true);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("scroll", handleScroll, true);
+    };
+  }, [mobileOpen, onCloseMobile]);
+
+  const byRecentActivity = (a: ChatSession, b: ChatSession) => {
+    const ta = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
+    const tb = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+    return tb - ta;
+  };
+  const pinnedSessions = sessions
+    .filter((session) => session.isPinned && !session.isArchived)
+    .sort((a, b) => {
+      const ta = a.pinnedAt ? new Date(a.pinnedAt).getTime() : 0;
+      const tb = b.pinnedAt ? new Date(b.pinnedAt).getTime() : 0;
+      return tb - ta || byRecentActivity(a, b);
+    });
+  const archivedSessions = sessions.filter((session) => session.isArchived).sort(byRecentActivity);
+  const recentSessions = sessions
+    .filter((session) => !session.isArchived && !session.isPinned)
+    .sort(byRecentActivity);
+  const sortedSessions = showingArchived ? archivedSessions : recentSessions;
+  const collapsedPinnedSession = pinnedSessions[0];
+
+  const displayName = !isGuest && userName?.trim() ? userName.trim() : "Guest";
+  const initialLetter = displayName.slice(0, 1).toUpperCase() || "R";
+  const nextParam = encodeURIComponent(`/?tab=${activeTab}`);
+
+  const navItems: Array<{
+    id: string;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    active: boolean;
+    badge?: number;
+    onClick: () => void;
+  }> = [
+    {
+      id: "new_chat",
+      label: "New chat",
+      icon: Plus,
+      active: activeTab === "ask" && isLanding && !activeSessionId,
+      onClick: () => {
+        onNewChat();
+        onCloseMobile();
+      },
+    },
+    {
+      id: "search",
+      label: "Search",
+      icon: Search,
+      active: false,
+      onClick: () => {
+        onOpenSearch();
+        onCloseMobile();
+      },
+    },
+    {
+      id: "documents",
+      label: "Documents",
+      icon: Folder,
+      active: activeTab === "documents",
+      badge: documentCount > 0 ? documentCount : undefined,
+      onClick: () => {
+        onSelectTab("documents");
+        onCloseMobile();
+      },
+    },
+    {
+      id: "eval",
+      label: "Eval & Traces",
+      icon: Activity,
+      active: activeTab === "eval",
+      onClick: () => {
+        onSelectTab("eval");
+        onCloseMobile();
+      },
+    },
+  ];
+
+  const renderSessionRow = (s: ChatSession) => {
+    const isActive = activeTab === "ask" && s.id === activeSessionId;
+    const isEditing = editingId === s.id;
+    const menuOpen = openMenuSessionId === s.id;
+
+    if (isEditing) {
+      return (
+        <form
+          key={s.id}
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const trimmed = editingTitle.trim();
+            if (trimmed) await onRenameSession(s.id, trimmed);
+            setEditingId(null);
+          }}
+          className="px-1 py-0.5"
+        >
+          <input
+            autoFocus
+            value={editingTitle}
+            onChange={(e) => setEditingTitle(e.target.value)}
+            onBlur={() => setEditingId(null)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setEditingId(null);
+            }}
+            className="w-full h-9 px-2.5 rounded-[8px] bg-paper border border-ink/25 text-[13.5px] text-ink outline-none"
+          />
+        </form>
+      );
+    }
+
+    return (
+      <div
+        key={s.id}
+        className={`group relative flex items-center h-9 rounded-[8px] transition-colors duration-150 ${
+          isActive
+            ? "bg-[var(--surface-stone)] text-ink font-medium"
+            : "text-secondary hover:text-ink hover:bg-[var(--surface-hover)]"
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => {
+            onSelectSession(s.id);
+            onCloseMobile();
+          }}
+          title={s.title}
+          className="flex-1 min-w-0 h-full px-2.5 text-left text-[13.5px] truncate cursor-pointer flex items-center gap-2"
+        >
+          {s.isPinned ? (
+            <Pin className="w-3 h-3 shrink-0 text-muted/75" aria-hidden="true" />
+          ) : (
+            <span className="w-3 h-3 shrink-0" aria-hidden="true" />
+          )}
+          {s.isUnread && <span className="inline-block w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0" aria-label="Unread" />}
+          <span className="min-w-0 truncate">{s.title}</span>
+        </button>
+
+        {!isGuest && (
+          <div
+            className={`pr-1.5 shrink-0 transition-opacity ${
+              menuOpen ? "opacity-100" : "opacity-100 md:opacity-0 md:group-hover:opacity-100 focus-within:opacity-100"
+            }`}
+          >
+            <button
+              type="button"
+              aria-label={`Actions for ${s.title}`}
+              aria-expanded={menuOpen}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (openMenuSessionId === s.id) {
+                  setOpenMenuSessionId(null);
+                } else {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const menuWidth = 192;
+                  const menuHeight = 224;
+                  const margin = 8;
+                  const top = rect.bottom + menuHeight + margin > window.innerHeight
+                    ? Math.max(margin, rect.top - menuHeight - 2)
+                    : rect.bottom + 2;
+                  const left = Math.max(
+                    margin,
+                    Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - margin),
+                  );
+                  setSessionMenuPosition({ top, left });
+                  setOpenMenuSessionId(s.id);
+                }
+              }}
+              className="w-6 h-6 rounded-md flex items-center justify-center text-muted hover:text-ink hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+            >
+              <MoreHorizontal className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {!isGuest && menuOpen && sessionMenuPosition && typeof document !== "undefined" && createPortal(
+          <div
+            ref={sessionMenuPortalRef}
+            role="menu"
+            style={{ position: "fixed", top: sessionMenuPosition.top, left: sessionMenuPosition.left }}
+            className="z-[100] w-48 max-h-[calc(100dvh-16px)] overflow-y-auto rounded-xl bg-[#252523] text-[#f1f1ed] border border-white/10 shadow-[0_12px_30px_rgba(0,0,0,0.28)] p-1.5 text-[13px]"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={async (e) => {
+                e.stopPropagation(); setOpenMenuSessionId(null);
+                await onUpdateSessionState(s.id, { is_unread: !s.isUnread });
+              }}
+              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 hover:bg-white/10 cursor-pointer text-left"
+            >
+              <CircleDot className="w-3.5 h-3.5 text-white/65" />
+              <span>{s.isUnread ? "Mark as read" : "Mark as unread"}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={async (e) => {
+                e.stopPropagation(); setOpenMenuSessionId(null);
+                await onUpdateSessionState(s.id, { is_pinned: !s.isPinned });
+              }}
+              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 hover:bg-white/10 cursor-pointer text-left"
+            >
+              <Pin className="w-3.5 h-3.5 text-white/65" />
+              <span>{s.isPinned ? "Unpin" : "Pin"}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpenMenuSessionId(null);
+                setEditingId(s.id);
+                setEditingTitle(s.title);
+              }}
+              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 hover:bg-white/10 cursor-pointer text-left"
+            >
+              <Pencil className="w-3.5 h-3.5 text-muted" />
+              <span>Rename</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={async (e) => {
+                e.stopPropagation(); setOpenMenuSessionId(null);
+                await onUpdateSessionState(s.id, { is_archived: !s.isArchived });
+              }}
+              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 hover:bg-white/10 cursor-pointer text-left"
+            >
+              {s.isArchived ? <ArchiveRestore className="w-3.5 h-3.5 text-white/65" /> : <Archive className="w-3.5 h-3.5 text-white/65" />}
+              <span>{s.isArchived ? "Restore" : "Archive"}</span>
+            </button>
+            <div className="my-1 border-t border-white/10" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={async (e) => {
+                e.stopPropagation();
+                setOpenMenuSessionId(null);
+                setDeleteSessionError("");
+                setDeleteSessionTarget(s);
+              }}
+              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-red-400 hover:bg-red-500/10 cursor-pointer text-left"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Delete</span>
+            </button>
+          </div>,
+          document.body,
+        )}
+      </div>
+    );
+  };
+
+  const renderSidebarBody = (isCollapsedView: boolean, isMobileDrawer: boolean) => (
+    <div className="flex flex-col h-full w-full select-none">
+      {/* Brand Header + Collapse Toggle */}
+      {isCollapsedView ? (
+        <div className="shrink-0 px-3 pt-3 pb-2.5 flex flex-col items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            aria-label="Expand sidebar"
+            title="Expand sidebar"
+            className="w-9 h-9 rounded-[8px] flex items-center justify-center text-secondary hover:text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer shrink-0"
+          >
+            <PanelLeft className="w-[18px] h-[18px]" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onNewChat();
+              onCloseMobile();
+            }}
+            aria-label="Ragvion Home / New chat"
+            title="Ragvion"
+            className="w-9 h-9 rounded-[8px] flex items-center justify-center focus:outline-none cursor-pointer hover:opacity-90 transition-opacity shrink-0"
+          >
+            <RagvionLogo showWordmark={false} />
+          </button>
+        </div>
+      ) : (
+        <div className="h-14 shrink-0 px-3 flex items-center justify-between">
+          {isMobileDrawer ? (
+            <RagvionLogo showWordmark size="sm" />
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                onNewChat();
+                onCloseMobile();
+              }}
+              aria-label="Ragvion Home / New chat"
+              title="Ragvion"
+              className="inline-flex items-center focus:outline-none cursor-pointer hover:opacity-90 transition-opacity"
+            >
+              <RagvionLogo showWordmark />
+            </button>
+          )}
+
+          {isMobileDrawer ? (
+            <button
+              type="button"
+              onClick={onCloseMobile}
+              aria-label="Close navigation drawer"
+              className="w-8 h-8 rounded-lg flex items-center justify-center text-secondary hover:text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer"
+            >
+              <X className="w-[18px] h-[18px]" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onToggleCollapse}
+              aria-label="Collapse sidebar"
+              title="Collapse sidebar"
+              className="w-8 h-8 rounded-lg flex items-center justify-center text-secondary hover:text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer shrink-0"
+            >
+              <PanelLeft className="w-[18px] h-[18px]" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Primary Vertical Navigation */}
+      <nav aria-label="Workspace navigation" className="px-3 space-y-0.5 shrink-0">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          return (
+            <div key={item.id} className="relative group">
+              <button
+                type="button"
+                onClick={item.onClick}
+                aria-label={item.label}
+                title={isCollapsedView ? item.label : undefined}
+                className={`w-full h-[40px] rounded-[8px] flex items-center transition-colors duration-150 cursor-pointer ${
+                  isCollapsedView ? "justify-center px-0" : "justify-between px-2.5"
+                } ${
+                  item.active
+                    ? "bg-[var(--surface-stone)] text-ink font-medium"
+                    : "text-secondary hover:text-ink hover:bg-[var(--surface-hover)]"
+                }`}
+              >
+                <span className="flex items-center gap-[10px] min-w-0">
+                  <Icon className="w-[18px] h-[18px] shrink-0" />
+                  {!isCollapsedView && (
+                    <span className="text-[14px] leading-none truncate">{item.label}</span>
+                  )}
+                </span>
+                {!isCollapsedView && item.badge !== undefined && (
+                  <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-md bg-paper/80 text-muted border border-[var(--border-subtle)]">
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+
+              {isCollapsedView && (
+                <span
+                  role="tooltip"
+                  className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-[calc(100%+10px)] top-1/2 -translate-y-1/2 z-50 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium bg-[var(--surface-paper)] text-ink border border-[var(--border-subtle)] shadow-lg"
+                >
+                  {item.label}
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </nav>
+
+      {isCollapsedView && !isGuest && collapsedPinnedSession && (
+        <div className="relative group mx-3 mt-2">
+          <button
+            type="button"
+            onClick={() => onSelectSession(collapsedPinnedSession.id)}
+            aria-label="Open pinned conversation"
+            title={collapsedPinnedSession.title}
+            className="w-full h-9 rounded-[8px] flex items-center justify-center text-muted hover:text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer"
+          >
+            <Pin className="w-4 h-4" />
+          </button>
+          <span
+            role="tooltip"
+            className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-[calc(100%+10px)] top-1/2 -translate-y-1/2 z-50 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium bg-[var(--surface-paper)] text-ink border border-[var(--border-subtle)] shadow-lg"
+          >
+            Pinned conversation
+          </span>
+        </div>
+      )}
+
+      {/* Independent Scrollable Recent Conversations */}
+      {!isCollapsedView ? (
+        <div ref={sessionMenuRef} className="flex-1 min-h-0 flex flex-col mt-3">
+          {!showingArchived && pinnedSessions.length > 0 && (
+            <>
+              <div className="border-t border-[var(--border-subtle)] mx-3 mb-2.5 shrink-0" />
+              <div className="px-5 mb-1.5 shrink-0">
+                <span className="text-[11.5px] font-medium text-muted tracking-wide">Pinned</span>
+              </div>
+              <div className="max-h-[30dvh] shrink-0 overflow-y-auto px-3 pb-2 space-y-0.5 overscroll-contain">
+                {pinnedSessions.map(renderSessionRow)}
+              </div>
+            </>
+          )}
+          <div className="border-t border-[var(--border-subtle)] mx-3 mb-2.5 shrink-0" />
+          <div className="px-5 mb-1.5 flex items-center justify-between shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowingArchived((value) => !value)}
+              className="text-[11.5px] font-medium text-muted tracking-wide hover:text-ink cursor-pointer"
+            >
+              {showingArchived ? "Archived" : "Recents"}
+            </button>
+            {!isGuest && (
+              <button
+                type="button"
+                onClick={() => setShowingArchived((value) => !value)}
+                className="text-[11px] text-muted hover:text-ink cursor-pointer"
+              >
+                {showingArchived ? "Show recents" : "Archived"}
+              </button>
+            )}
+            {isGuest && sortedSessions.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearGuestSession}
+                className="text-[11px] text-muted hover:text-ink transition cursor-pointer"
+                title="Clear temporary guest chats"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          <div className="flex-1 min-h-0 overflow-y-auto px-3 pb-3 space-y-0.5 overscroll-contain">
+            {sortedSessions.length === 0 ? (
+              <p className="px-2.5 py-2 text-[12.5px] text-muted/80 leading-relaxed m-0">
+                {isGuest
+                  ? "Your current conversation threads appear here."
+                  : showingArchived ? "No archived conversations." : "No recent conversations yet."}
+              </p>
+            ) : (
+              sortedSessions.map(renderSessionRow)
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="flex-1" />
+      )}
+
+      {/* Persistent Bottom Profile & Account Section */}
+      <div
+        ref={profileMenuRef}
+        className="shrink-0 border-t border-[var(--border-subtle)] p-2.5 relative"
+      >
+        <button
+          type="button"
+          onClick={() => setProfileMenuOpen((p) => !p)}
+          aria-label="Account menu"
+          aria-expanded={profileMenuOpen}
+          title={isCollapsedView ? displayName : undefined}
+          className={`w-full rounded-[10px] hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer flex items-center ${
+            isCollapsedView ? "justify-center p-1.5" : "justify-between px-2 py-2 gap-2.5"
+          }`}
+        >
+          <span className="flex items-center gap-2.5 min-w-0">
+            <UserAvatar name={displayName} avatarUrl={!isGuest ? avatarUrl : null} size="sm" />
+            {!isCollapsedView && (
+              <span className="min-w-0 text-left">
+                <span className="block text-[13.5px] font-medium text-ink truncate leading-tight">
+                  {displayName}
+                </span>
+                <span className="block text-[11.5px] text-muted truncate leading-tight mt-0.5">
+                  {isGuest ? "Guest session" : userEmail || "Personal workspace"}
+                </span>
+              </span>
+            )}
+          </span>
+          {!isCollapsedView && <ChevronsUpDown className="w-3.5 h-3.5 text-muted shrink-0" />}
+        </button>
+
+        {/* Upward / Floating Profile Dropdown */}
+        {profileMenuOpen && (
+          <div
+            role="menu"
+            className={`z-50 rounded-2xl bg-paper border border-[var(--border-subtle)] shadow-2xl p-1.5 text-[13.5px] ${
+              isCollapsedView
+                ? "fixed left-[74px] bottom-3 w-60"
+                : "absolute bottom-[calc(100%+6px)] left-2.5 right-2.5"
+            }`}
+          >
+            <div className="px-2.5 py-2 border-b border-[var(--border-subtle)] mb-1">
+              <div className="text-xs font-medium text-ink truncate">{displayName}</div>
+              <div className="text-[11.5px] text-muted truncate">
+                {isGuest ? "Not signed in · Ephemeral session" : userEmail}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setProfileMenuOpen(false);
+                onSelectTab("settings");
+                onCloseMobile();
+              }}
+              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer text-left"
+            >
+              <Settings className="w-4 h-4 text-muted shrink-0" />
+              <span>Settings</span>
+            </button>
+
+            <div className="border-t border-[var(--border-subtle)] my-1" />
+
+            {isGuest ? (
+              <Link
+                href={`/auth?mode=login&next=${nextParam}`}
+                onClick={() => {
+                  setProfileMenuOpen(false);
+                  onCloseMobile();
+                }}
+                className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer font-medium"
+              >
+                <LogIn className="w-4 h-4 text-muted shrink-0" />
+                <span>Sign in / Create account</span>
+              </Link>
+            ) : (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={async () => {
+                  setProfileMenuOpen(false);
+                  onCloseMobile();
+                  await onSignOut();
+                }}
+                className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer text-left"
+              >
+                <LogOut className="w-4 h-4 text-muted shrink-0" />
+                <span>Log out</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <>
+      {/* Desktop Persistent Collapsible Sidebar (Expanded ~300px / Collapsed ~68px) */}
+      <aside
+        aria-label="Primary sidebar"
+        className={`hidden md:flex shrink-0 h-[100dvh] bg-sidebar border-r border-[var(--border-subtle)] transition-[width] duration-200 ease-out relative z-30 ${
+          collapsed ? "w-[68px]" : "w-[300px]"
+        }`}
+      >
+        {renderSidebarBody(collapsed, false)}
+      </aside>
+
+      {/* Mobile Slide-In Drawer (< 768px) */}
+      {mobileOpen && (
+        <div className="fixed inset-0 z-50 md:hidden flex" role="dialog" aria-modal="true" aria-label="Mobile navigation">
+          <div
+            className="w-[296px] max-w-[85vw] h-[100dvh] bg-sidebar border-r border-[var(--border-subtle)] shadow-2xl flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {renderSidebarBody(false, true)}
+          </div>
+          <div
+            className="flex-1 bg-black/55 backdrop-blur-xs transition-opacity duration-200"
+            onClick={onCloseMobile}
+          />
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={Boolean(deleteSessionTarget)}
+        title="Delete conversation?"
+        description={
+          <>
+            This will permanently delete <strong className="font-semibold text-ink">“{deleteSessionTarget?.title}”</strong> and its messages. This action can’t be undone.
+          </>
+        }
+        confirmLabel="Delete conversation"
+        busyLabel="Deleting conversation…"
+        busy={deletingSession}
+        error={deleteSessionError}
+        onCancel={() => {
+          if (!deletingSession) setDeleteSessionTarget(null);
+        }}
+        onConfirm={async () => {
+          if (!deleteSessionTarget || deletingSession) return;
+          setDeletingSession(true);
+          setDeleteSessionError("");
+          try {
+            await onDeleteSession(deleteSessionTarget.id);
+            setDeleteSessionTarget(null);
+          } catch {
+            setDeleteSessionError("The conversation couldn’t be deleted. Try again.");
+          } finally {
+            setDeletingSession(false);
+          }
+        }}
+      />
+    </>
+  );
+}
+

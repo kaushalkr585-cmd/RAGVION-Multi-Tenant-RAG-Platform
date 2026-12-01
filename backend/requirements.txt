@@ -1,0 +1,30 @@
+# Runtime dependencies. Exact direct pins make image rebuilds repeatable; update
+# these deliberately, then run the backend test and container verification jobs.
+alembic==1.18.4
+bcrypt==5.0.0
+cloudinary==1.46.3
+cryptography==50.0.0
+email-validator==2.3.0
+fastapi==0.162.0
+fastembed==0.9.1
+google-api-python-client==2.192.0
+google-auth==2.47.0
+google-auth-httplib2==0.3.0
+groq==0.37.1
+httpx==0.28.1
+langgraph==1.2.11
+numpy==1.26.4
+openpyxl==3.1.5
+psycopg2-binary==2.9.11
+pydantic==2.12.5
+pydantic-settings==2.14.2
+PyJWT==2.15.0
+pypdf==6.21.4
+python-docx==1.2.0
+python-dotenv==1.2.2
+python-multipart==0.0.32
+qdrant-client==1.20.0
+rank-bm25==0.2.2
+sentence-transformers==6.0.0
+SQLAlchemy==2.0.48
+uvicorn[standard]==0.54.0

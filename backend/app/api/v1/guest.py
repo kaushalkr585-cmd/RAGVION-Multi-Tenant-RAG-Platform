@@ -1,0 +1,1087 @@
+"""Ephemeral Guest Mode Endpoints.
+
+Strict isolation & privacy guarantees:
+1. Does not write guest chat history, documents, traces, or identity data. Explicit feedback
+   is stored as a minimal snapshot, with the guest session identifier hashed for deduplication.
+2. Uses ephemeral per-tab guest session IDs scoped in Qdrant + BM25 with automatic TTL expiry.
+3. Exposes real LLM generation, temporary document ingestion, public demo knowledge retrieval,
+   and citation extraction without requiring registration.
+"""
+
+import asyncio
+import hashlib
+import json
+import re
+import shutil
+import time
+from typing import Any, AsyncIterator, Dict, List, Literal, Optional
+from uuid import NAMESPACE_URL, uuid4, uuid5
+
+import anyio
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.api.deps import (
+    get_bm25_index,
+    get_embedding_provider,
+    get_hybrid_retriever,
+    get_ingestion_pipeline,
+    get_input_guardrail,
+    get_llm_client,
+    get_output_guardrail,
+    get_query_router,
+    get_query_transformer,
+    get_rag_evaluator,
+    get_relevance_gate,
+    get_vector_store,
+)
+from app.chunking.factory import ChunkingStrategy, get_chunker
+from app.core.config import Settings, get_settings
+from app.core.errors import AppException, FileSizeLimitError, VectorStoreError
+from app.core.logging import get_logger
+from app.core.security import rate_limiter
+from app.db.database import get_db
+from app.db.models import ResponseFeedbackRecord
+from app.embeddings.fastembed_bge import FastEmbedBGEProvider
+from app.evaluation.dataset import get_golden_samples
+from app.evaluation.evaluator import RAGEvaluator
+from app.generation.groq_client import GroqLLMClient
+from app.generation.prompt_templates import build_selected_context_query
+from app.guardrails.input_guard import InputGuardrail
+from app.guardrails.output_guard import OutputGuardrail
+from app.guardrails.relevance import (
+    UNSUPPORTED_REFUSAL_MESSAGE,
+    RelevanceGate,
+    is_document_overview_query,
+)
+from app.ingestion.parsers import validate_file_content
+from app.ingestion.pipeline import IngestionPipeline
+from app.intelligence.query_transform import QueryTransformer
+from app.intelligence.router import ConversationModeType, QueryRouter
+from app.retrieval.hybrid import HybridRetriever
+from app.retrieval.sparse_bm25 import BM25Index
+from app.retrieval.vector_qdrant import QdrantVectorStore
+from app.schemas.chat import ChatMessage, QueryModeType
+from app.schemas.evaluation import (
+    BenchmarkRunRequest,
+    BenchmarkRunResponse,
+    GoldenSample,
+)
+from app.schemas.guardrails import GuardrailReport
+from app.services.document_ingestion import (
+    STORAGE_ROOT,
+    delete_stored_file,
+    sanitize_filename,
+    stream_upload_file,
+)
+from app.services.document_preview import (
+    build_document_preview,
+    guess_media_type,
+    resolve_safe_storage_path,
+)
+from app.services.feedback_email import deliver_feedback_notification
+
+router = APIRouter(prefix="/guest", tags=["Guest Mode (Ephemeral)"])
+logger = get_logger(__name__)
+
+PUBLIC_DEMO_USER_ID = "ragvion_public_demo"
+_GUEST_SESSION_EXPIRY: Dict[str, float] = {}
+_GUEST_SESSION_DOCS: Dict[str, set[str]] = {}
+_GUEST_DOC_META: Dict[str, Dict[str, Dict[str, Any]]] = {}
+_GUEST_LAST_MODE: Dict[str, ConversationModeType] = {}
+_GUEST_BENCHMARK_CACHE: Dict[str, BenchmarkRunResponse] = {}
+_DEMO_SEEDED = False
+
+PUBLIC_DEMO_TEXT = (
+    "# Ragvion Architecture, Retrieval & Document Q&A Guide\n\n"
+    "Ragvion is an enterprise Retrieval-Augmented Generation (RAG) platform engineered to answer complex user questions "
+    "across documents with verified inline citations, zero hallucinations, and end-to-end observability.\n\n"
+    "## Document Question Answering with Verified Citations\n"
+    "Ragvion performs grounded document question answering by combining semantic vector search, BM25 keyword matching, "
+    "neural cross-encoder reranking, and rigorous guardrails. When answering any query, Ragvion extracts factual evidence "
+    "exclusively from retrieved passages and attaches verifiable inline bracket citations such as [1] or [2] mapping each statement "
+    "to its source document filename and page number. If the retrieved passages do not contain adequate evidence to answer "
+    "the question, Ragvion strictly refuses to extrapolate rather than hallucinating unsupported claims.\n\n"
+    "## Hybrid Retrieval Pipeline (Dense + BM25)\n"
+    "Ragvion's hybrid retrieval combines dense vector search in Qdrant Cloud using BAAI/bge-small-en-v1.5 384-dimensional "
+    "embeddings with sparse BM25 Okapi lexical indexing. Dense vector search excels at conceptual semantic similarity across "
+    "synonyms, while BM25 guarantees precision for exact identifiers, technical terms, and code tokens. Reciprocal Rank Fusion "
+    "(RRF with k=60) merges both candidate pools, followed by a cross-encoder (ms-marco-MiniLM-L-6-v2) that scores and reranks "
+    "the top passages.\n\n"
+    "## Supported Formats, Chunking & Limits\n"
+    "Ragvion supports diverse document formats including PDF, DOCX, CSV, Excel (XLSX), Markdown, and plain text files up to 50MB. "
+    "Text is processed through configurable chunking strategies, including Recursive Character chunking with configurable overlap "
+    "and hierarchical semantic splitting, ensuring chunks maintain complete sentences and structural context.\n\n"
+    "## Guardrails & Reliability\n"
+    "Every query and response passes through multi-stage guardrails:\n"
+    "1. Input Injection Guardrail: Detects and sanitizes indirect prompt injections, jailbreaks, and adversarial system overrides.\n"
+    "2. Relevance Threshold Gate: Evaluates confidence floors across dense cosine scores and reranker logits before LLM synthesis "
+    "to catch out-of-scope questions.\n"
+    "3. Output Citation Verifier: Analyzes synthesized answers to ensure every bracketed citation points to a valid retrieved passage, "
+    "measures lexical overlap, and quantifies hallucination risk."
+)
+
+
+def _validate_guest_id(guest_session_id: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "", guest_session_id or "")
+    if not cleaned.startswith("guest_") or len(cleaned) < 10:
+        return f"guest_{uuid4().hex[:16]}"
+    return cleaned[:64]
+
+
+def _purge_expired_guest_data(
+    vector_store: QdrantVectorStore, bm25_index: BM25Index
+) -> None:
+    now = time.time()
+    expired = [gid for gid, exp in list(_GUEST_SESSION_EXPIRY.items()) if exp < now]
+    for gid in expired:
+        try:
+            vector_store.delete_by_user(gid)
+            bm25_index.delete_by_user(gid)
+        except Exception:
+            pass
+        shutil.rmtree(STORAGE_ROOT / "guest" / gid, ignore_errors=True)
+        _GUEST_SESSION_EXPIRY.pop(gid, None)
+        _GUEST_SESSION_DOCS.pop(gid, None)
+        _GUEST_DOC_META.pop(gid, None)
+        _GUEST_LAST_MODE.pop(gid, None)
+
+
+def _ensure_public_demo_knowledge(
+    ingestion: IngestionPipeline,
+    embedder: FastEmbedBGEProvider,
+    vector_store: QdrantVectorStore,
+    bm25_index: BM25Index,
+) -> None:
+    global _DEMO_SEEDED
+    if _DEMO_SEEDED:
+        return
+    try:
+        # Check if demo chunks already exist in BM25
+        existing = bm25_index.search(
+            "Ragvion Hybrid Retrieval", top_k=1, user_id=PUBLIC_DEMO_USER_ID
+        )
+        if existing and len(bm25_index._chunks) >= 3:
+            _DEMO_SEEDED = True
+            return
+
+        # Clean any legacy unindexed points for demo user
+        try:
+            vector_store.delete_by_user(PUBLIC_DEMO_USER_ID)
+            bm25_index.delete_by_user(PUBLIC_DEMO_USER_ID)
+        except Exception as del_err:
+            logger.debug(f"Demo cleanup: {del_err}")
+
+        doc, page_texts = ingestion.process_file(
+            file_bytes=PUBLIC_DEMO_TEXT.encode("utf-8"),
+            filename="ragvion_overview.md",
+            custom_metadata={
+                "user_id": PUBLIC_DEMO_USER_ID,
+                "workspace_id": "demo_public",
+            },
+            document_id="demo-ragvion-overview",
+        )
+        chunker = get_chunker(strategy="recursive", chunk_size=500, chunk_overlap=80)
+        chunks = chunker.chunk_document(document=doc, page_texts=page_texts)
+        for idx, c in enumerate(chunks):
+            c.chunk_id = str(uuid5(NAMESPACE_URL, f"ragvion_demo_overview_{idx}"))
+            c.metadata["user_id"] = PUBLIC_DEMO_USER_ID
+            c.metadata["workspace_id"] = "demo_public"
+            c.metadata["filename"] = "ragvion_overview.md"
+        vectors = embedder.embed_documents([c.text for c in chunks])
+        vector_store.upsert_chunks(chunks=chunks, vectors=vectors)
+        bm25_index.index_chunks(chunks=chunks)
+        _DEMO_SEEDED = True
+        logger.info(f"Seeded public demo knowledge ({len(chunks)} chunks).")
+    except Exception as e:
+        logger.error(f"Failed to seed demo knowledge: {e}")
+
+
+class GuestChatRequest(BaseModel):
+    guest_session_id: str = Field(..., min_length=8, max_length=64)
+    message: str = Field(..., min_length=1, max_length=4096)
+    selected_context: Optional[str] = Field(default=None, max_length=12000)
+    context_type: Optional[Literal["text_selection"]] = Field(default=None)
+    history: List[ChatMessage] = Field(default_factory=list)
+    strategy: str = Field(default="hybrid_rerank")
+    query_mode: QueryModeType = Field(default="rewrite")
+    top_k: int = Field(default=4, ge=1, le=12)
+    document_id: Optional[str] = None
+    include_demo_knowledge: bool = Field(default=True)
+
+
+class GuestFeedbackRequest(BaseModel):
+    guest_session_id: str = Field(..., min_length=10, max_length=64)
+    response_id: str = Field(..., min_length=8, max_length=64)
+    original_question: str = Field(..., min_length=1, max_length=4096)
+    response_content: str = Field(..., min_length=1, max_length=30000)
+    score: float = Field(..., ge=-1, le=1)
+    reason: Optional[str] = Field(default=None, max_length=64)
+    comment: Optional[str] = Field(default=None, max_length=2000)
+
+
+@router.post("/feedback", status_code=status.HTTP_201_CREATED)
+async def record_guest_feedback(
+    payload: GuestFeedbackRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> Dict[str, str]:
+    """Persist anonymous feedback under its ephemeral session without storing chat history."""
+    if not payload.guest_session_id.startswith("guest_"):
+        raise HTTPException(status_code=422, detail="Invalid guest session identifier.")
+    gid = _validate_guest_id(payload.guest_session_id)
+    if gid != payload.guest_session_id:
+        raise HTTPException(status_code=422, detail="Invalid guest session identifier.")
+    client_ip = request.client.host if request.client else "unknown"
+    rate_limiter.check(
+        f"guest-feedback:{client_ip}", max_requests=12, window_seconds=60
+    )
+    key = hashlib.sha256(gid.encode("utf-8")).hexdigest()
+    feedback = (
+        db.query(ResponseFeedbackRecord)
+        .filter_by(response_id=payload.response_id, submitter_key=f"guest:{key}")
+        .first()
+    )
+    negative = payload.score <= 0
+    is_new_negative = negative and (
+        feedback is None or feedback.feedback_type != "negative"
+    )
+    if feedback is None:
+        feedback = ResponseFeedbackRecord(
+            response_id=payload.response_id,
+            message_id=payload.response_id,
+            submitter_key=f"guest:{key}",
+            feedback_type="negative" if negative else "positive",
+            original_question=payload.original_question,
+            response_content=payload.response_content,
+            model_provider="groq",
+            model_name=get_settings().GROQ_MODEL,
+        )
+        db.add(feedback)
+    feedback.feedback_type = "negative" if negative else "positive"
+    if not negative:
+        feedback.notification_status = "skipped"
+    elif is_new_negative:
+        feedback.notification_status = "pending"
+    feedback.reason = payload.reason if negative else None
+    feedback.comment = payload.comment
+    feedback.original_question = payload.original_question
+    feedback.response_content = payload.response_content
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        feedback = (
+            db.query(ResponseFeedbackRecord)
+            .filter_by(response_id=payload.response_id, submitter_key=f"guest:{key}")
+            .first()
+        )
+        if not feedback:
+            raise
+        is_new_negative = negative and feedback.feedback_type != "negative"
+        feedback.feedback_type = "negative" if negative else "positive"
+        feedback.reason = payload.reason if negative else None
+        feedback.comment = payload.comment
+        feedback.original_question = payload.original_question
+        feedback.response_content = payload.response_content
+        if not negative:
+            feedback.notification_status = "skipped"
+        elif is_new_negative:
+            feedback.notification_status = "pending"
+        db.commit()
+    db.refresh(feedback)
+    if is_new_negative:
+        background_tasks.add_task(deliver_feedback_notification, feedback.id)
+    return {"status": "recorded", "feedback_id": feedback.id}
+
+
+@router.get("/info", summary="Inspect guest mode capabilities & temporary TTL")
+async def get_guest_capabilities(
+    settings: Settings = Depends(get_settings),
+) -> Dict[str, Any]:
+    return {
+        "guest_mode_enabled": True,
+        "ephemeral_doc_ttl_minutes": settings.GUEST_DOC_TTL_MINUTES,
+        "persistent_storage": False,
+        "feedback_storage": "Explicit feedback snapshots only; no guest chat history is stored.",
+        "demo_documents": ["ragvion_overview.md"],
+        "requires_signin": [
+            "Persistent conversation history",
+            "Permanent workspaces & knowledge bases",
+            "Google Drive sync",
+            "RAGAS evaluation runs & custom datasets",
+            "LangGraph trace viewer & A/B experiments",
+            "Account settings & saved preferences",
+        ],
+    }
+
+
+@router.post(
+    "/documents/upload",
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload temporary document for guest session only",
+)
+async def guest_upload_document(
+    guest_session_id: str = Query(..., min_length=8, max_length=64),
+    strategy: ChunkingStrategy = Query(default="recursive"),
+    file: UploadFile = File(...),
+    settings: Settings = Depends(get_settings),
+    ingestion: IngestionPipeline = Depends(get_ingestion_pipeline),
+    embedder: FastEmbedBGEProvider = Depends(get_embedding_provider),
+    vector_store: QdrantVectorStore = Depends(get_vector_store),
+    bm25_index: BM25Index = Depends(get_bm25_index),
+) -> Dict[str, Any]:
+    """Process temporary guest upload with streaming disk buffer, strict TTL, and ZERO SQL DB persistence."""
+    _purge_expired_guest_data(vector_store, bm25_index)
+    gid = _validate_guest_id(guest_session_id)
+
+    filename = file.filename or "guest_doc"
+    doc_id = str(uuid4())
+    safe_name = sanitize_filename(filename)
+    target_path = STORAGE_ROOT / "guest" / gid / doc_id / safe_name
+
+    try:
+        file_size, sha256_hash = await stream_upload_file(
+            file=file,
+            target_path=target_path,
+            max_bytes=settings.MAX_UPLOAD_SIZE_BYTES,
+        )
+        validate_file_content(
+            filename=filename, file_path=target_path, content_type=file.content_type
+        )
+        doc, page_texts = ingestion.process_file(
+            file_path=target_path,
+            filename=filename,
+            custom_metadata={
+                "user_id": gid,
+                "workspace_id": gid,
+                "source": "guest_temp",
+            },
+            document_id=doc_id,
+            content_type=file.content_type,
+        )
+    except FileSizeLimitError as e:
+        delete_stored_file(str(target_path))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=e.message
+        ) from e
+    except AppException as e:
+        delete_stored_file(str(target_path))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=e.message
+        ) from e
+    except Exception as e:
+        delete_stored_file(str(target_path))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed uploading guest document '{filename}': {str(e)}",
+        ) from e
+
+    chunker = get_chunker(
+        strategy=strategy,
+        chunk_size=500,
+        chunk_overlap=50,
+        embedder=embedder if strategy == "semantic" else None,
+    )
+    chunks = await anyio.to_thread.run_sync(
+        lambda: chunker.chunk_document(document=doc, page_texts=page_texts)
+    )
+    for c in chunks:
+        c.metadata["user_id"] = gid
+        c.metadata["workspace_id"] = gid
+        c.metadata["filename"] = filename
+        c.metadata["file_type"] = doc.metadata.file_type
+
+    # Batch embedding in groups of 64
+    batch_size = 64
+    chunk_texts = [c.text for c in chunks]
+    all_vectors: list = []
+    for b_idx in range(0, len(chunk_texts), batch_size):
+        sub_texts = chunk_texts[b_idx : b_idx + batch_size]
+        sub_vecs = embedder.embed_documents(sub_texts)
+        all_vectors.extend(sub_vecs)
+    vectors = all_vectors
+
+    if chunks:
+        # Batch upsert into Qdrant
+        upsert_batch_size = 100
+        for u_idx in range(0, len(chunks), upsert_batch_size):
+            sub_chunks = chunks[u_idx : u_idx + upsert_batch_size]
+            sub_vecs = vectors[u_idx : u_idx + upsert_batch_size]
+            vector_store.upsert_chunks(chunks=sub_chunks, vectors=sub_vecs)
+        bm25_index.index_chunks(chunks=chunks)
+
+    _GUEST_SESSION_EXPIRY[gid] = time.time() + (settings.GUEST_DOC_TTL_MINUTES * 60)
+    _GUEST_SESSION_DOCS.setdefault(gid, set()).add(doc_id)
+    _GUEST_DOC_META.setdefault(gid, {})[doc_id] = {
+        "filename": filename,
+        "storage_path": str(target_path),
+        "file_type": doc.metadata.file_type,
+        "file_size_bytes": file_size,
+        "mime_type": file.content_type,
+    }
+
+    return {
+        "document_id": doc_id,
+        "filename": filename,
+        "file_type": doc.metadata.file_type,
+        "file_size_bytes": file_size,
+        "total_pages": doc.metadata.total_pages,
+        "total_characters": len(doc.text),
+        "total_chunks": len(chunks),
+        "indexed_chunks": len(chunks),
+        "embedding_dimension": embedder.dimension,
+        "ttl_minutes": settings.GUEST_DOC_TTL_MINUTES,
+        "status": "completed",
+    }
+
+
+def _get_guest_doc_meta_or_404(gid: str, document_id: str) -> Dict[str, Any]:
+    docs = _GUEST_DOC_META.get(gid, {})
+    meta = docs.get(document_id)
+    if meta:
+        return meta
+    # Fallback lookup inside session's own guest folder in case of hot-reload in dev
+    doc_dir = STORAGE_ROOT / "guest" / gid / document_id
+    if doc_dir.is_dir():
+        files = [p for p in doc_dir.iterdir() if p.is_file()]
+        if files:
+            p = files[0]
+            return {
+                "filename": p.name,
+                "storage_path": str(p),
+                "file_type": p.suffix.lstrip(".").lower() or "file",
+                "file_size_bytes": p.stat().st_size,
+                "mime_type": None,
+            }
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Guest document not found or expired.",
+    )
+
+
+@router.get(
+    "/documents/{document_id}/content",
+    summary="Stream or download temporary guest document",
+)
+async def guest_get_document_content(
+    document_id: str,
+    guest_session_id: str = Query(...),
+    download: bool = Query(default=False),
+    raw: bool = Query(default=False),
+) -> FileResponse:
+    gid = _validate_guest_id(guest_session_id)
+    meta = _get_guest_doc_meta_or_404(gid, document_id)
+    resolved_path = resolve_safe_storage_path(meta.get("storage_path"))
+    if raw:
+        return FileResponse(path=resolved_path, media_type="application/octet-stream")
+    media_type = guess_media_type(meta["filename"], meta.get("mime_type"))
+    return FileResponse(
+        path=resolved_path,
+        media_type=media_type,
+        filename=meta["filename"],
+        content_disposition_type="attachment" if download else "inline",
+    )
+
+
+@router.get(
+    "/documents/{document_id}/preview",
+    summary="Retrieve structured preview for temporary guest document",
+)
+async def guest_get_document_preview(
+    document_id: str,
+    guest_session_id: str = Query(...),
+) -> Dict[str, Any]:
+    gid = _validate_guest_id(guest_session_id)
+    meta = _get_guest_doc_meta_or_404(gid, document_id)
+    resolved_path = resolve_safe_storage_path(meta.get("storage_path"))
+    return await anyio.to_thread.run_sync(
+        lambda: build_document_preview(
+            document_id=document_id,
+            filename=meta["filename"],
+            storage_path=resolved_path,
+            file_size_bytes=meta.get("file_size_bytes"),
+            mime_type=meta.get("mime_type"),
+        )
+    )
+
+
+@router.delete(
+    "/documents/{document_id}", summary="Delete temporary guest document immediately"
+)
+async def guest_delete_document(
+    document_id: str,
+    guest_session_id: str = Query(...),
+    vector_store: QdrantVectorStore = Depends(get_vector_store),
+    bm25_index: BM25Index = Depends(get_bm25_index),
+) -> Dict[str, str]:
+    gid = _validate_guest_id(guest_session_id)
+    vector_store.delete_by_document(document_id=document_id, user_id=gid)
+    bm25_index.delete_by_document(document_id=document_id)
+    if gid in _GUEST_SESSION_DOCS:
+        _GUEST_SESSION_DOCS[gid].discard(document_id)
+    meta = _GUEST_DOC_META.get(gid, {}).pop(document_id, None)
+    if meta and meta.get("storage_path"):
+        delete_stored_file(meta["storage_path"])
+    return {"status": "deleted", "document_id": document_id}
+
+
+@router.delete("/session", summary="Purge temporary guest documents cleanly")
+async def clear_guest_session(
+    guest_session_id: str = Query(...),
+    vector_store: QdrantVectorStore = Depends(get_vector_store),
+    bm25_index: BM25Index = Depends(get_bm25_index),
+) -> Dict[str, str]:
+    gid = _validate_guest_id(guest_session_id)
+    vector_store.delete_by_user(gid)
+    bm25_index.delete_by_user(gid)
+    shutil.rmtree(STORAGE_ROOT / "guest" / gid, ignore_errors=True)
+    _GUEST_SESSION_EXPIRY.pop(gid, None)
+    _GUEST_SESSION_DOCS.pop(gid, None)
+    _GUEST_DOC_META.pop(gid, None)
+    _GUEST_LAST_MODE.pop(gid, None)
+    return {"status": "cleared"}
+
+
+def _guest_retrieve_with_metrics(
+    retriever: HybridRetriever,
+    query: str,
+    top_k: int,
+    strategy: str,
+    guest_id: str,
+    document_id: Optional[str],
+    include_demo: bool,
+):
+    guest_resp = retriever.search_with_metrics(
+        query=query,
+        top_k=top_k,
+        strategy=strategy,  # type: ignore[arg-type]
+        document_id=document_id,
+        user_id=guest_id,
+    )
+    if guest_resp.results or not include_demo or document_id:
+        return guest_resp
+    return retriever.search_with_metrics(
+        query=query,
+        top_k=top_k,
+        strategy=strategy,  # type: ignore[arg-type]
+        user_id=PUBLIC_DEMO_USER_ID,
+    )
+
+
+@router.post(
+    "/chat/stream",
+    summary="Ephemeral SSE streaming RAG answer for Guest Mode (zero DB/trace persistence)",
+)
+async def guest_chat_stream(
+    request: GuestChatRequest,
+    http_request: Request,
+    settings: Settings = Depends(get_settings),
+    ingestion: IngestionPipeline = Depends(get_ingestion_pipeline),
+    embedder: FastEmbedBGEProvider = Depends(get_embedding_provider),
+    vector_store: QdrantVectorStore = Depends(get_vector_store),
+    bm25_index: BM25Index = Depends(get_bm25_index),
+    retriever: HybridRetriever = Depends(get_hybrid_retriever),
+    llm: GroqLLMClient = Depends(get_llm_client),
+    transformer: QueryTransformer = Depends(get_query_transformer),
+    query_router: QueryRouter = Depends(get_query_router),
+    input_guard: InputGuardrail = Depends(get_input_guardrail),
+    relevance_gate: RelevanceGate = Depends(get_relevance_gate),
+    output_guard: OutputGuardrail = Depends(get_output_guardrail),
+) -> StreamingResponse:
+    """Execute live RAG without persisting chat history, user messages, traces, or PII."""
+    request_id = uuid4().hex[:12]
+    _purge_expired_guest_data(vector_store, bm25_index)
+    gid = _validate_guest_id(request.guest_session_id)
+    has_guest_docs = bool(_GUEST_SESSION_DOCS.get(gid)) or bool(request.document_id)
+    last_mode = _GUEST_LAST_MODE.get(gid)
+    route_preview = query_router.classify(
+        query=request.message,
+        history=request.history,
+        has_user_documents=has_guest_docs,
+        cached_last_mode=last_mode,
+        is_llm_live=llm.is_live,
+    )
+    if request.include_demo_knowledge and not route_preview.skip_retrieval:
+        await anyio.to_thread.run_sync(
+            lambda: _ensure_public_demo_knowledge(
+                ingestion, embedder, vector_store, bm25_index
+            )
+        )
+    start_time = time.perf_counter()
+    if gid in _GUEST_SESSION_EXPIRY:
+        _GUEST_SESSION_EXPIRY[gid] = time.time() + (settings.GUEST_DOC_TTL_MINUTES * 60)
+
+    async def event_generator() -> AsyncIterator[str]:
+        stage = "init"
+        qt_ms = 0.0
+        embed_ms = 0.0
+        ret_ms = 0.0
+        rerank_ms = 0.0
+        llm_ms = 0.0
+        try:
+            trace_steps: List[str] = ["mode:ephemeral_guest", "1.request_received"]
+            sanitized_query = request.message
+
+            if settings.GUARDRAILS_ENABLED:
+                stage = "input_guard"
+                in_res = input_guard.validate(request.message)
+                trace_steps.append(
+                    f"input_guard:{'pass' if in_res.is_safe else 'blocked'}"
+                )
+                if not in_res.is_safe:
+                    refusal = f"I cannot process this request: {in_res.blocked_reason}"
+                    yield f"event: token\ndata: {json.dumps({'delta': refusal})}\n\n"
+                    report = GuardrailReport(
+                        input_safe=False,
+                        is_grounded=False,
+                        hallucination_risk="low",
+                        violations=in_res.violations,
+                        warnings=[in_res.blocked_reason or "Blocked"],
+                        tenant_user_id="guest",
+                    )
+                    dur = (time.perf_counter() - start_time) * 1000.0
+                    yield f"event: sources\ndata: {json.dumps({'strategy': request.strategy, 'sources': [], 'citations': []})}\n\n"
+                    yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'guardrails': report.model_dump(), 'execution_trace': trace_steps})}\n\n"
+                    yield "event: done\ndata: {}\n\n"
+                    return
+                sanitized_query = in_res.sanitized_query
+
+            stage = "query_routing"
+            route_decision = query_router.classify(
+                query=sanitized_query,
+                history=request.history,
+                has_user_documents=has_guest_docs,
+                cached_last_mode=last_mode,
+                is_llm_live=llm.is_live,
+            )
+            trace_steps.append(f"route:{route_decision.mode}:{route_decision.reason}")
+
+            async def _finish_guest_general_chat(
+                fallback_reason: Optional[str] = None,
+            ) -> AsyncIterator[str]:
+                nonlocal stage, llm_ms
+                if fallback_reason:
+                    trace_steps.append(f"route_fallback:general_chat:{fallback_reason}")
+                stage = "generating"
+                yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Generating response via Groq...', 'request_id': request_id})}\n\n"
+                trace_steps.append("generation:general_chat")
+                t_gen0 = time.perf_counter()
+                gen_parts: List[str] = []
+                async for tok in llm.generate_general_stream(
+                    query=build_selected_context_query(
+                        sanitized_query, request.selected_context
+                    ),
+                    history=request.history,
+                ):
+                    if await http_request.is_disconnected():
+                        return
+                    gen_parts.append(tok)
+                    yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
+                llm_ms = (time.perf_counter() - t_gen0) * 1000.0
+                _GUEST_LAST_MODE[gid] = "general_chat"
+
+                dur = (time.perf_counter() - start_time) * 1000.0
+                trace_steps.append(f"10.response_delivered:{dur:.1f}ms")
+                g_report = GuardrailReport(
+                    input_safe=True,
+                    unsupported_question=False,
+                    is_grounded=True,
+                    hallucination_risk="low",
+                    grounding_score=1.0,
+                    warnings=["mode:general_chat"],
+                    tenant_user_id="guest",
+                )
+                logger.info(
+                    f"[llm-route request_id={request_id}] mode=general_chat retrieval_triggered={not route_decision.skip_retrieval} "
+                    f"retrieved_chunks=0 llm_provider=groq llm_model={llm.model} llm_ms={llm_ms:.1f} total_ms={dur:.1f}"
+                )
+                yield f"event: sources\ndata: {json.dumps({'strategy': request.strategy, 'sources': [], 'citations': []})}\n\n"
+                yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': 'general_chat', 'strategy': request.strategy, 'query_mode': request.query_mode, 'citations': [], 'guardrails': g_report.model_dump(), 'execution_trace': trace_steps})}\n\n"
+                yield "event: done\ndata: {}\n\n"
+
+            if route_decision.skip_retrieval and route_decision.mode == "general_chat":
+                async for sse_evt in _finish_guest_general_chat():
+                    yield sse_evt
+                return
+
+            stage = "query_processing"
+            yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Analyzing query context...', 'request_id': request_id})}\n\n"
+            t_qt0 = time.perf_counter()
+            transformed_query = sanitized_query
+            if request.query_mode == "rewrite":
+                transformed_query = await transformer.rewrite_query(
+                    sanitized_query, request.history
+                )
+            qt_ms = (time.perf_counter() - t_qt0) * 1000.0
+            trace_steps.append(f"query:{request.query_mode}")
+
+            if await http_request.is_disconnected():
+                return
+
+            stage = "retrieving"
+            yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Retrieving passages & reranking evidence...', 'request_id': request_id})}\n\n"
+            retrieval_top_k = (
+                max(request.top_k, 8)
+                if is_document_overview_query(transformed_query)
+                else request.top_k
+            )
+            t_ret0 = time.perf_counter()
+            retrieval_failed = False
+            retrieval_error_msg = ""
+            retrieved_chunks = []
+            embed_ms = 0.0
+            dense_ms = 0.0
+            rerank_ms = 0.0
+
+            try:
+                ret_resp = await anyio.to_thread.run_sync(
+                    lambda: _guest_retrieve_with_metrics(
+                        retriever=retriever,
+                        query=transformed_query,
+                        top_k=retrieval_top_k,
+                        strategy=request.strategy,
+                        guest_id=gid,
+                        document_id=request.document_id,
+                        include_demo=request.include_demo_knowledge,
+                    )
+                )
+                retrieved_chunks = ret_resp.results
+                embed_ms = float(ret_resp.metrics.embed_latency_ms or 0.0)
+                dense_ms = float(ret_resp.metrics.dense_latency_ms or 0.0)
+                rerank_ms = float(ret_resp.metrics.rerank_latency_ms or 0.0)
+            except VectorStoreError as vs_err:
+                retrieval_failed = True
+                retrieval_error_msg = f"Vector database retrieval failed: {vs_err}"
+                logger.error(
+                    f"[rag-guest request_id={request_id}] VectorStoreError: {vs_err}"
+                )
+            except Exception as exc:
+                retrieval_failed = True
+                retrieval_error_msg = f"Retrieval failed unexpectedly: {exc}"
+                logger.error(
+                    f"[rag-guest request_id={request_id}] Retrieval exception: {exc}"
+                )
+
+            ret_ms = (time.perf_counter() - t_ret0) * 1000.0
+
+            if retrieval_failed:
+                trace_steps.append(f"retrieval_error:{retrieval_error_msg[:60]}")
+                yield f"event: status\ndata: {json.dumps({'stage': 'error', 'message': retrieval_error_msg, 'request_id': request_id})}\n\n"
+                yield f"event: token\ndata: {json.dumps({'delta': retrieval_error_msg})}\n\n"
+                report = GuardrailReport(
+                    input_safe=True,
+                    unsupported_question=False,
+                    is_grounded=False,
+                    hallucination_risk="low",
+                    warnings=[retrieval_error_msg],
+                    tenant_user_id="guest",
+                )
+                dur = (time.perf_counter() - start_time) * 1000.0
+                yield f"event: sources\ndata: {json.dumps({'strategy': request.strategy, 'sources': [], 'citations': []})}\n\n"
+                yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'guardrails': report.model_dump(), 'execution_trace': trace_steps})}\n\n"
+                yield "event: done\ndata: {}\n\n"
+                return
+
+            trace_steps.append(f"2.query_embedded:{embed_ms:.1f}ms")
+            trace_steps.append(f"3.vector_search_completed:{dense_ms:.1f}ms")
+            trace_steps.append(f"4.retrieved_chunks:{len(retrieved_chunks)}")
+            trace_steps.append(f"5.reranking_completed:{rerank_ms:.1f}ms")
+
+            if await http_request.is_disconnected():
+                return
+
+            async def _finish_guest_conversational_gap(
+                gap_reason: str, avail_files: Optional[List[str]] = None
+            ) -> AsyncIterator[str]:
+                nonlocal stage
+                if llm.is_live:
+                    stage = "generating"
+                    yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Reviewing context & responding...', 'request_id': request_id})}\n\n"
+                    trace_steps.append(f"conversational_gap:{gap_reason}")
+                    async for tok in llm.generate_conversational_gap_stream(
+                        query=sanitized_query,
+                        history=request.history,
+                        available_filenames=avail_files,
+                    ):
+                        if await http_request.is_disconnected():
+                            return
+                        yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
+                    _GUEST_LAST_MODE[gid] = "general_chat"
+                else:
+                    yield f"event: token\ndata: {json.dumps({'delta': UNSUPPORTED_REFUSAL_MESSAGE})}\n\n"
+
+                report = GuardrailReport(
+                    input_safe=True,
+                    unsupported_question=True,
+                    is_grounded=False,
+                    hallucination_risk="low",
+                    warnings=[gap_reason],
+                    tenant_user_id="guest",
+                )
+                dur = (time.perf_counter() - start_time) * 1000.0
+                logger.info(
+                    f"[rag-guest request_id={request_id}] conversational_gap qt_ms={qt_ms:.1f} "
+                    f"embed_ms={embed_ms:.1f} ret_ms={ret_ms:.1f} rerank_ms={rerank_ms:.1f} total_ms={dur:.1f} reason={gap_reason}"
+                )
+                yield f"event: sources\ndata: {json.dumps({'strategy': request.strategy, 'sources': [], 'citations': []})}\n\n"
+                yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'guardrails': report.model_dump(), 'execution_trace': trace_steps})}\n\n"
+                yield "event: done\ndata: {}\n\n"
+
+            if not retrieved_chunks:
+                if route_decision.allow_general_fallback and llm.is_live:
+                    async for sse_evt in _finish_guest_general_chat("empty_retrieval"):
+                        yield sse_evt
+                    return
+
+                is_doc_indexed = bool(
+                    request.document_id
+                    and request.document_id in _GUEST_SESSION_DOCS.get(gid, set())
+                )
+                if request.document_id and not is_doc_indexed:
+                    doc_hint = "The selected document has not been indexed or has expired (guest sessions expire after 30 minutes). Please upload your document."
+                    is_unsupported = False
+                elif request.document_id and is_doc_indexed:
+                    if llm.is_live:
+                        async for sse_evt in _finish_guest_conversational_gap(
+                            "no_matching_vectors"
+                        ):
+                            yield sse_evt
+                        return
+                    doc_hint = UNSUPPORTED_REFUSAL_MESSAGE
+                    is_unsupported = True
+                elif has_guest_docs and llm.is_live:
+                    async for sse_evt in _finish_guest_conversational_gap(
+                        "no_matching_vectors"
+                    ):
+                        yield sse_evt
+                    return
+                else:
+                    doc_hint = "No indexed documents or matching passages were found in this guest session. Upload a document or enable demo knowledge."
+                    is_unsupported = False
+
+                trace_steps.append("retrieval_empty:no_matching_vectors")
+                yield f"event: token\ndata: {json.dumps({'delta': doc_hint})}\n\n"
+                report = GuardrailReport(
+                    input_safe=True,
+                    unsupported_question=is_unsupported,
+                    is_grounded=False,
+                    hallucination_risk="low",
+                    warnings=["retrieved_chunks=0"],
+                    tenant_user_id="guest",
+                )
+                dur = (time.perf_counter() - start_time) * 1000.0
+                yield f"event: sources\ndata: {json.dumps({'strategy': request.strategy, 'sources': [], 'citations': []})}\n\n"
+                yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'guardrails': report.model_dump(), 'execution_trace': trace_steps})}\n\n"
+                yield "event: done\ndata: {}\n\n"
+                return
+
+            # Retrieval Observability Logging
+            dense_scores = [
+                round(c.dense_score, 4)
+                for c in retrieved_chunks
+                if c.dense_score is not None
+            ]
+            final_scores = [round(c.score, 4) for c in retrieved_chunks]
+            logger.info(
+                f"[rag-observability-guest request_id={request_id}] "
+                f"doc_id={request.document_id} collection={settings.QDRANT_COLLECTION_NAME} "
+                f"model={settings.EMBEDDING_MODEL_NAME} dim={embedder.dimension} "
+                f"embed_ms={embed_ms:.1f} dense_ms={dense_ms:.1f} rerank_ms={rerank_ms:.1f} "
+                f"retrieval_ms={ret_ms:.1f} chunks={len(retrieved_chunks)} "
+                f"dense_scores={dense_scores} final_scores={final_scores} "
+                f"context_chars={sum(len(c.text) for c in retrieved_chunks)}"
+            )
+
+            if settings.GUARDRAILS_ENABLED:
+                stage = "relevance_gate"
+                surviving, is_supported, reason = relevance_gate.filter_and_assess(
+                    query=transformed_query,
+                    chunks=retrieved_chunks,
+                    score_threshold=None,
+                )
+                if not is_supported:
+                    if route_decision.allow_general_fallback and llm.is_live:
+                        async for sse_evt in _finish_guest_general_chat(
+                            "irrelevant_docs_for_general_query"
+                        ):
+                            yield sse_evt
+                        return
+                    trace_steps.append(
+                        f"relevance_gate:unsupported:{reason or 'threshold'}"
+                    )
+                    candidate_files = list(
+                        dict.fromkeys(
+                            c.filename for c in retrieved_chunks if c.filename
+                        )
+                    )
+                    async for sse_evt in _finish_guest_conversational_gap(
+                        reason or "Unsupported question", avail_files=candidate_files
+                    ):
+                        yield sse_evt
+                    return
+                retrieved_chunks = surviving
+
+            context_chars = sum(len(c.text) for c in retrieved_chunks)
+            trace_steps.append(
+                f"6.context_assembled:chunks={len(retrieved_chunks)}:chars={context_chars}"
+            )
+            if settings.DEBUG or settings.APP_ENV == "development":
+                chunk_summary = [
+                    (
+                        c.filename,
+                        c.page_number,
+                        round(c.score, 4),
+                        round(c.dense_score, 4) if c.dense_score is not None else None,
+                    )
+                    for c in retrieved_chunks
+                ]
+                logger.info(
+                    f"[rag-guest request_id={request_id}] context_assembled chunks={chunk_summary} context_chars={context_chars}"
+                )
+
+            stage = "generating"
+            yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Synthesizing grounded response...', 'request_id': request_id})}\n\n"
+            trace_steps.append("7.llm_generation_started")
+            t_llm0 = time.perf_counter()
+            parts: List[str] = []
+            async for token in llm.generate_stream(
+                query=build_selected_context_query(
+                    sanitized_query, request.selected_context
+                ),
+                context_chunks=retrieved_chunks,
+                history=request.history,
+            ):
+                if await http_request.is_disconnected():
+                    return
+                parts.append(token)
+                yield f"event: token\ndata: {json.dumps({'delta': token})}\n\n"
+            llm_ms = (time.perf_counter() - t_llm0) * 1000.0
+            trace_steps.append(f"8.llm_generation_completed:{llm_ms:.1f}ms")
+            _GUEST_LAST_MODE[gid] = "rag"
+
+            stage = "output_guard"
+            complete = "".join(parts)
+            out_val, citations = output_guard.validate(
+                answer=complete, chunks=retrieved_chunks
+            )
+            trace_steps.append(
+                f"9.grounding_validated:risk={out_val.hallucination_risk}:score={out_val.grounding_score}"
+            )
+
+            is_refusal = (
+                not out_val.is_grounded
+                or "do not have enough relevant information" in complete.lower()
+                or UNSUPPORTED_REFUSAL_MESSAGE.lower() in complete.lower()
+            )
+
+            guard_report = GuardrailReport(
+                input_safe=True,
+                unsupported_question=is_refusal,
+                is_grounded=out_val.is_grounded and not is_refusal,
+                hallucination_risk=out_val.hallucination_risk,
+                grounding_score=out_val.grounding_score if not is_refusal else 0.0,
+                warnings=out_val.warnings,
+                tenant_user_id="guest",
+            )
+            dur = (time.perf_counter() - start_time) * 1000.0
+            trace_steps.append(f"10.response_delivered:{dur:.1f}ms")
+            sources_dicts = [c.model_dump() for c in retrieved_chunks]
+            citations_dicts = [cit.model_dump() for cit in citations]
+
+            logger.info(
+                f"[llm-route request_id={request_id}] mode=rag retrieval_triggered=True retrieved_chunks={len(sources_dicts)} "
+                f"llm_provider=groq llm_model={llm.model} llm_ms={llm_ms:.1f} total_ms={dur:.1f} strategy={request.strategy}"
+            )
+
+            yield f"event: sources\ndata: {json.dumps({'strategy': request.strategy, 'sources': sources_dicts, 'citations': citations_dicts})}\n\n"
+            yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': 'rag', 'strategy': request.strategy, 'query_mode': request.query_mode, 'citations': citations_dicts, 'guardrails': guard_report.model_dump(), 'execution_trace': trace_steps})}\n\n"
+            yield "event: done\ndata: {}\n\n"
+        except asyncio.CancelledError:
+            logger.info(
+                f"[rag-guest request_id={request_id}] Stream cancelled cleanly at stage={stage}"
+            )
+            return
+        except Exception as e:
+            fail_ms = (time.perf_counter() - start_time) * 1000.0
+            logger.error(
+                f"[rag-guest request_id={request_id}] FAILED stage={stage} total_ms={fail_ms:.1f} err={type(e).__name__}: {e}"
+            )
+            yield f"event: error\ndata: {json.dumps({'error': str(e), 'stage': stage, 'request_id': request_id})}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get(
+    "/evaluation/dataset",
+    response_model=List[GoldenSample],
+    summary="List public built-in golden evaluation samples (no auth required)",
+)
+async def list_guest_evaluation_dataset() -> List[GoldenSample]:
+    """Return built-in public golden benchmark samples without exposing any private user data."""
+    return get_golden_samples()
+
+
+@router.post(
+    "/evaluation/benchmark",
+    response_model=BenchmarkRunResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Run ephemeral RAGAS strategy benchmark on public demo knowledge (zero DB persistence)",
+)
+async def run_guest_evaluation_benchmark(
+    payload: BenchmarkRunRequest,
+    refresh: bool = Query(default=False, description="Force fresh evaluation run"),
+    ingestion: IngestionPipeline = Depends(get_ingestion_pipeline),
+    embedder: FastEmbedBGEProvider = Depends(get_embedding_provider),
+    vector_store: QdrantVectorStore = Depends(get_vector_store),
+    bm25_index: BM25Index = Depends(get_bm25_index),
+    evaluator: RAGEvaluator = Depends(get_rag_evaluator),
+) -> BenchmarkRunResponse:
+    """Execute public evaluation benchmark without reading or writing any private tenant records."""
+    cache_key = f"{','.join(sorted(payload.strategies))}:{','.join(payload.sample_ids or ['all'])}:{payload.top_k}"
+    if not refresh and cache_key in _GUEST_BENCHMARK_CACHE:
+        return _GUEST_BENCHMARK_CACHE[cache_key]
+
+    await anyio.to_thread.run_sync(
+        lambda: _ensure_public_demo_knowledge(
+            ingestion=ingestion,
+            embedder=embedder,
+            vector_store=vector_store,
+            bm25_index=bm25_index,
+        )
+    )
+    try:
+        report = await evaluator.run_benchmark(
+            payload,
+            user_id=PUBLIC_DEMO_USER_ID,
+            workspace_id="demo_public",
+        )
+        _GUEST_BENCHMARK_CACHE[cache_key] = report
+        return report
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Public benchmark execution failed: {str(e)}",
+        ) from e
