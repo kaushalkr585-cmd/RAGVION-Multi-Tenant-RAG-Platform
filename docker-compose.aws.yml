@@ -1,0 +1,120 @@
+services:
+  db-migrate:
+    image: ragvion-backend:aws
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: backend-runtime
+    restart: "no"
+    env_file:
+      - .env.production
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env.production}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in .env.production}
+      QDRANT_URL: ${QDRANT_URL:?Set QDRANT_URL in .env.production}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY in .env.production}
+      RERANKER_FORCE_FALLBACK: ${RERANKER_FORCE_FALLBACK:-true}
+    command: ["alembic", "upgrade", "head"]
+    mem_limit: 1g
+    cpus: 1.25
+
+  backend:
+    image: ragvion-backend:aws
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: backend-runtime
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env.production
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      PORT: "8000"
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env.production}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in .env.production}
+      QDRANT_URL: ${QDRANT_URL:?Set QDRANT_URL in .env.production}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY in .env.production}
+      RERANKER_FORCE_FALLBACK: ${RERANKER_FORCE_FALLBACK:-true}
+    volumes:
+      - ragvion_storage:/app/storage
+      - ragvion_model_cache:/home/ragvion/.cache
+    expose:
+      - "8000"
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=4)"]
+      interval: 30s
+      timeout: 6s
+      retries: 5
+      start_period: 120s
+    stop_grace_period: 45s
+    mem_limit: 1100m
+    cpus: 1.5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  frontend:
+    image: ragvion-frontend:aws
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: frontend-runtime
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api/v1}
+    restart: unless-stopped
+    init: true
+    expose:
+      - "3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    mem_limit: 384m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ragvion_caddy_data:/data
+      - ragvion_caddy_config:/config
+    depends_on:
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    mem_limit: 128m
+    cpus: 0.25
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  ragvion_storage:
+  ragvion_model_cache:
+  ragvion_caddy_data:
+  ragvion_caddy_config:
+
+networks:
+  default:
+    name: ragvion_aws
