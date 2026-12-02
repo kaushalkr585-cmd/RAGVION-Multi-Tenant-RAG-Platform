@@ -148,10 +148,9 @@ export default function RagvionHomePage() {
   // Single Unified Chat / Ask State
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>("");
-  const [greetingSessionKey, setGreetingSessionKey] = useState("");
-  useEffect(() => {
-    setGreetingSessionKey(`draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-  }, []);
+  const [greetingSessionKey, setGreetingSessionKey] = useState(() =>
+    typeof window === "undefined" ? "" : `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  );
   const [sessionSearch, setSessionSearch] = useState<string>("");
   const [isSearchingSessions, setIsSearchingSessions] = useState(false);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -717,79 +716,80 @@ export default function RagvionHomePage() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    const userMsg: ChatThreadItem = {
+      id: userMsgId,
+      role: "user",
+      content: promptText,
+      selectedContext: contextText,
+      createdAt: messageCreatedAt,
+    };
+    const assistantPlaceholder: ChatThreadItem = {
+      id: assistantMsgId,
+      role: "assistant",
+      content: "",
+      createdAt: messageCreatedAt,
+      streamStage: "Understanding your request...",
+      streamStageId: "request_received",
+    };
+    const existingHistory = options.historyOverride ?? (sessions.find((s) => s.id === targetConvId)?.messages || [])
+      .filter((m) => !m.errorMessage && m.content.trim())
+      .slice(-8)
+      .map((m) => ({ role: m.role, content: m.content }));
+
     try {
-      if (isGuest) {
-        if (!targetConvId || targetConvId === "draft") {
-          targetConvId = `temp-${Date.now()}`;
-          setSessions((prev) => [
-            { id: targetConvId, title: promptText.slice(0, 56), messages: [], updatedAt: "" },
-            ...prev,
-          ]);
-          setActiveSessionId(targetConvId);
-        }
-      } else if ((!targetConvId || targetConvId === "draft") && !options.replaceMessageId) {
+      const needsNewConversation = (!targetConvId || targetConvId === "draft") && !options.replaceMessageId;
+      if (needsNewConversation) {
+        const pendingId = `${isGuest ? "temp" : "pending"}-${Date.now()}`;
+        targetConvId = pendingId;
+        setSessions((prev) => [
+          {
+            id: pendingId,
+            title: promptText.slice(0, 56),
+            messages: [userMsg, assistantPlaceholder],
+            updatedAt: messageCreatedAt,
+          },
+          ...prev,
+        ]);
+        setActiveSessionId(targetConvId);
+      } else {
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetConvId
+              ? {
+                  ...s,
+                  title: options.replaceMessageId ? s.title : s.messages.length === 0 ? promptText.slice(0, 60) : s.title,
+                  messages: options.replaceMessageId
+                    ? [
+                        ...s.messages.slice(0, s.messages.findIndex((message) => message.id === options.replaceMessageId) + 1)
+                          .map((message) => message.id === options.replaceMessageId ? { ...message, content: promptText } : message),
+                        assistantPlaceholder,
+                      ]
+                    : [...s.messages, userMsg, assistantPlaceholder],
+                }
+              : s
+          )
+        );
+      }
+      streamingConvIdRef.current = targetConvId;
+      setStreamingMessageId(assistantMsgId);
+      if (!overridePrompt) setQuery("");
+      if (contextText) setSelectedContext("");
+      setActiveTab("ask");
+      setBackendOnline(true);
+
+      if (needsNewConversation && !isGuest) {
+        const pendingId = targetConvId;
         const created = await createConversation(
           promptText.slice(0, 64),
           activeWorkspaceId || undefined
         );
         targetConvId = created.id;
-        setSessions((prev) => [
-          {
-            id: created.id,
-            workspaceId: created.workspace_id,
-            title: created.title,
-            messages: [],
-            updatedAt: created.updated_at,
-          },
-          ...prev,
-        ]);
-        setActiveSessionId(targetConvId);
+        setSessions((prev) => prev.map((s) => s.id === pendingId
+          ? { ...s, id: created.id, workspaceId: created.workspace_id, title: created.title, updatedAt: created.updated_at }
+          : s));
+        setActiveSessionId(created.id);
+        streamingConvIdRef.current = created.id;
       }
-
-      const userMsg: ChatThreadItem = {
-        id: userMsgId,
-        role: "user",
-        content: promptText,
-        selectedContext: contextText,
-        createdAt: messageCreatedAt,
-      };
-      const assistantPlaceholder: ChatThreadItem = {
-        id: assistantMsgId,
-        role: "assistant",
-        content: "",
-        createdAt: messageCreatedAt,
-        streamStage: "Understanding your request...",
-        streamStageId: "request_received",
-      };
-      streamingConvIdRef.current = targetConvId;
-      setStreamingMessageId(assistantMsgId);
-
-      const existingHistory = options.historyOverride ?? (sessions.find((s) => s.id === targetConvId)?.messages || [])
-        .filter((m) => !m.errorMessage && m.content.trim())
-        .slice(-8)
-        .map((m) => ({ role: m.role, content: m.content }));
-
-      setSessions((prev) =>
-        prev.map((s) =>
-          s.id === targetConvId
-            ? {
-                ...s,
-                title: options.replaceMessageId ? s.title : s.messages.length === 0 ? promptText.slice(0, 60) : s.title,
-                messages: options.replaceMessageId
-                  ? [
-                      ...s.messages.slice(0, s.messages.findIndex((message) => message.id === options.replaceMessageId) + 1)
-                        .map((message) => message.id === options.replaceMessageId ? { ...message, content: promptText } : message),
-                      assistantPlaceholder,
-                    ]
-                  : [...s.messages, userMsg, assistantPlaceholder],
-              }
-            : s
-        )
-      );
-      if (!overridePrompt) setQuery("");
-      if (contextText) setSelectedContext("");
-      setActiveTab("ask");
-      setBackendOnline(true);
 
       const onlyOneDoc = selectedFiles.length === 1 ? selectedFiles[0].id : undefined;
 
