@@ -119,11 +119,11 @@ export function UnifiedAskView({
   // Select one fresh greeting as soon as the page session key is ready. Do not
   // wait for account/workspace bootstrap, which can take several seconds.
   useEffect(() => {
-    if (!mounted || !isLanding || !greetingSessionKey) return;
+    if (!isLanding || !greetingSessionKey) return;
     if (greetedSessionKeyRef.current === greetingSessionKey) return;
     greetedSessionKeyRef.current = greetingSessionKey;
     setGreeting(selectDynamicGreeting({ userName, isGuest, hasUploadedDocuments: selectedFiles.length > 0, sessionKey: greetingSessionKey }));
-  }, [mounted, isLanding, userName, isGuest, selectedFiles.length, greetingSessionKey]);
+  }, [isLanding, userName, isGuest, selectedFiles.length, greetingSessionKey]);
 
   // Derive suggested prompt chips deterministically until mounted
   const suggestedPrompts = useMemo(() => {
