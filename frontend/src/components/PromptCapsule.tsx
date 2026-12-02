@@ -313,9 +313,9 @@ export function PromptCapsule({
                 onClick={onStop}
                 aria-label="Stop generation"
                 title="Stop streaming response"
-                className="h-8 w-8 rounded-lg bg-red-600 hover:bg-red-700 text-black flex items-center justify-center transition cursor-pointer shadow-xs"
+                className="h-8 w-8 rounded-full bg-white hover:bg-white text-black ring-1 ring-black/10 dark:ring-white/15 flex items-center justify-center transition cursor-pointer shadow-xs"
               >
-                <span aria-hidden="true" className="h-3.5 w-3.5 rounded-full bg-black" />
+                <span aria-hidden="true" className="h-2.5 w-2.5 rounded-[2px] bg-black" />
               </button>
             ) : (
               <button
