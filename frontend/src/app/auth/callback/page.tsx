@@ -85,11 +85,7 @@ function GoogleCallbackInner() {
   return (
     <AuthShell
       title={isDrive ? "Connecting Google Drive" : "Signing you in"}
-      subtitle={
-        isDrive
-          ? "Securing per-user Google Drive OAuth credentials with Ragvion..."
-          : "Completing Google OAuth verification with Ragvion..."
-      }
+      subtitle={isDrive ? undefined : "Completing Google OAuth verification with Ragvion..."}
     >
       {error ? (
         <div className="space-y-4">
