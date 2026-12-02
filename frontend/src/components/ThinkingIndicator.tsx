@@ -1,62 +1,34 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import {
-  getThinkingStatusGroup,
-  getThinkingStatusIndex,
-  THINKING_STATUS_MESSAGES,
-} from "@/lib/thinkingStatus";
+import { RagvionLogo } from "./shared/RagvionLogo";
 
 interface ThinkingIndicatorProps {
   stageId?: string | null;
+  stageMessage?: string | null;
 }
 
-export function ThinkingIndicator({ stageId }: ThinkingIndicatorProps) {
-  const stageKey = stageId?.trim().toLowerCase() || "neutral";
-  const group = getThinkingStatusGroup(stageId);
-  const messages = THINKING_STATUS_MESSAGES[group];
-  const [variationIndex, setVariationIndex] = useState(() => getThinkingStatusIndex(stageId));
-  const nextMessage = messages[variationIndex] || messages[0];
-  const [displayedMessage, setDisplayedMessage] = useState(nextMessage);
-  const [isVisible, setIsVisible] = useState(true);
-  const previousStage = useRef(stageKey);
-  const hasMounted = useRef(false);
+const STAGE_LABELS: Record<string, string> = {
+  request_received: "Understanding your request",
+  query_routing: "Choosing how to approach your question",
+  query_processing: "Analyzing your question",
+  retrieving: "Searching your documents",
+  generating: "Writing your response",
+  relevance_gate: "Checking source relevance",
+  output_guard: "Checking the completed response",
+};
 
-  useEffect(() => {
-    if (previousStage.current !== stageKey) {
-      previousStage.current = stageKey;
-      setVariationIndex(getThinkingStatusIndex(stageId));
-    }
-  }, [stageId, stageKey]);
-
-  useEffect(() => {
-    if (variationIndex >= messages.length - 1) return;
-    const timeout = window.setTimeout(() => {
-      setVariationIndex((index) => Math.min(index + 1, messages.length - 1));
-    }, 5200);
-    return () => window.clearTimeout(timeout);
-  }, [group, messages.length, variationIndex]);
-
-  useEffect(() => {
-    if (!hasMounted.current) {
-      hasMounted.current = true;
-      setDisplayedMessage(nextMessage);
-      return;
-    }
-    if (displayedMessage === nextMessage) return;
-
-    setIsVisible(false);
-    const timeout = window.setTimeout(() => {
-      setDisplayedMessage(nextMessage);
-      setIsVisible(true);
-    }, 130);
-    return () => window.clearTimeout(timeout);
-  }, [displayedMessage, nextMessage]);
+export function ThinkingIndicator({ stageId, stageMessage }: ThinkingIndicatorProps) {
+  const normalizedStage = stageId?.trim().toLowerCase() || "request_received";
+  const label = STAGE_LABELS[normalizedStage] || stageMessage?.trim() || "Working on your response";
 
   return (
-    <div className="thinking-indicator py-2 text-[13.5px] select-none" role="status" aria-live="polite" aria-atomic="true">
-      <span className={`thinking-indicator__sweep${isVisible ? " is-visible" : ""}`}>
-        {displayedMessage}
+    <div className="thinking-indicator flex min-h-10 items-center gap-3 py-2 select-none" role="status" aria-live="polite" aria-atomic="true">
+      <span className="thinking-indicator__orb" aria-hidden="true">
+        <RagvionLogo showWordmark={false} size="xs" />
+      </span>
+      <span key={normalizedStage} className="thinking-indicator__stage text-[13.5px] text-muted">
+        {label}
+        <span className="sr-only"> in progress</span>
       </span>
     </div>
   );
