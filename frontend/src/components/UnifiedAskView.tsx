@@ -33,6 +33,7 @@ interface UnifiedAskViewProps {
   isGuest: boolean;
   activeSession: ChatSession;
   greetingSessionKey: string;
+  initialGreeting: DynamicGreeting;
   documents: ManagedDocument[];
   onToggleDocument: (id: string) => void;
   query: string;
@@ -63,6 +64,7 @@ export function UnifiedAskView({
   isGuest,
   activeSession,
   greetingSessionKey,
+  initialGreeting,
   documents,
   onToggleDocument,
   query,
@@ -97,8 +99,8 @@ export function UnifiedAskView({
   // Hydration-safe mounting & dynamic non-repeating greeting state
   const [mounted, setMounted] = useState(false);
   const [promptSeed, setPromptSeed] = useState(0);
-  const [greeting, setGreeting] = useState<DynamicGreeting | null>(null);
-  const greetedSessionKeyRef = useRef<string | null>(null);
+  const [greeting, setGreeting] = useState<DynamicGreeting | null>(initialGreeting);
+  const greetedSessionKeyRef = useRef<string | null>(greetingSessionKey);
 
   useEffect(() => {
     setMounted(true);
