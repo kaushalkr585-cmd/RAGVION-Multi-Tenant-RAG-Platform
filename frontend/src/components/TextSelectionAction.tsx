@@ -30,9 +30,16 @@ const IGNORED_SELECTION_TARGETS = [
   "[data-selection-action-ignore]",
 ].join(",");
 
+const CHAT_SELECTION_SCOPE = "[data-ask-selection-scope='chat-message']";
+
 function isInteractiveSelection(node: Node | null): boolean {
   const element = node instanceof Element ? node : node?.parentElement;
   return Boolean(element?.closest(IGNORED_SELECTION_TARGETS));
+}
+
+function isChatMessageSelection(node: Node | null): boolean {
+  const element = node instanceof Element ? node : node?.parentElement;
+  return Boolean(element?.closest(CHAT_SELECTION_SCOPE));
 }
 
 export function TextSelectionAction({ onAsk }: TextSelectionActionProps) {
@@ -53,6 +60,8 @@ export function TextSelectionAction({ onAsk }: TextSelectionActionProps) {
         !selection ||
         selection.isCollapsed ||
         !text.trim() ||
+        !isChatMessageSelection(selection.anchorNode) ||
+        !isChatMessageSelection(selection.focusNode) ||
         isInteractiveSelection(selection.anchorNode) ||
         isInteractiveSelection(selection.focusNode)
       ) {

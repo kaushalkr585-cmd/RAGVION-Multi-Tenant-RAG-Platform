@@ -118,7 +118,7 @@ export const UserMessage = React.memo(function UserMessage({
               </div>
             </>
           ) : (
-            <p className="m-0 whitespace-pre-wrap break-words select-text">{content}</p>
+            <p data-ask-selection-scope="chat-message" className="m-0 whitespace-pre-wrap break-words select-text">{content}</p>
           )}
         </div>
         <div className="mt-1 flex w-full min-w-0 items-center justify-between gap-2 text-[11px] transition-opacity duration-150 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100">

@@ -108,7 +108,7 @@ export const AssistantMessage = React.memo(
     return (
       <div className="my-5 group w-full space-y-3">
         {message.content && (
-          <div className="text-ink">
+          <div className="text-ink" data-ask-selection-scope="chat-message">
             <MarkdownRenderer
               content={message.content}
               citations={citations}
@@ -195,7 +195,7 @@ export const AssistantMessage = React.memo(
       <div className="text-ink">
         <div>
           {message.content ? (
-            <div className={isStreaming ? "assistant-stream-enter" : undefined}>
+            <div data-ask-selection-scope="chat-message" className={isStreaming ? "assistant-stream-enter" : undefined}>
               <MarkdownRenderer
                 content={message.content}
                 isStreaming={isStreaming}

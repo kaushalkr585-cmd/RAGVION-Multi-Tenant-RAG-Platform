@@ -360,7 +360,7 @@ export function UnifiedAskView({
 
   return (
     <div className="flex-1 min-h-0 flex relative overflow-hidden">
-      <TextSelectionAction onAsk={onAskAboutSelection} />
+      {!isLanding && <TextSelectionAction onAsk={onAskAboutSelection} />}
       {/* MAIN CHAT COLUMN */}
       <div className="flex-1 min-w-0 min-h-0 flex flex-col">
         {isLanding ? (
