@@ -442,6 +442,8 @@ class GroqLLMClient:
         history: Optional[List[ChatMessage]] = None,
     ) -> str:
         """Generate a general conversational response using Groq with multi-turn history."""
+        if re.fullmatch(r"\s*(?:hi+|hello+|hey+|yo|hola|howdy)[!.,?\s]*", query, re.IGNORECASE):
+            return "Hi! What can I help you with?"
         if not self._ensure_live_or_testing():
             return self._offline_general_reply(query, history)
 
@@ -459,6 +461,9 @@ class GroqLLMClient:
         history: Optional[List[ChatMessage]] = None,
     ) -> AsyncIterator[str]:
         """Stream a general conversational response from Groq with multi-turn history."""
+        if re.fullmatch(r"\s*(?:hi+|hello+|hey+|yo|hola|howdy)[!.,?\s]*", query, re.IGNORECASE):
+            yield "Hi! What can I help you with?"
+            return
         if not self._ensure_live_or_testing():
             mock_text = self._offline_general_reply(query, history)
             for word in mock_text.split(" "):
