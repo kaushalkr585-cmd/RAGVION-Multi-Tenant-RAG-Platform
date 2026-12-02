@@ -148,7 +148,7 @@ export default function RagvionHomePage() {
   // Single Unified Chat / Ask State
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>("");
-  const [greetingSessionKey, setGreetingSessionKey] = useState("draft");
+  const [greetingSessionKey, setGreetingSessionKey] = useState("");
   useEffect(() => {
     setGreetingSessionKey(`draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   }, []);
@@ -1419,7 +1419,6 @@ export default function RagvionHomePage() {
         {activeTab === "ask" && (
           <UnifiedAskView
             isGuest={isGuest}
-            isAuthLoading={bootstrapping}
             activeSession={activeSession}
             greetingSessionKey={greetingSessionKey}
             documents={documents}
