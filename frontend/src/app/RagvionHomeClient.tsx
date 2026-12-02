@@ -1445,13 +1445,9 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             streamingMessageId={streamingMessageId}
             onFeedback={async ({ messageId, responseId, score, question, answer, reason, comment }) => {
               if (!responseId) throw new Error("The response reference is missing. Please refresh this chat and try again.");
-              if (isGuest) {
-                await submitGuestResponseFeedback({
-                  guestSessionId: getGuestSessionId(), responseId, question, answer, score, reason, comment,
-                });
-              } else {
-                await submitResponseFeedback({ responseId, score, reason, comment });
-              }
+              const previousScore = sessions
+                .find((session) => session.id === activeSessionId)
+                ?.messages.find((message) => message.id === messageId)?.feedbackScore;
               setSessions((prev) =>
                 prev.map((s) =>
                   s.id === activeSessionId
@@ -1464,6 +1460,22 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                     : s
                 )
               );
+              try {
+                if (isGuest) {
+                  await submitGuestResponseFeedback({
+                    guestSessionId: getGuestSessionId(), responseId, question, answer, score, reason, comment,
+                  });
+                } else {
+                  await submitResponseFeedback({ responseId, score, reason, comment });
+                }
+              } catch (error) {
+                setSessions((prev) =>
+                  prev.map((s) => s.id === activeSessionId
+                    ? { ...s, messages: s.messages.map((m) => m.id === messageId ? { ...m, feedbackScore: previousScore } : m) }
+                    : s)
+                );
+                throw error;
+              }
             }}
             onOpenDocuments={() => setActiveTab("documents")}
             onUploadLocalFiles={(fl) => handleUploadFiles(fl)}
