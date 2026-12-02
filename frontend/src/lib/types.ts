@@ -153,6 +153,14 @@ export interface ChatResponse {
   variant_name?: string | null;
 }
 
+export interface GenerationConfig {
+  document_id?: string | null;
+  selected_context?: string | null;
+  top_k?: number;
+  strategy?: RetrievalStrategy;
+  query_mode?: QueryMode;
+}
+
 export interface ChatThreadItem {
   id: string;
   role: "user" | "assistant";
@@ -161,6 +169,7 @@ export interface ChatThreadItem {
   streamStage?: string | null;
   streamStageId?: string | null;
   responseMeta?: ChatResponse;
+  generationConfig?: GenerationConfig;
   feedbackScore?: number | null;
   selectedContext?: string;
   errorMessage?: string | null;
