@@ -193,19 +193,23 @@ export const AssistantMessage = React.memo(
 
       {/* Main Content Area — Full comfortable reading width */}
       <div className="text-ink">
-        {message.content ? (
-          <div className={isStreaming ? "assistant-stream-enter" : undefined}>
-            <MarkdownRenderer
-              content={message.content}
-              isStreaming={isStreaming}
-              citations={citations}
-              onCitationClick={onCitationClick}
-              activeCitationIndex={activeCitationIndex}
-            />
-          </div>
-        ) : isStreaming ? (
+        <div>
+          {message.content ? (
+            <div className={isStreaming ? "assistant-stream-enter" : undefined}>
+              <MarkdownRenderer
+                content={message.content}
+                isStreaming={isStreaming}
+                citations={citations}
+                onCitationClick={onCitationClick}
+                activeCitationIndex={activeCitationIndex}
+              />
+            </div>
+          ) : null}
+        </div>
+        {isStreaming && (
           <ThinkingIndicator stageId={message.streamStageId} stageMessage={message.streamStage} />
-        ) : (
+        )}
+        {!message.content && !isStreaming && (
           <div className="text-sm text-muted italic">No response received.</div>
         )}
 

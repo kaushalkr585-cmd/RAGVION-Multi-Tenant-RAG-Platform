@@ -24,7 +24,6 @@ export function ThinkingIndicator({ stageId, stageMessage }: ThinkingIndicatorPr
           {label}
           <span className="sr-only"> in progress</span>
         </span>
-        <span className="thinking-indicator__sweep" aria-hidden="true" />
       </span>
     </div>
   );
