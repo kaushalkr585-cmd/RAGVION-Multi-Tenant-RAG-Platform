@@ -6,7 +6,7 @@ import { RagvionLogo } from "./shared/RagvionLogo";
 
 interface AuthShellProps {
   title: string;
-  subtitle: string;
+  subtitle?: string;
   children: React.ReactNode;
   footer?: React.ReactNode;
 }
@@ -39,7 +39,7 @@ export function AuthShell({ title, subtitle, children, footer }: AuthShellProps)
           </Link>
           <div>
             <h1 className="font-serif text-3xl font-light tracking-[-0.015em] text-ink m-0">{title}</h1>
-            <p className="text-sm text-muted mt-1.5 m-0">{subtitle}</p>
+            {subtitle && <p className="text-sm text-muted mt-1.5 m-0">{subtitle}</p>}
           </div>
         </div>
 
