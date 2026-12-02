@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import {
   AlertTriangle,
   Copy,
@@ -8,7 +8,6 @@ import {
   RotateCcw,
   ThumbsUp,
   ThumbsDown,
-  Loader2,
   FileText,
   Activity,
 } from "@/components/icons";
@@ -17,13 +16,16 @@ import { formatMessageTimestamp } from "@/lib/formatMessageTimestamp";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { RagvionLogo } from "./shared/RagvionLogo";
 import { ThinkingIndicator } from "./ThinkingIndicator";
+import { FeedbackPopover } from "./FeedbackPopover";
+import { GenerationConfig } from "@/lib/types";
 
 interface AssistantMessageProps {
   message: ChatMessage;
   isStreaming?: boolean;
+  isBusy?: boolean;
   previousUserPrompt?: string;
   previousUserMessageId?: string;
-  onRetry?: (prompt: string, userMessageId?: string) => void;
+  onRegenerateResponse?: (userMessageId: string, prompt: string, config: GenerationConfig | undefined, assistantMessageId: string) => void;
   onFeedback?: (payload: { messageId: string; responseId: string; score: number; question: string; answer: string; reason?: string; comment?: string }) => Promise<void>;
   onCitationClick?: (cit: CitationItem) => void;
   onOpenSources?: () => void;
@@ -37,9 +39,10 @@ export const AssistantMessage = React.memo(
   function AssistantMessage({
     message,
     isStreaming = false,
+    isBusy = false,
     previousUserPrompt = "",
     previousUserMessageId,
-    onRetry,
+    onRegenerateResponse,
     onFeedback,
     onCitationClick,
     onOpenSources,
@@ -55,6 +58,7 @@ export const AssistantMessage = React.memo(
   const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
   const [feedbackError, setFeedbackError] = useState("");
   const [feedbackSubmitted, setFeedbackSubmitted] = useState(false);
+  const dislikeButtonRef = useRef<HTMLButtonElement>(null);
 
   const meta = message.responseMeta;
   const citations = meta?.citations || [];
@@ -136,13 +140,14 @@ export const AssistantMessage = React.memo(
                 {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
               </button>
             )}
-            {previousUserPrompt && onRetry && (
+            {previousUserPrompt && previousUserMessageId && onRegenerateResponse && (
               <button
                 type="button"
-                onClick={() => onRetry(previousUserPrompt, previousUserMessageId)}
-                aria-label="Retry response"
-                title="Retry"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] transition-colors duration-150"
+                disabled={isBusy}
+                onClick={() => onRegenerateResponse(previousUserMessageId, previousUserPrompt, message.generationConfig, message.id)}
+                aria-label="Regenerate response"
+                title={isBusy ? "Wait for the current response to finish" : "Regenerate response"}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted transition-colors duration-150 hover:bg-black/[0.05] hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/[0.08]"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
               </button>
@@ -162,7 +167,7 @@ export const AssistantMessage = React.memo(
           <span className="font-sans font-semibold text-ink text-[13px] tracking-tight">Ragvion</span>
           {isStreaming && message.content && (
             <span
-              className="inline-block w-1.5 h-1.5 rounded-full bg-ink/55 animate-pulse"
+              className="inline-block w-1.5 h-1.5 rounded-full bg-ink/55"
               aria-label="Generating response"
             />
           )}
@@ -189,15 +194,17 @@ export const AssistantMessage = React.memo(
       {/* Main Content Area — Full comfortable reading width */}
       <div className="text-ink">
         {message.content ? (
-          <MarkdownRenderer
-            content={message.content}
-            isStreaming={isStreaming}
-            citations={citations}
-            onCitationClick={onCitationClick}
-            activeCitationIndex={activeCitationIndex}
-          />
+          <div className={isStreaming ? "assistant-stream-enter" : undefined}>
+            <MarkdownRenderer
+              content={message.content}
+              isStreaming={isStreaming}
+              citations={citations}
+              onCitationClick={onCitationClick}
+              activeCitationIndex={activeCitationIndex}
+            />
+          </div>
         ) : isStreaming ? (
-          <ThinkingIndicator stageId={message.streamStageId} />
+          <ThinkingIndicator stageId={message.streamStageId} stageMessage={message.streamStage} />
         ) : (
           <div className="text-sm text-muted italic">No response received.</div>
         )}
@@ -325,13 +332,14 @@ export const AssistantMessage = React.memo(
               </button>
 
               {/* Regenerate button */}
-              {!isStreaming && previousUserPrompt && onRetry && (
+              {!isStreaming && previousUserPrompt && previousUserMessageId && onRegenerateResponse && (
                 <button
                   type="button"
-                  onClick={() => onRetry(previousUserPrompt, previousUserMessageId)}
-                  aria-label="Retry response"
-                  title="Regenerate this response"
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] transition-colors duration-150 cursor-pointer"
+                  disabled={isBusy}
+                  onClick={() => onRegenerateResponse(previousUserMessageId, previousUserPrompt, message.generationConfig, message.id)}
+                  aria-label="Regenerate response"
+                  title={isBusy ? "Wait for the current response to finish" : "Regenerate this response"}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted transition-colors duration-150 hover:bg-black/[0.05] hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/[0.08]"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                 </button>
@@ -350,20 +358,25 @@ export const AssistantMessage = React.memo(
                         ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
                         : "hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-muted hover:text-ink"
                     }`}
+                    aria-pressed={message.feedbackScore === 1.0}
                     title="Good response"
                   >
                     <ThumbsUp className="w-3.5 h-3.5" />
                   </button>
                   <button
+                    ref={dislikeButtonRef}
                     type="button"
                     disabled={feedbackSubmitting}
                     onClick={() => { setFeedbackSubmitted(false); setFeedbackError(""); setFeedbackOpen(true); }}
                     aria-label="Poor response"
+                    aria-expanded={feedbackOpen}
+                    aria-controls={`feedback-popover-${message.id}`}
                     className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition cursor-pointer ${
                       message.feedbackScore === 0.0 || feedbackSubmitted
                         ? "bg-red-500/15 text-red-600 dark:text-red-400"
                         : "hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-muted hover:text-ink"
                     }`}
+                    aria-pressed={message.feedbackScore === 0.0 || feedbackSubmitted}
                     title="Poor response"
                   >
                     <ThumbsDown className="w-3.5 h-3.5" />
@@ -383,37 +396,30 @@ export const AssistantMessage = React.memo(
             </div>
           </div>
         )}
-        {feedbackSubmitted ? (
-          <p role="status" className="mt-2 text-xs text-emerald-700 dark:text-emerald-400">Thanks for your feedback. It helps us improve Ragvion.</p>
-        ) : feedbackOpen && (
-          <div className="mt-3 max-w-lg rounded-xl border border-black/[0.09] dark:border-white/[0.12] bg-paper dark:bg-[#202522] p-4 shadow-sm">
-            <p className="m-0 mb-3 text-sm font-semibold text-ink">What went wrong?</p>
-            <label className="block text-xs text-muted mb-1.5" htmlFor={`feedback-reason-${message.id}`}>Reason (optional)</label>
-            <select id={`feedback-reason-${message.id}`} value={feedbackReason} onChange={(event) => setFeedbackReason(event.target.value)} className="w-full rounded-lg border border-black/10 dark:border-white/10 bg-transparent px-3 py-2 text-sm text-ink">
-              <option value="">Select a reason</option>
-              {[
-                "Inaccurate answer", "Irrelevant response", "Incomplete answer", "Poor explanation",
-                "Outdated information", "Formatting issue", "Other",
-              ].map((reason) => <option key={reason} value={reason}>{reason}</option>)}
-            </select>
-            <label className="block text-xs text-muted mt-3 mb-1.5" htmlFor={`feedback-comment-${message.id}`}>Tell us what went wrong (optional)</label>
-            <textarea id={`feedback-comment-${message.id}`} value={feedbackComment} onChange={(event) => setFeedbackComment(event.target.value)} maxLength={2000} rows={3} className="w-full resize-y rounded-lg border border-black/10 dark:border-white/10 bg-transparent px-3 py-2 text-sm text-ink placeholder:text-muted/70" placeholder="Share a little more context" />
-            {feedbackError && <p role="alert" className="mt-2 text-xs text-red-600 dark:text-red-400">{feedbackError}</p>}
-            <div className="mt-3 flex justify-end gap-2">
-              <button type="button" disabled={feedbackSubmitting} onClick={() => setFeedbackOpen(false)} className="rounded-lg px-3 py-2 text-xs text-muted hover:bg-black/[0.05] disabled:opacity-50">Cancel</button>
-              <button type="button" disabled={feedbackSubmitting} onClick={() => void submitFeedback(0, feedbackReason || undefined, feedbackComment || undefined)} className="inline-flex items-center gap-2 rounded-lg bg-obsidian px-3 py-2 text-xs font-medium text-alabaster disabled:opacity-60">
-                {feedbackSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}{feedbackSubmitting ? "Submitting…" : "Submit feedback"}
-              </button>
-            </div>
-          </div>
+        {feedbackSubmitted && (
+          <p role="status" className="mt-2 text-xs text-emerald-700 dark:text-emerald-400">Thanks for your feedback. It helps me improve Ragvion.</p>
         )}
       </div>
+      <FeedbackPopover
+        id={message.id}
+        open={feedbackOpen}
+        anchorRef={dislikeButtonRef}
+        reason={feedbackReason}
+        comment={feedbackComment}
+        submitting={feedbackSubmitting}
+        error={feedbackError}
+        onReasonChange={setFeedbackReason}
+        onCommentChange={setFeedbackComment}
+        onClose={() => setFeedbackOpen(false)}
+        onSubmit={() => void submitFeedback(0, feedbackReason || undefined, feedbackComment || undefined)}
+      />
     </div>
   );
 },
   (prev, next) =>
     prev.message === next.message &&
     prev.isStreaming === next.isStreaming &&
+    prev.isBusy === next.isBusy &&
     prev.activeCitationIndex === next.activeCitationIndex &&
     prev.isGuest === next.isGuest &&
     prev.previousUserPrompt === next.previousUserPrompt
