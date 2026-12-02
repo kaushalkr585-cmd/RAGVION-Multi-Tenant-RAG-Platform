@@ -1,6 +1,6 @@
 "use client";
 
-import { DynamicGreeting } from "@/lib/greetings";
+import type { DynamicGreeting } from "@/lib/greetings";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Loader2, AlertCircle, Upload, Trash2, FileText, Menu, Plus, ArrowLeft } from "@/components/icons";
