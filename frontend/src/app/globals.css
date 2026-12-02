@@ -45,21 +45,6 @@ html.dark {
   font-family: var(--font-interface-sans);
 }
 
-.thinking-indicator__orb {
-  display: inline-flex;
-  width: 2rem;
-  height: 2rem;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  border: 1px solid var(--border-subtle);
-  border-radius: 9999px;
-  background: radial-gradient(circle at 50% 44%, rgba(255,255,255,.18), rgba(127,127,120,.04) 72%);
-  box-shadow: 0 0 0 3px rgba(127,127,120,.035);
-  transform: translateZ(0);
-  animation: thinking-breathe 2.6s ease-in-out infinite;
-}
-
 .thinking-indicator__stage {
   display: inline-block;
   animation: thinking-stage-enter 220ms cubic-bezier(.2,.75,.3,1) both;
@@ -69,6 +54,8 @@ html.dark {
   position: relative;
   display: block;
   overflow: hidden;
+  width: min(40ch, 100%);
+  flex: 0 1 40ch;
   white-space: nowrap;
 }
 
@@ -80,20 +67,15 @@ html.dark {
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(255, 255, 255, 0.015) 28%,
-    rgba(255, 255, 255, 0.2) 50%,
-    rgba(255, 255, 255, 0.015) 72%,
+    rgba(27, 27, 25, 0.04) 28%,
+    rgba(27, 27, 25, 0.28) 50%,
+    rgba(27, 27, 25, 0.04) 72%,
     transparent 100%
   );
   transform: translate3d(-140%, 0, 0);
   opacity: 0;
   will-change: transform, opacity;
   animation: thinking-light-sweep 2.8s linear infinite;
-}
-
-@keyframes thinking-breathe {
-  0%, 100% { transform: scale(.96); opacity: .78; filter: drop-shadow(0 0 2px rgba(255,255,255,.06)); }
-  50% { transform: scale(1.04); opacity: 1; filter: drop-shadow(0 0 8px rgba(255,255,255,.14)); }
 }
 
 @keyframes thinking-stage-enter {
@@ -103,9 +85,20 @@ html.dark {
 
 @keyframes thinking-light-sweep {
   0% { transform: translate3d(-140%, 0, 0); opacity: 0; }
-  8% { transform: translate3d(-140%, 0, 0); opacity: 0.2; }
-  72% { transform: translate3d(480%, 0, 0); opacity: 0.2; }
+  8% { transform: translate3d(-140%, 0, 0); opacity: 0.72; }
+  72% { transform: translate3d(480%, 0, 0); opacity: 0.72; }
   80%, 100% { transform: translate3d(480%, 0, 0); opacity: 0; }
+}
+
+.dark .thinking-indicator__sweep {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.04) 28%,
+    rgba(255, 255, 255, 0.48) 50%,
+    rgba(255, 255, 255, 0.04) 72%,
+    transparent 100%
+  );
 }
 
 .assistant-stream-enter {
@@ -213,7 +206,6 @@ html.dark {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .thinking-indicator__orb,
   .thinking-indicator__stage,
   .assistant-stream-enter,
   .feedback-popover {
