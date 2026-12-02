@@ -99,7 +99,10 @@ export function UnifiedAskView({
   // Hydration-safe mounting & dynamic non-repeating greeting state
   const [mounted, setMounted] = useState(false);
   const [promptSeed, setPromptSeed] = useState(0);
-  const [greeting, setGreeting] = useState<DynamicGreeting | null>(null);
+  const [greeting, setGreeting] = useState<DynamicGreeting>({
+    headline: "Welcome to Ragvion.",
+    subtext: "Ask a question, explore an idea, or add documents to your workspace.",
+  });
 
   useEffect(() => {
     setMounted(true);
