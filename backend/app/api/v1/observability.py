@@ -137,7 +137,9 @@ async def record_user_feedback(
         .first()
     )
     is_new_negative = negative and (
-        feedback is None or feedback.feedback_type != "negative"
+        feedback is None
+        or feedback.feedback_type != "negative"
+        or feedback.notification_status == "failed"
     )
     if feedback is None:
         feedback = ResponseFeedbackRecord(
@@ -190,7 +192,10 @@ async def record_user_feedback(
         )
         if not feedback or not assistant:
             raise
-        is_new_negative = negative and feedback.feedback_type != "negative"
+        is_new_negative = negative and (
+            feedback.feedback_type != "negative"
+            or feedback.notification_status == "failed"
+        )
         feedback.feedback_type = "negative" if negative else "positive"
         feedback.reason = payload.reason if negative else None
         feedback.comment = payload.comment
