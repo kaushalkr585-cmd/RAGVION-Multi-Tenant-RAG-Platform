@@ -136,9 +136,9 @@ export function FannedDocumentCards({
                   }}
                   title={`Remove ${doc.filename}`}
                   aria-label={`Remove ${doc.filename}`}
-                  className="opacity-60 hover:opacity-100 p-0.5 rounded-full hover:bg-black/10 dark:hover:bg-white/15 text-muted hover:text-ink transition shrink-0 cursor-pointer"
+                  className="inline-flex h-5 w-5 items-center justify-center opacity-60 hover:opacity-100 rounded-full hover:bg-black/10 dark:hover:bg-white/15 text-muted hover:text-ink transition shrink-0 cursor-pointer"
                 >
-                  <X className="w-2 h-2 sm:w-2.5 sm:h-2.5" />
+                  <X className="w-2.5 h-2.5" />
                 </button>
               )}
             </div>
