@@ -7,7 +7,6 @@ import {
   Paperclip,
   SlidersHorizontal,
   Loader2,
-  Square,
 } from "@/components/icons";
 import { ManagedDocument, QueryMode, RetrievalStrategy } from "@/lib/types";
 import { FannedDocumentCards } from "./FannedDocumentCards";
@@ -314,10 +313,9 @@ export function PromptCapsule({
                 onClick={onStop}
                 aria-label="Stop generation"
                 title="Stop streaming response"
-                className="h-8 px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-medium flex items-center gap-1.5 transition cursor-pointer shadow-xs"
+                className="h-8 w-8 rounded-lg bg-red-600 hover:bg-red-700 text-black flex items-center justify-center transition cursor-pointer shadow-xs"
               >
-                <Square className="w-3 h-3 fill-current" />
-                <span>Stop</span>
+                <span aria-hidden="true" className="h-3.5 w-3.5 rounded-full bg-black" />
               </button>
             ) : (
               <button
