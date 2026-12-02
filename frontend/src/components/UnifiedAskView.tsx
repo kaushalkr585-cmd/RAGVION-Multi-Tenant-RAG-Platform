@@ -31,7 +31,6 @@ import {
 
 interface UnifiedAskViewProps {
   isGuest: boolean;
-  isAuthLoading?: boolean;
   activeSession: ChatSession;
   greetingSessionKey: string;
   documents: ManagedDocument[];
@@ -62,7 +61,6 @@ interface UnifiedAskViewProps {
 
 export function UnifiedAskView({
   isGuest,
-  isAuthLoading = false,
   activeSession,
   greetingSessionKey,
   documents,
@@ -99,10 +97,8 @@ export function UnifiedAskView({
   // Hydration-safe mounting & dynamic non-repeating greeting state
   const [mounted, setMounted] = useState(false);
   const [promptSeed, setPromptSeed] = useState(0);
-  const [greeting, setGreeting] = useState<DynamicGreeting>({
-    headline: "Welcome to Ragvion.",
-    subtext: "Ask a question, explore an idea, or add documents to your workspace.",
-  });
+  const [greeting, setGreeting] = useState<DynamicGreeting | null>(null);
+  const greetedSessionKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     setMounted(true);
@@ -120,12 +116,14 @@ export function UnifiedAskView({
   const selectedFiles = documents.filter((d) => d.selected && d.status === "completed");
   const isLanding = activeSession.messages.length === 0;
 
-  // Compute greeting strictly client-side AFTER hydration AND auth bootstrap settle
+  // Select one fresh greeting as soon as the page session key is ready. Do not
+  // wait for account/workspace bootstrap, which can take several seconds.
   useEffect(() => {
-    if (!mounted || isAuthLoading) return;
-    if (!isLanding) return;
+    if (!mounted || !isLanding || !greetingSessionKey) return;
+    if (greetedSessionKeyRef.current === greetingSessionKey) return;
+    greetedSessionKeyRef.current = greetingSessionKey;
     setGreeting(selectDynamicGreeting({ userName, isGuest, hasUploadedDocuments: selectedFiles.length > 0, sessionKey: greetingSessionKey }));
-  }, [mounted, isAuthLoading, isLanding, userName, isGuest, selectedFiles.length, greetingSessionKey]);
+  }, [mounted, isLanding, userName, isGuest, selectedFiles.length, greetingSessionKey]);
 
   // Derive suggested prompt chips deterministically until mounted
   const suggestedPrompts = useMemo(() => {
