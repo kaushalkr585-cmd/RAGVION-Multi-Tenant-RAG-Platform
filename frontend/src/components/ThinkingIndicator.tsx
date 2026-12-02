@@ -26,9 +26,12 @@ export function ThinkingIndicator({ stageId, stageMessage }: ThinkingIndicatorPr
       <span className="thinking-indicator__orb" aria-hidden="true">
         <RagvionLogo showWordmark={false} size="xs" />
       </span>
-      <span key={normalizedStage} className="thinking-indicator__stage text-[13.5px] text-muted">
-        {label}
-        <span className="sr-only"> in progress</span>
+      <span className="thinking-indicator__stage-track min-w-0 flex-1">
+        <span className="thinking-indicator__stage text-[13.5px] text-muted">
+          {label}
+          <span className="sr-only"> in progress</span>
+        </span>
+        <span className="thinking-indicator__sweep" aria-hidden="true" />
       </span>
     </div>
   );
