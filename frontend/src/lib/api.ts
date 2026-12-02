@@ -26,6 +26,15 @@ import {
 
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1";
 
+export class ApiError extends Error {
+  constructor(message: string, public readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+let refreshTokensRequest: Promise<boolean> | null = null;
+
 const ACCESS_KEY = "ragvion_access_token";
 const REFRESH_KEY = "ragvion_refresh_token";
 
@@ -139,19 +148,31 @@ async function apiFetch(
   cleanup();
 
   if (res.status === 401 && retry && !path.startsWith("/auth/")) {
-    const { refreshToken } = getStoredTokens();
-    const refreshRes = await fetch(`${API_BASE}/auth/refresh`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "include",
-      body: JSON.stringify(refreshToken ? { refresh_token: refreshToken } : {}),
-    }).catch(() => null);
-    if (refreshRes && refreshRes.ok) {
-      const data = await refreshRes.json();
-      setStoredTokens(data.access_token, data.refresh_token);
-      return apiFetch(path, init, false, timeoutMs);
+    if (!refreshTokensRequest) {
+      refreshTokensRequest = (async () => {
+        const { refreshToken } = getStoredTokens();
+        let refreshRes: Response;
+        try {
+          refreshRes = await fetch(`${API_BASE}/auth/refresh`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "include",
+            body: JSON.stringify(refreshToken ? { refresh_token: refreshToken } : {}),
+          });
+        } catch (error) {
+          throw normalizeConnectionError(error);
+        }
+        if (refreshRes.ok) {
+          const data = await refreshRes.json();
+          setStoredTokens(data.access_token, data.refresh_token);
+          return true;
+        }
+        if (refreshRes.status === 400 || refreshRes.status === 401) clearStoredTokens();
+        else throw new ApiError("Session refresh is temporarily unavailable.", refreshRes.status);
+        return false;
+      })().finally(() => { refreshTokensRequest = null; });
     }
-    clearStoredTokens();
+    if (await refreshTokensRequest) return apiFetch(path, init, false, timeoutMs);
   }
   return res;
 }
@@ -160,7 +181,7 @@ async function parseJsonOrThrow<T>(res: Response, fallbackMsg: string): Promise<
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     const detail = typeof err.detail === "string" ? err.detail : err.message;
-    throw new Error(detail || fallbackMsg);
+    throw new ApiError(detail || fallbackMsg, res.status);
   }
   return res.json();
 }

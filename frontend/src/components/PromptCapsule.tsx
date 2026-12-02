@@ -32,6 +32,7 @@ interface PromptCapsuleProps {
   topK: number;
   onChangeTopK: (k: number) => void;
   compact?: boolean;
+  documentsLoading?: boolean;
 }
 
 export function PromptCapsule({
@@ -54,6 +55,7 @@ export function PromptCapsule({
   topK,
   onChangeTopK,
   compact = false,
+  documentsLoading = false,
 }: PromptCapsuleProps) {
   const MAX_TEXTAREA_HEIGHT = 200;
   const [showTune, setShowTune] = useState(false);
@@ -165,6 +167,9 @@ export function PromptCapsule({
           compact ? "p-3 sm:p-3.5 md:px-4 md:py-3.5" : "min-h-[96px] sm:min-h-[110px] flex flex-col justify-between p-3.5 sm:p-4 md:px-5 md:py-4"
         } ${isDragging ? "ring-2 ring-ink/30" : ""}`}
       >
+        {documentsLoading && selectedFiles.length === 0 && (
+          <div className="px-1 pb-2 text-[11px] text-muted" role="status">Restoring selected documents…</div>
+        )}
         <input
           ref={fileInputRef}
           type="file"

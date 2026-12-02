@@ -87,6 +87,7 @@ import {
   updateDriveFolder,
   uploadDocument,
   uploadUserAvatar,
+  ApiError,
 } from "@/lib/api";
 import { openGoogleDrivePicker } from "@/lib/googlePicker";
 import { Sidebar } from "@/components/layout/Sidebar";
@@ -103,9 +104,51 @@ interface RagvionHomePageProps {
   initialGreetingSessionKey: string;
 }
 
+type AuthInitializationState = "loading" | "authenticated" | "unauthenticated" | "error";
+
+let bootstrapProfileRequest: Promise<UserAccountState> | null = null;
+
+function fetchBootstrapProfileOnce(): Promise<UserAccountState> {
+  if (!bootstrapProfileRequest) {
+    bootstrapProfileRequest = fetchAccountProfile().finally(() => { bootstrapProfileRequest = null; });
+  }
+  return bootstrapProfileRequest;
+}
+
+function selectedDocumentsStorageKey(userId: string, workspaceId: string): string {
+  return `ragvion:selected-documents:v1:${userId}:${workspaceId}`;
+}
+
+function restoreDocumentSelection(docs: ManagedDocument[], userId: string, workspaceId: string): ManagedDocument[] {
+  let stored: string | null = null;
+  try { stored = window.localStorage.getItem(selectedDocumentsStorageKey(userId, workspaceId)); } catch { return docs; }
+  const available = new Set(docs.map((doc) => doc.id));
+  let selected: Set<string>;
+  try {
+    selected = stored === null
+      ? new Set(docs.filter((doc) => doc.selected && doc.status === "completed").map((doc) => doc.id))
+      : new Set((JSON.parse(stored) as unknown[]).filter((id): id is string => typeof id === "string" && available.has(id)));
+  } catch {
+    selected = new Set(docs.filter((doc) => doc.selected && doc.status === "completed").map((doc) => doc.id));
+  }
+  const restored = docs.map((doc) => ({ ...doc, selected: selected.has(doc.id) }));
+  try {
+    window.localStorage.setItem(selectedDocumentsStorageKey(userId, workspaceId), JSON.stringify(restored.filter((doc) => doc.selected && doc.status === "completed").map((doc) => doc.id)));
+  } catch { /* Keep selection in memory when storage is unavailable. */ }
+  return restored;
+}
+
+function persistDocumentSelection(docs: ManagedDocument[], userId: string, workspaceId: string): void {
+  try {
+    window.localStorage.setItem(selectedDocumentsStorageKey(userId, workspaceId), JSON.stringify(docs.filter((doc) => doc.selected && doc.status === "completed").map((doc) => doc.id)));
+  } catch { /* Keep selection in memory when storage is unavailable. */ }
+}
+
 export default function RagvionHomePage({ initialGreeting, initialGreetingSessionKey }: RagvionHomePageProps) {
   const router = useRouter();
   const [bootstrapping, setBootstrapping] = useState(true);
+  const [authStatus, setAuthStatus] = useState<AuthInitializationState>("loading");
+  const [authError, setAuthError] = useState<string | null>(null);
   const [account, setAccount] = useState<UserAccountState | null>(null);
   const [theme, setTheme] = useState<ThemeMode>("dark");
   const [activeTab, setActiveTab] = useState<ActiveTab>("ask");
@@ -131,12 +174,18 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     return guestSessionRef.current;
   };
 
-  const isGuest = !account || account.signed_in === false;
+  const isGuest = authStatus === "unauthenticated";
+  const isAuthenticated = authStatus === "authenticated" && account?.signed_in === true;
 
   // Workspaces & Documents
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>("");
+  const activeWorkspaceIdRef = useRef("");
   const [documents, setDocuments] = useState<ManagedDocument[]>([]);
+  const [documentsLoading, setDocumentsLoading] = useState(false);
+  const [conversationsLoading, setConversationsLoading] = useState(false);
+  const workspaceLoadSequenceRef = useRef(0);
+  const authUserIdRef = useRef("");
   const [driveStatus, setDriveStatus] = useState<GoogleDriveConnectorStatus | null>(null);
   const [driveFiles, setDriveFiles] = useState<GoogleDriveFile[]>([]);
   const [driveBreadcrumbs, setDriveBreadcrumbs] = useState<GoogleDriveBreadcrumb[]>([
@@ -224,27 +273,73 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     } catch {}
   }, []);
 
-  const loadWorkspaceData = useCallback(async (wsId: string) => {
-    const [docs, convs, archived] = await Promise.all([
-      listDocuments(wsId), listConversations(wsId), listConversations(wsId, undefined, true),
-    ]);
-    setDocuments(docs);
-    const mappedSessions: ChatSession[] = [...convs, ...archived].map((c: any) => ({
-      id: c.id,
-      workspaceId: c.workspace_id,
-      title: c.title,
-      messages: [],
-      updatedAt: c.updated_at,
-      messageCount: c.message_count,
-      isPinned: Boolean(c.is_pinned),
-      isUnread: Boolean(c.is_unread),
-      isArchived: Boolean(c.is_archived),
-      pinnedAt: c.pinned_at || null,
-    }));
-    setSessions(mappedSessions);
-    // Start on Ask Hero Landing unless user selects an existing conversation from History sidebar
+  const clearExpiredAccountState = () => {
+    workspaceLoadSequenceRef.current += 1;
+    authUserIdRef.current = "";
+    activeWorkspaceIdRef.current = "";
+    setAccount(null);
+    setAuthStatus("unauthenticated");
+    setAuthError(null);
+    setWorkspaces([]);
+    setActiveWorkspaceId("");
+    setDocuments([]);
+    setDocumentsLoading(false);
+    setSessions([]);
+    setConversationsLoading(false);
     setActiveSessionId("");
+  };
+
+  const loadWorkspaceData = useCallback(async (wsId: string, userId: string = authUserIdRef.current) => {
+    const requestId = ++workspaceLoadSequenceRef.current;
+    const isCurrent = () => requestId === workspaceLoadSequenceRef.current && userId === authUserIdRef.current && wsId === activeWorkspaceIdRef.current;
+    if (!wsId || !userId) return;
+    setDocuments([]);
+    setSessions([]);
+    setActiveSessionId("");
+    setDocumentsLoading(true);
+    setConversationsLoading(true);
+    const mapRows = (rows: any[], archived: boolean): ChatSession[] => rows.map((c) => ({
+      id: c.id, workspaceId: c.workspace_id, title: c.title, messages: [], updatedAt: c.updated_at,
+      messageCount: c.message_count, isPinned: Boolean(c.is_pinned), isUnread: Boolean(c.is_unread),
+      isArchived: archived || Boolean(c.is_archived), pinnedAt: c.pinned_at || null,
+    }));
+    const docsRequest = listDocuments(wsId).then((docs) => {
+      if (isCurrent()) setDocuments(restoreDocumentSelection(docs, userId, wsId));
+    }).catch((error) => {
+      if (!isCurrent()) return;
+      if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
+      else setGlobalError(error instanceof Error ? error.message : "Couldn’t load workspace documents.");
+    }).finally(() => { if (isCurrent()) setDocumentsLoading(false); });
+    const recentRequest = listConversations(wsId).then((rows) => {
+      if (isCurrent()) setSessions((current) => [...current.filter((s) => s.isArchived), ...mapRows(rows, false)]);
+    }).catch((error) => {
+      if (!isCurrent()) return;
+      if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
+      else setGlobalError(error instanceof Error ? error.message : "Couldn’t load recent conversations.");
+    }).finally(() => { if (isCurrent()) setConversationsLoading(false); });
+    const archivedRequest = listConversations(wsId, undefined, true).then((rows) => {
+      if (isCurrent()) setSessions((current) => [...current.filter((s) => !s.isArchived), ...mapRows(rows, true)]);
+    }).catch((error) => {
+      if (!isCurrent()) return;
+      if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
+      else setGlobalError(error instanceof Error ? error.message : "Couldn’t load archived conversations.");
+    });
+    await Promise.all([docsRequest, recentRequest, archivedRequest]);
   }, []);
+
+  const setLoadedDocuments = (docs: ManagedDocument[], workspaceId = activeWorkspaceIdRef.current) => {
+    if (workspaceId !== activeWorkspaceIdRef.current) return;
+    const userId = authUserIdRef.current;
+    setDocuments(userId && workspaceId ? restoreDocumentSelection(docs, userId, workspaceId) : docs);
+  };
+
+  const toggleDocumentSelection = (id: string) => {
+    setDocuments((current) => {
+      const next = current.map((doc) => doc.id === id ? { ...doc, selected: !doc.selected } : doc);
+      if (authUserIdRef.current && activeWorkspaceIdRef.current) persistDocumentSelection(next, authUserIdRef.current, activeWorkspaceIdRef.current);
+      return next;
+    });
+  };
 
   useEffect(() => {
     let mounted = true;
@@ -283,14 +378,16 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }
 
     async function bootstrap() {
-      const healthPromise = checkBackendHealth().then((healthy) => {
+      void checkBackendHealth().then((healthy) => {
         if (mounted) setBackendOnline(healthy);
-        return healthy;
-      });
+      }).catch(() => { if (mounted) setBackendOnline(false); });
       try {
-        const [profile] = await Promise.all([fetchAccountProfile(), healthPromise]);
+        const profile = await fetchBootstrapProfileOnce();
         if (!mounted) return;
         setAccount(profile);
+        authUserIdRef.current = profile.user_id;
+        setAuthStatus(profile.signed_in ? "authenticated" : "unauthenticated");
+        setAuthError(null);
         if (!savedTheme && profile?.preferences?.theme) {
           applyTheme(profile.preferences.theme);
         }
@@ -299,25 +396,33 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         setTopK(profile.preferences.default_top_k);
         setDriveFolderId(profile.google_drive.folder_id || "root");
 
-        const [wsList, dStatus] = await Promise.all([
-          listWorkspaces(),
-          getDriveStatus().catch(() => null),
-        ]);
-        if (!mounted) return;
-        setWorkspaces(wsList);
-        if (dStatus) {
-          setDriveStatus(dStatus);
-          setDriveFolderId(dStatus.default_folder_id || "root");
-        }
-        const firstWs = wsList[0]?.id || "";
-        setActiveWorkspaceId(firstWs);
-        if (firstWs) {
-          await loadWorkspaceData(firstWs);
-        }
         setBootstrapping(false);
-      } catch {
+        if (profile.signed_in) {
+          setDocumentsLoading(true);
+          setConversationsLoading(true);
+          void getDriveStatus().then((dStatus) => {
+            if (!mounted || authUserIdRef.current !== profile.user_id || !dStatus) return;
+            setDriveStatus(dStatus);
+            setDriveFolderId(dStatus.default_folder_id || "root");
+          }).catch(() => {});
+          const wsList = await listWorkspaces();
+          if (!mounted || authUserIdRef.current !== profile.user_id) return;
+          setWorkspaces(wsList);
+          const firstWs = wsList[0]?.id || "";
+          activeWorkspaceIdRef.current = firstWs;
+          setActiveWorkspaceId(firstWs);
+          if (firstWs) void loadWorkspaceData(firstWs, profile.user_id);
+          else {
+            setDocumentsLoading(false);
+            setConversationsLoading(false);
+          }
+        }
+      } catch (error) {
         if (mounted) {
           setAccount(null);
+          authUserIdRef.current = "";
+          setAuthStatus(error instanceof ApiError && error.status === 401 ? "unauthenticated" : "error");
+          setAuthError(error instanceof ApiError && error.status === 401 ? null : error instanceof Error ? error.message : "Couldn’t restore your session.");
           setBootstrapping(false);
         }
       }
@@ -329,9 +434,57 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     };
   }, [applyTheme, loadWorkspaceData]);
 
+  const retryAuthInitialization = async () => {
+    workspaceLoadSequenceRef.current += 1;
+    authUserIdRef.current = "";
+    activeWorkspaceIdRef.current = "";
+    setAccount(null);
+    setWorkspaces([]);
+    setActiveWorkspaceId("");
+    setDocuments([]);
+    setSessions([]);
+    setActiveSessionId("");
+    setAuthStatus("loading");
+    setAuthError(null);
+    setBootstrapping(true);
+    try {
+      const profile = await fetchAccountProfile();
+      authUserIdRef.current = profile.user_id;
+      setAccount(profile);
+      setAuthStatus(profile.signed_in ? "authenticated" : "unauthenticated");
+      setBootstrapping(false);
+      if (!profile.signed_in) return;
+      setDocumentsLoading(true);
+      setConversationsLoading(true);
+      void getDriveStatus().then((status) => {
+        if (authUserIdRef.current === profile.user_id && status) setDriveStatus(status);
+      }).catch(() => {});
+      const wsList = await listWorkspaces();
+      if (authUserIdRef.current !== profile.user_id) return;
+      setWorkspaces(wsList);
+      const firstWs = wsList[0]?.id || "";
+      activeWorkspaceIdRef.current = firstWs;
+      setActiveWorkspaceId(firstWs);
+      if (firstWs) void loadWorkspaceData(firstWs, profile.user_id);
+      else {
+        setDocumentsLoading(false);
+        setConversationsLoading(false);
+      }
+    } catch (error) {
+      setAccount(null);
+      authUserIdRef.current = "";
+      activeWorkspaceIdRef.current = "";
+      setAuthStatus(error instanceof ApiError && error.status === 401 ? "unauthenticated" : "error");
+      setAuthError(error instanceof ApiError && error.status === 401 ? null : error instanceof Error ? error.message : "Couldn’t restore your session.");
+      setDocumentsLoading(false);
+      setConversationsLoading(false);
+      setBootstrapping(false);
+    }
+  };
+
   // Poll processing documents for authenticated workspace users
   useEffect(() => {
-    if (isGuest) return;
+    if (!isAuthenticated) return;
     const activeIds = documents
       .filter((d) => !["completed", "failed", "deleted"].includes(d.status))
       .map((d) => d.id);
@@ -341,8 +494,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       for (const docId of activeIds) {
         try {
           const st = await getDocumentStatus(docId);
-          setDocuments((prev) =>
-            prev.map((d) =>
+          setDocuments((prev) => {
+            const next = prev.map((d) =>
               d.id === docId
                 ? {
                     ...d,
@@ -354,8 +507,12 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                     selected: st.status === "completed" ? true : d.selected,
                   }
                 : d
-            )
-          );
+            );
+            if (st.status === "completed" && authUserIdRef.current && activeWorkspaceIdRef.current) {
+              persistDocumentSelection(next, authUserIdRef.current, activeWorkspaceIdRef.current);
+            }
+            return next;
+          });
         } catch {
           // Ignore transient poll errors
         }
@@ -363,11 +520,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }, 1500);
 
     return () => clearInterval(timer);
-  }, [documents, isGuest]);
+  }, [documents, isAuthenticated]);
 
   const refreshDriveFiles = useCallback(
     async (opts?: { folderId?: string; q?: string; append?: boolean; pageToken?: string }) => {
-      if (isGuest) return;
+      if (!isAuthenticated) return;
       setDriveLoading(true);
       try {
         const dStatus = await getDriveStatus().catch(() => null);
@@ -398,10 +555,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         setDriveLoading(false);
       }
     },
-    [driveFolderId, driveSearchQuery, isGuest]
+    [driveFolderId, driveSearchQuery, isAuthenticated]
   );
 
   const handleConnectDriveOAuth = async (switchAccount = false) => {
+    if (!isAuthenticated) return;
     setGlobalError(null);
     try {
       const { auth_url } = await getDriveOAuthUrl({
@@ -415,6 +573,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   };
 
   const handleDisconnectDrive = async () => {
+    if (!isAuthenticated) return;
     setGlobalError(null);
     try {
       const st = await disconnectDriveConnector();
@@ -429,7 +588,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   };
 
   const loadTelemetry = useCallback(async () => {
-    if (isGuest) return;
+    if (!isAuthenticated) return;
     const [s, t, ds, r, historyStats, gs] = await Promise.all([
       fetchObservabilityStats().catch(() => null),
       fetchRecentTraces(25).catch(() => []),
@@ -444,7 +603,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setRuns(r);
     setEvaluationHistoryStats(historyStats);
     setGoldenSamples(gs);
-  }, [isGuest]);
+  }, [isAuthenticated]);
 
   useEffect(() => {
     if (bootstrapping) return;
@@ -469,7 +628,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   }, [activeTab, bootstrapping, isGuest, refreshDriveFiles, loadTelemetry, benchmarkReport, benchmarkLoading]);
 
   useEffect(() => {
-    if (isGuest || activeTab !== "eval" || benchmarkLoading) return;
+    if (!isAuthenticated || activeTab !== "eval" || benchmarkLoading) return;
     const activeRun = runs.find((run) => run.status === "queued" || run.status === "running");
     if (!activeRun || activeEvaluationRunId === activeRun.id) return;
     setBenchmarkLoading(true);
@@ -486,7 +645,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }).finally(() => {
       setBenchmarkLoading(false);
     });
-  }, [activeEvaluationRunId, activeTab, benchmarkLoading, isGuest, loadTelemetry, runs]);
+  }, [activeEvaluationRunId, activeTab, benchmarkLoading, isAuthenticated, loadTelemetry, runs]);
 
   const handleSelectTab = useCallback((tab: ActiveTab) => {
     setActiveTab(tab);
@@ -513,20 +672,21 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   };
 
   const handleSelectWorkspace = async (wsId: string) => {
-    if (isGuest) return;
+    if (!isAuthenticated) return;
+    activeWorkspaceIdRef.current = wsId;
     setActiveWorkspaceId(wsId);
-    await loadWorkspaceData(wsId);
+    await loadWorkspaceData(wsId, account?.user_id);
   };
 
   const handleCreateWorkspace = async (name: string) => {
-    if (isGuest) return;
+    if (!isAuthenticated) return;
     const created = await createWorkspace(name);
     setWorkspaces((prev) => [...prev, created]);
     await handleSelectWorkspace(created.id);
   };
 
   const handleDeleteWorkspace = async (wsId: string) => {
-    if (isGuest) return;
+    if (!isAuthenticated) return;
     await deleteWorkspace(wsId);
     const remaining = workspaces.filter((w) => w.id !== wsId);
     setWorkspaces(remaining);
@@ -541,6 +701,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     throwOnError = false
   ) => {
     setGlobalError(null);
+    if (!isAuthenticated && !isGuest) {
+      setGlobalError(authStatus === "error" ? authError || "Session unavailable. Retry sign-in." : "Restoring your session. Please try again shortly.");
+      if (throwOnError) throw new Error("Your account session is not ready.");
+      return;
+    }
     const MAX_UPLOAD_MB = 50;
     const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
 
@@ -589,12 +754,13 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }
 
     let firstError: Error | null = null;
+    const uploadWorkspaceId = activeWorkspaceIdRef.current;
     for (const file of fileList) {
       try {
         await uploadDocument(
           file,
           chunkStrat,
-          activeWorkspaceId || undefined,
+          uploadWorkspaceId || undefined,
           account?.preferences.default_chunk_size || 500,
           true
         );
@@ -604,8 +770,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         if (!firstError) firstError = err instanceof Error ? err : new Error(msg);
       }
     }
-    if (activeWorkspaceId) {
-      setDocuments(await listDocuments(activeWorkspaceId));
+    if (uploadWorkspaceId) {
+      setLoadedDocuments(await listDocuments(uploadWorkspaceId), uploadWorkspaceId);
     }
     if (firstError && throwOnError) {
       throw firstError;
@@ -618,8 +784,13 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       setDocuments((prev) => prev.filter((d) => d.id !== docId));
       return;
     }
+    if (!isAuthenticated) return;
     await deleteDocument(docId);
-    setDocuments((prev) => prev.filter((d) => d.id !== docId));
+    setDocuments((prev) => {
+      const next = prev.filter((d) => d.id !== docId);
+      if (authUserIdRef.current && activeWorkspaceIdRef.current) persistDocumentSelection(next, authUserIdRef.current, activeWorkspaceIdRef.current);
+      return next;
+    });
   };
 
   const handleClearGuestSession = async () => {
@@ -641,8 +812,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       void updateConversationState(convId, { is_unread: false }).catch(() => {});
     }
     if (isGuest || convId === streamingConvIdRef.current) return;
+    if (!isAuthenticated) return;
+    const requestedUserId = authUserIdRef.current;
+    const requestedWorkspaceId = activeWorkspaceIdRef.current;
     const msgs = await getConversationMessages(convId).catch(() => []);
-    if (convId === streamingConvIdRef.current) return;
+    if (convId === streamingConvIdRef.current || requestedUserId !== authUserIdRef.current || requestedWorkspaceId !== activeWorkspaceIdRef.current) return;
     setSessions((prev) =>
       prev.map((s) =>
         s.id === convId
@@ -706,6 +880,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       selectedContext?: string;
     } = {}
   ) => {
+    if (!isAuthenticated && !isGuest) {
+      setGlobalError(authStatus === "error" ? authError || "Session unavailable. Retry sign-in." : "Restoring your session. Please try again shortly.");
+      return;
+    }
     const promptText = (overridePrompt ?? query).trim();
     const contextText = options.selectedContext;
     if (!promptText || isLoading || (submittingRef.current && !options.replaceMessageId)) return;
@@ -1182,7 +1360,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   };
 
   const handleSavePreferences = async (newPrefs: RagvionPreferences) => {
-    if (isGuest) return;
+    if (!isAuthenticated) return;
     const updated = await saveUserPreferences(newPrefs);
     setAccount(updated);
     applyTheme(updated.preferences.theme);
@@ -1199,13 +1377,13 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   };
 
   const handleUploadAvatar = async (file: File) => {
-    if (isGuest) return;
+    if (!isAuthenticated) return;
     const updated = await uploadUserAvatar(file);
     setAccount(updated);
   };
 
   const handleRemoveAvatar = async () => {
-    if (isGuest) return;
+    if (!isAuthenticated) return;
     const updated = await removeUserAvatar();
     setAccount(updated);
   };
@@ -1225,6 +1403,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       setSessionSearch(q);
       if (searchDebounceRef.current) {
         clearTimeout(searchDebounceRef.current);
+      }
+      if (authStatus === "loading" || authStatus === "error") {
+        setIsSearchingSessions(false);
+        return;
       }
       if (isGuest) {
         setIsSearchingSessions(false);
@@ -1261,7 +1443,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         }
       }, delay);
     },
-    [isGuest, activeWorkspaceId]
+    [authStatus, isGuest, activeWorkspaceId]
   );
 
   const handleCloseSearchModal = useCallback(() => {
@@ -1287,22 +1469,38 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   }, [searchModalOpen, handleCloseSearchModal]);
 
   const handleSignOut = async () => {
+    if (!isAuthenticated) return;
     await authLogout();
+    workspaceLoadSequenceRef.current += 1;
+    authUserIdRef.current = "";
+    activeWorkspaceIdRef.current = "";
     setAccount(null);
+    setAuthStatus("unauthenticated");
+    setAuthError(null);
     setWorkspaces([]);
     setActiveWorkspaceId("");
     setDocuments([]);
+    setDocumentsLoading(false);
     setSessions([]);
+    setConversationsLoading(false);
     setActiveSessionId("");
     setActiveTab("ask");
   };
 
   const handleDeleteAccount = async () => {
+    if (!isAuthenticated) return;
     await deleteUserAccount();
+    workspaceLoadSequenceRef.current += 1;
+    authUserIdRef.current = "";
+    activeWorkspaceIdRef.current = "";
     setAccount(null);
+    setAuthStatus("unauthenticated");
+    setAuthError(null);
     setWorkspaces([]);
     setDocuments([]);
+    setDocumentsLoading(false);
     setSessions([]);
+    setConversationsLoading(false);
     router.replace("/auth?mode=login");
   };
 
@@ -1310,6 +1508,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     <div className="h-[100dvh] w-full flex overflow-hidden bg-alabaster text-ink">
       {/* Persistent Claude-Inspired Left Sidebar + Mobile Drawer */}
       <Sidebar
+        authStatus={authStatus}
+        authError={authError}
+        onRetryAuth={retryAuthInitialization}
+        conversationsLoading={conversationsLoading}
         collapsed={sidebarCollapsed}
         onToggleCollapse={handleToggleSidebarCollapse}
         mobileOpen={mobileDrawerOpen}
@@ -1427,9 +1629,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             greetingSessionKey={greetingSessionKey}
             initialGreeting={initialGreeting}
             documents={documents}
-            onToggleDocument={(id) =>
-              setDocuments((prev) => prev.map((d) => (d.id === id ? { ...d, selected: !d.selected } : d)))
-            }
+            documentsLoading={documentsLoading}
+            onToggleDocument={toggleDocumentSelection}
             query={query}
             onChangeQuery={setQuery}
             onSubmitQuery={handleSubmitQuery}
@@ -1492,7 +1693,17 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
 
         {activeTab === "documents" && (
           <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
-            {isGuest ? (
+            {authStatus === "loading" ? (
+              <div className="max-w-4xl w-full mx-auto px-5 md:px-10 py-8 space-y-4" aria-label="Restoring documents">
+                <div className="h-8 w-56 rounded bg-[var(--surface-hover)] animate-pulse" />
+                <div className="h-28 rounded-2xl bg-[var(--surface-hover)] animate-pulse" />
+              </div>
+            ) : authStatus === "error" ? (
+              <div className="max-w-4xl w-full mx-auto px-5 md:px-10 py-8">
+                <p className="text-sm text-secondary">Couldn’t restore your session. {authError}</p>
+                <button type="button" onClick={retryAuthInitialization} className="mt-2 text-sm underline cursor-pointer">Retry session</button>
+              </div>
+            ) : isGuest || !account ? (
               <div className="max-w-4xl w-full mx-auto px-5 md:px-10 py-8 md:py-12 space-y-6">
                 <div>
                   <h1 className="font-serif text-3xl md:text-4xl font-light tracking-[-0.02em] text-ink m-0">
@@ -1576,9 +1787,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 onCreateWorkspace={handleCreateWorkspace}
                 onDeleteWorkspace={handleDeleteWorkspace}
                 documents={documents}
-                onToggleDocument={(id) =>
-                  setDocuments((prev) => prev.map((d) => (d.id === id ? { ...d, selected: !d.selected } : d)))
-                }
+                onToggleDocument={toggleDocumentSelection}
                 onUploadFiles={(files, strat) => handleUploadFiles(files, strat, true)}
                 onRechunkDocuments={async (docIds, strat) => {
                   setGlobalError(null);
@@ -1634,7 +1843,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                         workspaceId: activeWorkspaceId || undefined,
                         strategy: strat,
                       });
-                      if (activeWorkspaceId) setDocuments(await listDocuments(activeWorkspaceId));
+                      if (activeWorkspaceId) setLoadedDocuments(await listDocuments(activeWorkspaceId), activeWorkspaceId);
                       await refreshDriveFiles();
                     }
                   } catch (err: any) {
@@ -1664,7 +1873,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                       workspaceId: activeWorkspaceId || undefined,
                       strategy: strat,
                     });
-                    if (activeWorkspaceId) setDocuments(await listDocuments(activeWorkspaceId));
+                    if (activeWorkspaceId) setLoadedDocuments(await listDocuments(activeWorkspaceId), activeWorkspaceId);
                     await refreshDriveFiles();
                   } catch (err: any) {
                     setGlobalError(err?.message || "Google Drive batch import failed");
@@ -1698,7 +1907,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                       workspaceId: activeWorkspaceId || undefined,
                       strategy: strat,
                     });
-                    if (activeWorkspaceId) setDocuments(await listDocuments(activeWorkspaceId));
+                    if (activeWorkspaceId) setLoadedDocuments(await listDocuments(activeWorkspaceId), activeWorkspaceId);
                     await refreshDriveFiles();
                   } catch (err: any) {
                     setGlobalError(err?.message || "Google Drive sync failed");
@@ -1710,7 +1919,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                   setImportingId(fid);
                   try {
                     await importGoogleDriveFile(fid, strat);
-                    if (activeWorkspaceId) setDocuments(await listDocuments(activeWorkspaceId));
+                    if (activeWorkspaceId) setLoadedDocuments(await listDocuments(activeWorkspaceId), activeWorkspaceId);
                     await refreshDriveFiles();
                   } catch (err: any) {
                     setGlobalError(err?.message || "Google Drive file import failed");
@@ -1856,7 +2065,17 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
 
         {activeTab === "settings" && (
           <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
-            {isGuest || !account ? (
+            {authStatus === "loading" ? (
+              <div className="max-w-3xl mx-auto px-5 py-10 space-y-3" aria-label="Restoring account settings">
+                <div className="h-8 w-48 rounded bg-[var(--surface-hover)] animate-pulse" />
+                <div className="h-24 rounded-2xl bg-[var(--surface-hover)] animate-pulse" />
+              </div>
+            ) : authStatus === "error" ? (
+              <div className="max-w-3xl mx-auto px-5 py-10">
+                <p className="text-sm text-secondary">Couldn’t restore your session. {authError}</p>
+                <button type="button" onClick={retryAuthInitialization} className="mt-2 text-sm underline cursor-pointer">Retry session</button>
+              </div>
+            ) : isGuest || !account ? (
               <GuestSignInGate
                 title="Account & Saved Preferences"
                 description="You are currently browsing in ephemeral Guest Mode. Sign in or create an account to manage persistent retrieval defaults, Google Drive credentials, and account settings."

@@ -28,6 +28,10 @@ import { UserAvatar } from "../shared/UserAvatar";
 import { ConfirmDialog } from "../shared/ConfirmDialog";
 
 interface SidebarProps {
+  authStatus: "loading" | "authenticated" | "unauthenticated" | "error";
+  authError: string | null;
+  onRetryAuth: () => void;
+  conversationsLoading: boolean;
   collapsed: boolean;
   onToggleCollapse: () => void;
   mobileOpen: boolean;
@@ -53,6 +57,10 @@ interface SidebarProps {
 }
 
 export function Sidebar({
+  authStatus,
+  authError,
+  onRetryAuth,
+  conversationsLoading,
   collapsed,
   onToggleCollapse,
   mobileOpen,
@@ -141,7 +149,7 @@ export function Sidebar({
   const sortedSessions = showingArchived ? archivedSessions : recentSessions;
   const collapsedPinnedSession = pinnedSessions[0];
 
-  const displayName = !isGuest && userName?.trim() ? userName.trim() : "Guest";
+  const displayName = authStatus === "loading" || authStatus === "error" ? "" : !isGuest && userName?.trim() ? userName.trim() : "Guest";
   const initialLetter = displayName.slice(0, 1).toUpperCase() || "R";
   const nextParam = encodeURIComponent(`/?tab=${activeTab}`);
 
@@ -550,7 +558,11 @@ export function Sidebar({
           </div>
 
           <div className="flex-1 min-h-0 overflow-y-auto px-3 pb-3 space-y-0.5 overscroll-contain">
-            {sortedSessions.length === 0 ? (
+            {conversationsLoading && sortedSessions.length === 0 ? (
+              <div className="space-y-2 px-2.5 py-2" aria-label="Loading conversations">
+                {["w-4/5", "w-3/5", "w-2/3"].map((width) => <div key={width} className={`h-3 ${width} rounded bg-[var(--surface-hover)] animate-pulse`} />)}
+              </div>
+            ) : sortedSessions.length === 0 ? (
               <p className="px-2.5 py-2 text-[12.5px] text-muted/80 leading-relaxed m-0">
                 {isGuest
                   ? "Your current conversation threads appear here."
@@ -570,7 +582,18 @@ export function Sidebar({
         ref={profileMenuRef}
         className="shrink-0 border-t border-[var(--border-subtle)] p-2.5 relative"
       >
-        <button
+        {authStatus === "loading" ? (
+          <div className="flex items-center gap-2.5 px-2 py-2" aria-label="Restoring your session">
+            <div className="w-8 h-8 rounded-full bg-[var(--surface-hover)] animate-pulse" />
+            <div className="space-y-1.5 flex-1"><div className="h-3 w-24 rounded bg-[var(--surface-hover)] animate-pulse" /><div className="h-2.5 w-32 rounded bg-[var(--surface-hover)] animate-pulse" /></div>
+          </div>
+        ) : authStatus === "error" ? (
+          <div className="px-2 py-2">
+            <p className="text-xs text-secondary m-0">Couldn’t restore your session.</p>
+            {authError && <p className="text-[11px] text-muted mt-1 mb-0 line-clamp-2">{authError}</p>}
+            <button type="button" onClick={onRetryAuth} className="mt-2 text-xs font-medium text-ink underline underline-offset-2 cursor-pointer">Retry</button>
+          </div>
+        ) : <button
           type="button"
           onClick={() => setProfileMenuOpen((p) => !p)}
           aria-label="Account menu"
@@ -594,10 +617,10 @@ export function Sidebar({
             )}
           </span>
           {!isCollapsedView && <ChevronsUpDown className="w-3.5 h-3.5 text-muted shrink-0" />}
-        </button>
+        </button>}
 
         {/* Upward / Floating Profile Dropdown */}
-        {profileMenuOpen && (
+        {profileMenuOpen && authStatus !== "loading" && authStatus !== "error" && (
           <div
             role="menu"
             className={`z-50 rounded-2xl bg-paper border border-[var(--border-subtle)] shadow-2xl p-1.5 text-[13.5px] ${

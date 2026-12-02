@@ -58,6 +58,7 @@ interface UnifiedAskViewProps {
   onChangeTopK: (k: number) => void;
   userName: string;
   getGuestSessionId?: () => string;
+  documentsLoading?: boolean;
 }
 
 export function UnifiedAskView({
@@ -89,6 +90,7 @@ export function UnifiedAskView({
   onChangeTopK,
   userName,
   getGuestSessionId,
+  documentsLoading = false,
 }: UnifiedAskViewProps) {
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [traceExpanded, setTraceExpanded] = useState(true);
@@ -403,6 +405,7 @@ export function UnifiedAskView({
             )}
 
             <PromptCapsule
+              documentsLoading={documentsLoading}
               query={query}
               onChangeQuery={onChangeQuery}
               onSubmit={() => handleUserSubmit()}
@@ -500,11 +503,11 @@ export function UnifiedAskView({
                       }
                       previousUserPrompt={activeSession.messages[idx - 1]?.content || ""}
                       previousUserMessageId={activeSession.messages[idx - 1]?.id}
-                      onRetry={(p) => {
+                      onRegenerateResponse={(userMessageId, prompt) => {
                         userScrolledUpRef.current = false;
                         setSelectedCitation(null);
                         setInspectorOpen(false);
-                        onRetryPrompt(p, activeSession.messages[idx - 1]?.id);
+                        onRetryPrompt(prompt, userMessageId);
                       }}
                       onFeedback={onFeedback}
                       onCitationClick={handleCitationClick}
@@ -561,6 +564,7 @@ export function UnifiedAskView({
                   </div>
                 )}
                 <PromptCapsule
+                  documentsLoading={documentsLoading}
                   query={query}
                   onChangeQuery={onChangeQuery}
                   onSubmit={() => handleUserSubmit()}
