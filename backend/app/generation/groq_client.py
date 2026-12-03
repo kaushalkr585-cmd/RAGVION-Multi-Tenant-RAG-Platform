@@ -16,7 +16,7 @@ import random
 import re
 import time
 from threading import Lock
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 from groq import AsyncGroq
 from app.core.config import get_settings
 from app.core.errors import LLMInferenceError
@@ -31,6 +31,7 @@ from app.generation.prompt_templates import (
 from app.schemas.chat import ChatMessage, RetrievedChunk
 
 logger = get_logger(__name__)
+TimingCallback = Optional[Callable[[str, float], None]]
 
 PREFERRED_CHAT_MODELS = (
     "openai/gpt-oss-120b",
@@ -337,6 +338,7 @@ class GroqLLMClient:
         mode_label: str,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        timing_callback: TimingCallback = None,
     ) -> AsyncIterator[str]:
         assert self._client is not None
         temp = self.temperature if temperature is None else temperature
@@ -347,6 +349,7 @@ class GroqLLMClient:
         max_attempts = get_settings().GROQ_MAX_RETRIES + 1
         max_rate_limit_retries = get_settings().GROQ_MAX_RATE_LIMIT_RETRIES
         stream = None
+        first_token_recorded = False
 
         for attempt in range(max_attempts):
             try:
@@ -397,6 +400,9 @@ class GroqLLMClient:
             async for chunk in stream:
                 delta = chunk.choices[0].delta.content
                 if delta:
+                    if not first_token_recorded and timing_callback:
+                        timing_callback("llm_ttft_ms", (time.perf_counter() - t0) * 1000.0)
+                        first_token_recorded = True
                     emitted_chars += len(delta)
                     yield delta
             dur_ms = (time.perf_counter() - t0) * 1000.0
@@ -459,6 +465,7 @@ class GroqLLMClient:
         self,
         query: str,
         history: Optional[List[ChatMessage]] = None,
+        timing_callback: TimingCallback = None,
     ) -> AsyncIterator[str]:
         """Stream a general conversational response from Groq with multi-turn history."""
         if re.fullmatch(r"\s*(?:hi+|hello+|hey+|yo|hola|howdy)[!.,?\s]*", query, re.IGNORECASE):
@@ -470,13 +477,23 @@ class GroqLLMClient:
                 yield word + " "
             return
 
+        prompt_started = time.perf_counter()
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": CONVERSATIONAL_SYSTEM_PROMPT},
             *self._build_history_messages(history),
             {"role": "user", "content": query},
         ]
+        if timing_callback:
+            timing_callback(
+                "prompt_construction_ms", (time.perf_counter() - prompt_started) * 1000.0
+            )
         temp = max(self.temperature, 0.35)
-        async for delta in self._stream_messages(messages, mode_label="general_chat", temperature=temp):
+        async for delta in self._stream_messages(
+            messages,
+            mode_label="general_chat",
+            temperature=temp,
+            timing_callback=timing_callback,
+        ):
             yield delta
 
     async def generate_conversational_gap(
@@ -628,6 +645,7 @@ class GroqLLMClient:
         query: str,
         context_chunks: List[RetrievedChunk],
         history: Optional[List[ChatMessage]] = None,
+        timing_callback: TimingCallback = None,
     ) -> AsyncIterator[str]:
         """Stream grounded RAG tokens in real time from Groq LPU."""
         if not self._ensure_live_or_testing():
@@ -636,6 +654,7 @@ class GroqLLMClient:
                 yield word + " "
             return
 
+        prompt_started = time.perf_counter()
         context_str = format_context_passages(context_chunks)
         user_content = build_rag_user_prompt(query=query, context=context_str)
         messages: List[Dict[str, str]] = [
@@ -643,5 +662,9 @@ class GroqLLMClient:
             *self._build_history_messages(history, limit=8),
             {"role": "user", "content": user_content},
         ]
-        async for delta in self._stream_messages(messages, mode_label="rag"):
+        if timing_callback:
+            timing_callback("prompt_construction_ms", (time.perf_counter() - prompt_started) * 1000.0)
+        async for delta in self._stream_messages(
+            messages, mode_label="rag", timing_callback=timing_callback
+        ):
             yield delta

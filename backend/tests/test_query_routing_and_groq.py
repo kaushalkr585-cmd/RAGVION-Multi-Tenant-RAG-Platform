@@ -18,6 +18,8 @@ from app.schemas.chat import ChatMessage
 def test_query_router_classifications() -> None:
     """Verify greetings, identity, general follow-ups, and document queries route accurately."""
     router = QueryRouter()
+    assert router.needs_conversation_context("What are its advantages?") is True
+    assert router.needs_conversation_context("How does hybrid retrieval work?") is False
 
     # Greetings & identity ALWAYS bypass retrieval, even when user has uploaded docs
     for msg in ["Hi", "Hi!", "Hello there", "How are you?", "Who are you?", "What can you do?"]:
@@ -39,15 +41,15 @@ def test_query_router_classifications() -> None:
         assert dec.mode == "general_chat"
         assert dec.skip_retrieval is True
 
-    # A platform concept probes documents when available and allows general fallback.
+    # Product architecture and common general questions do not probe unrelated documents.
     platform_dec = router.classify(
         "How does Ragvion's hybrid retrieval pipeline work?",
         has_user_documents=True,
         is_llm_live=True,
     )
-    assert platform_dec.mode == "rag"
-    assert platform_dec.skip_retrieval is False
-    assert platform_dec.allow_general_fallback is True
+    assert platform_dec.mode == "general_chat"
+    assert platform_dec.skip_retrieval is True
+    assert platform_dec.allow_general_fallback is False
 
     offline_no_docs_dec = router.classify(
         "How does Ragvion's hybrid retrieval pipeline work?",
@@ -57,11 +59,22 @@ def test_query_router_classifications() -> None:
     assert offline_no_docs_dec.mode == "general_chat"
     assert offline_no_docs_dec.skip_retrieval is True
 
-    # Open general query when user DOES have uploaded docs probes docs with fallback allowed
+    # Known open-domain questions use general chat without vector retrieval.
     dec_probe = router.classify("What is Python?", has_user_documents=True, is_llm_live=True)
-    assert dec_probe.mode == "rag"
-    assert dec_probe.skip_retrieval is False
-    assert dec_probe.allow_general_fallback is True
+    assert dec_probe.mode == "general_chat"
+    assert dec_probe.skip_retrieval is True
+    assert dec_probe.allow_general_fallback is False
+
+    # An explicitly selected file is a document request even when the wording is broad.
+    selected_doc = router.classify(
+        "Explain the difference between hard-margin and soft-margin SVM.",
+        has_user_documents=True,
+        selected_document=True,
+        is_llm_live=True,
+    )
+    assert selected_doc.mode == "rag"
+    assert selected_doc.skip_retrieval is False
+    assert selected_doc.explicit_doc_intent is True
 
     # Explicit document references NEVER fall back silently and strictly run RAG
     for doc_q in [
@@ -90,6 +103,7 @@ def test_query_router_classifications() -> None:
     )
     assert dec_fu.mode == "general_chat"
     assert dec_fu.skip_retrieval is True
+    assert dec_fu.uses_conversation_context is True
 
 
 def test_greetings_never_trigger_vector_retrieval(client: TestClient) -> None:
@@ -163,7 +177,7 @@ def test_platform_question_without_documents_streams_general_chat(client: TestCl
     assert completion.status_code == 200
     completion_data = completion.json()
     assert completion_data["conversation_mode"] == "general_chat"
-    assert completion_data["source_types"] == ["general_knowledge", "conversation_context"]
+    assert completion_data["source_types"] == ["general_knowledge"]
     assert completion_data["sources"] == []
     assert "No documents are currently uploaded" not in completion_data["answer"]
 
@@ -327,6 +341,17 @@ def test_adaptive_general_fallback_vs_irrelevant_document_refusal(client: TestCl
         files={"file": ("astronomy.txt", io.BytesIO(b"Jupiter is the largest gas giant in the Solar System."), "text/plain")},
         headers=headers,
     )
+
+    with patch("app.retrieval.hybrid.HybridRetriever.search_with_metrics") as mock_search:
+        general_resp = client.post(
+            "/api/v1/chat/completions",
+            json={"message": "How does hybrid retrieval work?"},
+            headers=headers,
+        )
+    assert general_resp.status_code == 200
+    assert general_resp.json()["conversation_mode"] == "general_chat"
+    assert general_resp.json()["source_types"] == ["general_knowledge"]
+    mock_search.assert_not_called()
 
     # Irrelevant explicit document question MUST still produce honest Unsupported Scope
     doc_resp = client.post(

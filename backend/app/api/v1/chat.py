@@ -715,10 +715,14 @@ async def chat_completions(
             if request.history is not None
             else workflow.memory.get_history(conv.id)
         )
-        recalled_memory = workflow.memory.get_relevant_memory_message(
-            owner_id=active_user_id,
-            query=request.message,
-            exclude_conversation_id=conv.id,
+        recalled_memory = (
+            workflow.memory.get_relevant_memory_message(
+                owner_id=active_user_id,
+                query=request.message,
+                exclude_conversation_id=conv.id,
+            )
+            if workflow.router.needs_conversation_context(request.message)
+            else None
         )
         if recalled_memory:
             history = [*history[-7:], recalled_memory]
@@ -767,8 +771,8 @@ async def chat_completions(
         source_types = resolve_source_types(
             conversation_mode=conv_mode,
             answer=final_state["answer"],
-            retrieved_sources=sources,
-            conversation_context_used=bool(history),
+            verified_document_citations=citations,
+            conversation_context_used=final_state.get("uses_conversation_context", False),
             execution_trace=final_state.get("execution_trace", []),
         )
         logger.info(
@@ -916,9 +920,13 @@ async def chat_stream(
         stage = "init"
         query_transform_ms = 0.0
         embed_ms = 0.0
+        bm25_ms = 0.0
         retrieval_ms = 0.0
         rerank_ms = 0.0
         llm_ms = 0.0
+        conversation_context_ms = 0.0
+        route_ms = 0.0
+        retrieval_stage_timings: Dict[str, float] = {}
         retrieved_count = 0
 
         async def _emit_response_delivery(
@@ -934,6 +942,15 @@ async def chat_stream(
                     yield event
             workflow.observability.finalize_trace(
                 trace_id, prompt_text, response_text, model=llm.model
+            )
+
+        def _record_retrieval_stage(**stage_data: Any) -> None:
+            stage_name = str(stage_data.get("name", "retrieval_stage"))
+            retrieval_stage_timings[stage_name] = float(stage_data.get("duration_ms", 0.0))
+            workflow.observability.record_span(
+                trace_id=trace_id,
+                parent_span_id=retrieval_span.span_id,
+                **stage_data,
             )
 
         try:
@@ -1009,22 +1026,29 @@ async def chat_stream(
 
             # Stage 1: Intent Routing & Query Transformation
             stage = "query_routing"
+            context_started = time.perf_counter()
             history = (
                 request.history
                 if request.history is not None
                 else workflow.memory.get_history(conv_id)
             )
-            recalled_memory = workflow.memory.get_relevant_memory_message(
-                owner_id=active_user_id,
-                query=sanitized_query,
-                exclude_conversation_id=conv_id,
+            recalled_memory = (
+                workflow.memory.get_relevant_memory_message(
+                    owner_id=active_user_id,
+                    query=sanitized_query,
+                    exclude_conversation_id=conv_id,
+                )
+                if workflow.router.needs_conversation_context(sanitized_query)
+                else None
             )
             if recalled_memory:
                 history = [*history[-7:], recalled_memory]
+            conversation_context_ms = (time.perf_counter() - context_started) * 1000.0
             has_user_docs = _user_has_documents(
                 active_user_id, conv_ws_id, request.document_id
             )
             last_mode = workflow.memory.get_last_mode(conv_id)
+            route_started = time.perf_counter()
             with workflow.observability.span(
                 trace_id,
                 "Query Routing",
@@ -1035,6 +1059,7 @@ async def chat_stream(
                     query=sanitized_query,
                     history=history,
                     has_user_documents=has_user_docs,
+                    selected_document=bool(request.document_id),
                     cached_last_mode=last_mode,
                     is_llm_live=llm.is_live,
                 )
@@ -1042,7 +1067,16 @@ async def chat_stream(
                     "mode": route_decision.mode,
                     "skip_retrieval": route_decision.skip_retrieval,
                 }
+            route_ms = (time.perf_counter() - route_started) * 1000.0
             trace.append(f"route:{route_decision.mode}:{route_decision.reason}")
+            history_for_generation = (
+                history if route_decision.uses_conversation_context else []
+            )
+            trace.append(
+                "conversation_context:used"
+                if route_decision.uses_conversation_context
+                else "conversation_context:omitted"
+            )
 
             async def _finish_general_chat(
                 fallback_reason: Optional[str] = None,
@@ -1054,6 +1088,7 @@ async def chat_stream(
                 yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Generating response via Groq...', 'request_id': request_id})}\n\n"
                 trace.append("generation:general_chat")
                 t_gen0 = time.perf_counter()
+                generation_timings: Dict[str, float] = {}
                 gen_parts: List[str] = []
                 with workflow.observability.span(
                     trace_id,
@@ -1066,7 +1101,8 @@ async def chat_stream(
                         query=build_selected_context_query(
                             sanitized_query, request.selected_context
                         ),
-                        history=history,
+                        history=history_for_generation,
+                        timing_callback=lambda name, value: generation_timings.__setitem__(name, value),
                     ):
                         if await http_request.is_disconnected():
                             generation_span.status = "cancelled"
@@ -1077,12 +1113,17 @@ async def chat_stream(
                         "completion_characters": sum(len(part) for part in gen_parts)
                     }
                 llm_ms = (time.perf_counter() - t_gen0) * 1000.0
+                trace.append(
+                    f"latency:context={conversation_context_ms:.1f}ms:route={route_ms:.1f}ms:"
+                    f"prompt={generation_timings.get('prompt_construction_ms', 0.0):.1f}ms:"
+                    f"ttft={generation_timings.get('llm_ttft_ms', 0.0):.1f}ms:llm_total={llm_ms:.1f}ms"
+                )
                 complete = "".join(gen_parts)
                 source_types = resolve_source_types(
                     conversation_mode="general_chat",
                     answer=complete,
-                    retrieved_sources=[],
-                    conversation_context_used=bool(history),
+                    verified_document_citations=[],
+                    conversation_context_used=route_decision.uses_conversation_context,
                     execution_trace=trace,
                 )
                 workflow.memory.add_turn(conv_id, sanitized_query, complete)
@@ -1133,7 +1174,11 @@ async def chat_stream(
                         )
                 logger.info(
                     f"[llm-route request_id={request_id}] mode=general_chat retrieval_triggered={not route_decision.skip_retrieval} "
-                    f"retrieved_chunks=0 llm_provider=groq llm_model={llm.model} llm_ms={llm_ms:.1f} total_ms={dur:.1f}"
+                    f"retrieved_chunks=0 llm_provider=groq llm_model={llm.model} "
+                    f"context_ms={conversation_context_ms:.1f} route_ms={route_ms:.1f} "
+                    f"prompt_ms={generation_timings.get('prompt_construction_ms', 0.0):.1f} "
+                    f"ttft_ms={generation_timings.get('llm_ttft_ms', 0.0):.1f} "
+                    f"llm_ms={llm_ms:.1f} total_ms={dur:.1f}"
                 )
                 meta_json = json.dumps(
                     {
@@ -1186,7 +1231,7 @@ async def chat_stream(
             ) as query_span:
                 if effective_query_mode == "rewrite":
                     transformed_query = await workflow.transformer.rewrite_query(
-                        sanitized_query, history
+                        sanitized_query, history_for_generation
                     )
                 elif effective_query_mode == "decompose":
                     sub_queries = await workflow.transformer.decompose_query(
@@ -1263,18 +1308,13 @@ async def chat_stream(
                                 user_id=active_user_id,
                                 workspace_id=conv_ws_id,
                                 score_threshold=effective_threshold,
-                                stage_callback=lambda **stage_data: (
-                                    workflow.observability.record_span(
-                                        trace_id=trace_id,
-                                        parent_span_id=retrieval_span.span_id,
-                                        **stage_data,
-                                    )
-                                ),
+                                stage_callback=_record_retrieval_stage,
                             )
                         )
                         retrieved_chunks = ret_resp.results
                         embed_ms = float(ret_resp.metrics.embed_latency_ms or 0.0)
                         dense_ms = float(ret_resp.metrics.dense_latency_ms or 0.0)
+                        bm25_ms = float(ret_resp.metrics.bm25_latency_ms or 0.0)
                         rerank_ms = float(ret_resp.metrics.rerank_latency_ms or 0.0)
                         retrieval_span.metadata.update(
                             {
@@ -1356,7 +1396,7 @@ async def chat_stream(
                     gap_parts: List[str] = []
                     async for tok in llm.generate_conversational_gap_stream(
                         query=sanitized_query,
-                        history=history,
+                        history=history_for_generation,
                         available_filenames=avail_files,
                     ):
                         if await http_request.is_disconnected():
@@ -1383,8 +1423,8 @@ async def chat_stream(
                 source_types = resolve_source_types(
                     conversation_mode=gap_mode,
                     answer=gap_answer,
-                    retrieved_sources=[],
-                    conversation_context_used=bool(history),
+                    verified_document_citations=[],
+                    conversation_context_used=route_decision.uses_conversation_context,
                     execution_trace=trace,
                 )
                 experiment_mgr.record_impression(
@@ -1508,7 +1548,9 @@ async def chat_stream(
                 f"[rag-observability request_id={request_id}] "
                 f"doc_id={request.document_id} collection={settings.QDRANT_COLLECTION_NAME} "
                 f"model={settings.EMBEDDING_MODEL_NAME} dim={settings.EMBEDDING_DIMENSION} "
-                f"embed_ms={embed_ms:.1f} dense_ms={dense_ms:.1f} rerank_ms={rerank_ms:.1f} "
+                f"embed_ms={embed_ms:.1f} dense_ms={dense_ms:.1f} bm25_ms={bm25_ms:.1f} "
+                f"rrf_ms={retrieval_stage_timings.get('Reciprocal Rank Fusion', 0.0):.1f} "
+                f"rerank_ms={rerank_ms:.1f} "
                 f"retrieval_ms={retrieval_ms:.1f} chunks={retrieved_count} "
                 f"dense_scores={dense_scores} final_scores={final_scores} "
                 f"context_chars={sum(len(c.text) for c in retrieved_chunks)}"
@@ -1586,6 +1628,7 @@ async def chat_stream(
             trace.append("7.llm_generation_started")
 
             t_llm0 = time.perf_counter()
+            generation_timings: Dict[str, float] = {}
             full_answer_parts: List[str] = []
             with workflow.observability.span(
                 trace_id,
@@ -1599,7 +1642,8 @@ async def chat_stream(
                         sanitized_query, request.selected_context
                     ),
                     context_chunks=retrieved_chunks,
-                    history=history,
+                    history=history_for_generation,
+                    timing_callback=lambda name, value: generation_timings.__setitem__(name, value),
                 ):
                     if await http_request.is_disconnected():
                         generation_span.status = "cancelled"
@@ -1616,16 +1660,18 @@ async def chat_stream(
                 }
             llm_ms = (time.perf_counter() - t_llm0) * 1000.0
             trace.append(f"8.llm_generation_completed:{llm_ms:.1f}ms")
+            trace.append(
+                f"latency:context={conversation_context_ms:.1f}ms:route={route_ms:.1f}ms:"
+                f"query_transform={query_transform_ms:.1f}ms:embed={embed_ms:.1f}ms:"
+                f"dense={dense_ms:.1f}ms:bm25={bm25_ms:.1f}ms:"
+                f"rrf={retrieval_stage_timings.get('Reciprocal Rank Fusion', 0.0):.1f}ms:"
+                f"rerank={rerank_ms:.1f}ms:"
+                f"prompt={generation_timings.get('prompt_construction_ms', 0.0):.1f}ms:"
+                f"ttft={generation_timings.get('llm_ttft_ms', 0.0):.1f}ms"
+            )
 
             stage = "output_guard"
             complete_answer = "".join(full_answer_parts)
-            source_types = resolve_source_types(
-                conversation_mode="rag",
-                answer=complete_answer,
-                retrieved_sources=retrieved_chunks,
-                conversation_context_used=bool(history),
-                execution_trace=trace,
-            )
             with workflow.observability.span(
                 trace_id,
                 "Grounding Validation and Citation Extraction",
@@ -1639,6 +1685,13 @@ async def chat_stream(
                     "grounding_score": output_val.grounding_score,
                     "citation_count": len(citations),
                 }
+            source_types = resolve_source_types(
+                conversation_mode="rag",
+                answer=complete_answer,
+                verified_document_citations=citations,
+                conversation_context_used=route_decision.uses_conversation_context,
+                execution_trace=trace,
+            )
             trace.append(
                 f"9.grounding_validated:risk={output_val.hallucination_risk}:score={output_val.grounding_score}"
             )
@@ -1714,7 +1767,13 @@ async def chat_stream(
 
             logger.info(
                 f"[llm-route request_id={request_id}] mode=rag retrieval_triggered=True retrieved_chunks={len(sources_dicts)} "
-                f"llm_provider=groq llm_model={llm.model} llm_ms={llm_ms:.1f} total_ms={duration_ms:.1f} strategy={effective_strategy}"
+                f"llm_provider=groq llm_model={llm.model} context_ms={conversation_context_ms:.1f} "
+                f"route_ms={route_ms:.1f} query_transform_ms={query_transform_ms:.1f} "
+                f"embed_ms={embed_ms:.1f} dense_ms={dense_ms:.1f} bm25_ms={bm25_ms:.1f} "
+                f"rrf_ms={retrieval_stage_timings.get('Reciprocal Rank Fusion', 0.0):.1f} "
+                f"rerank_ms={rerank_ms:.1f} prompt_ms={generation_timings.get('prompt_construction_ms', 0.0):.1f} "
+                f"ttft_ms={generation_timings.get('llm_ttft_ms', 0.0):.1f} "
+                f"llm_ms={llm_ms:.1f} total_ms={duration_ms:.1f} strategy={effective_strategy}"
             )
 
             metadata_payload = json.dumps(

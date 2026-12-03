@@ -82,6 +82,7 @@ class RAGGraphState(TypedDict):
     skip_retrieval: bool
     explicit_doc_intent: bool
     allow_general_fallback: bool
+    uses_conversation_context: bool
     force_rag: bool
     skip_follow_up_generation: bool
     generation_llm: Optional[Any]
@@ -280,6 +281,7 @@ class RAGWorkflowOrchestrator:
                     query=query,
                     history=history,
                     has_user_documents=bool(state.get("has_user_documents", False)),
+                    selected_document=bool(state.get("document_id")),
                     cached_last_mode=last_mode,  # type: ignore[arg-type]
                     is_llm_live=self.llm.is_live,
                 )
@@ -288,6 +290,7 @@ class RAGWorkflowOrchestrator:
                 query=query,
                 history=history,
                 has_user_documents=bool(state.get("has_user_documents", False)),
+                selected_document=bool(state.get("document_id")),
                 cached_last_mode=last_mode,  # type: ignore[arg-type]
                 is_llm_live=self.llm.is_live,
             )
@@ -299,6 +302,7 @@ class RAGWorkflowOrchestrator:
             "skip_retrieval": decision.skip_retrieval,
             "explicit_doc_intent": decision.explicit_doc_intent,
             "allow_general_fallback": decision.allow_general_fallback,
+            "uses_conversation_context": decision.uses_conversation_context,
             "execution_trace": trace,
         }
 
@@ -311,6 +315,7 @@ class RAGWorkflowOrchestrator:
         trace = list(state.get("execution_trace", []))
         trace.append("generation:general_chat")
         generation_llm = state.get("generation_llm") or self.llm
+        response_history = history if state.get("uses_conversation_context", False) else []
         generation_query = build_selected_context_query(
             query, state.get("selected_context")
         )
@@ -318,11 +323,11 @@ class RAGWorkflowOrchestrator:
         if tid:
             with self.observability.span(tid, "general_generation"):
                 answer = await generation_llm.generate_general(
-                    query=generation_query, history=history
+                    query=generation_query, history=response_history
                 )
         else:
             answer = await generation_llm.generate_general(
-                query=generation_query, history=history
+                query=generation_query, history=response_history
             )
 
         self.memory.add_turn(
@@ -343,6 +348,7 @@ class RAGWorkflowOrchestrator:
         return {
             "answer": answer,
             "conversation_mode": "general_chat",
+            "uses_conversation_context": state.get("uses_conversation_context", False),
             "retrieved_chunks": [],
             "citations": [],
             "guardrail_report": report,
@@ -353,7 +359,11 @@ class RAGWorkflowOrchestrator:
     async def _node_query_intelligence(self, state: RAGGraphState) -> Dict[str, Any]:
         """Apply the selected query transformation technique on the sanitized query."""
         query = state.get("sanitized_query") or state["query"]
-        history = state.get("history", [])
+        history = (
+            state.get("history", [])
+            if state.get("uses_conversation_context", False)
+            else []
+        )
         mode = state.get("query_mode", "rewrite")
         tid = state.get("trace_id")
 
@@ -551,6 +561,11 @@ class RAGWorkflowOrchestrator:
         reason = state.get("unsupported_reason") or "Insufficient relevant context."
 
         generation_llm = state.get("generation_llm") or self.llm
+        response_history = (
+            state.get("history", [])
+            if state.get("uses_conversation_context", False)
+            else []
+        )
         generation_query = build_selected_context_query(
             query, state.get("selected_context")
         )
@@ -560,12 +575,12 @@ class RAGWorkflowOrchestrator:
                     with self.observability.span(tid, "conversational_gap"):
                         answer = await generation_llm.generate_conversational_gap(
                             query=generation_query,
-                            history=state.get("history", []),
+                            history=response_history,
                         )
                 else:
                     answer = await generation_llm.generate_conversational_gap(
                         query=generation_query,
-                        history=state.get("history", []),
+                        history=response_history,
                     )
                 self.memory.add_turn(conv_id, query, answer)
                 self.memory.set_last_mode(conv_id, "general_chat")
@@ -589,6 +604,10 @@ class RAGWorkflowOrchestrator:
         )
         return {
             "answer": answer,
+            "conversation_mode": "general_chat"
+            if generation_llm.is_live and state.get("has_user_documents", False)
+            else "rag",
+            "uses_conversation_context": state.get("uses_conversation_context", False),
             "citations": [],
             "guardrail_report": report,
             "suggested_follow_ups": [],
@@ -604,6 +623,11 @@ class RAGWorkflowOrchestrator:
         trace = list(state.get("execution_trace", []))
         trace.append("generation:grounded_synthesis")
         generation_llm = state.get("generation_llm") or self.llm
+        response_history = (
+            state.get("history", [])
+            if state.get("uses_conversation_context", False)
+            else []
+        )
         generation_query = build_selected_context_query(
             query, state.get("selected_context")
         )
@@ -613,13 +637,13 @@ class RAGWorkflowOrchestrator:
                 answer = await generation_llm.generate(
                     query=generation_query,
                     context_chunks=chunks,
-                    history=state.get("history", []),
+                    history=response_history,
                 )
         else:
             answer = await generation_llm.generate(
                 query=generation_query,
                 context_chunks=chunks,
-                history=state.get("history", []),
+                history=response_history,
             )
 
         follow_ups = []
@@ -641,6 +665,7 @@ class RAGWorkflowOrchestrator:
         return {
             "answer": answer,
             "conversation_mode": "rag",
+            "uses_conversation_context": state.get("uses_conversation_context", False),
             "suggested_follow_ups": follow_ups,
             "execution_trace": trace,
         }
@@ -694,6 +719,7 @@ class RAGWorkflowOrchestrator:
         input_state.setdefault("conversation_mode", "rag")
         input_state.setdefault("force_rag", False)
         input_state.setdefault("skip_follow_up_generation", False)
+        input_state.setdefault("uses_conversation_context", False)
         input_state.setdefault("generation_llm", None)
         trace_model = getattr(
             input_state.get("generation_llm") or self.llm, "model", self.llm.model

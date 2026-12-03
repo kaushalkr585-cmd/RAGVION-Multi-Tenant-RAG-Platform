@@ -79,7 +79,8 @@ _IDENTITY_PATTERN = re.compile(
 )
 
 _ANAPHORIC_FOLLOWUP_PATTERN = re.compile(
-    r"\b(it|its|they|them|their|this|that|these|those|above|previous|elaborate|example|examples|more|further)\b",
+    r"\b(it|its|they|them|their|above|previous|earlier|elaborate|another|example|examples|more|further)\b|"
+    r"^\s*(?:and|also|what about|how so|why is that|can you expand)\b",
     flags=re.IGNORECASE,
 )
 
@@ -114,6 +115,7 @@ class RouteDecision:
     allow_general_fallback: bool = False
     intent_category: IntentCategoryType = "general"
     confidence: float = 1.0
+    uses_conversation_context: bool = False
 
 
 class QueryRouter:
@@ -146,19 +148,29 @@ class QueryRouter:
             return "general_chat"
         return None
 
+    @staticmethod
+    def needs_conversation_context(query: str) -> bool:
+        """Return True for explicit anaphora or follow-up discourse cues."""
+        return bool(_ANAPHORIC_FOLLOWUP_PATTERN.search((query or "").strip()))
+
     def classify(
         self,
         query: str,
         history: Optional[List[ChatMessage]] = None,
         has_user_documents: bool = False,
+        selected_document: bool = False,
         cached_last_mode: Optional[ConversationModeType] = None,
         is_llm_live: bool = True,
     ) -> RouteDecision:
         """Route a query deterministically with 4-tier classification and confidence."""
         cleaned = (query or "").strip()
-        explicit_document_request = bool(_EXPLICIT_DOC_PATTERN.search(cleaned))
+        explicit_document_request = selected_document or bool(
+            _EXPLICIT_DOC_PATTERN.search(cleaned)
+        )
         has_corpus_cue = bool(_RAGVION_CORPUS_PATTERN.search(cleaned))
-        has_doc_cues = explicit_document_request or has_corpus_cue
+        has_followup_cue = self.needs_conversation_context(cleaned)
+        has_general_knowledge_cue = bool(_GENERAL_KNOWLEDGE_PATTERN.search(cleaned))
+        has_doc_cues = explicit_document_request
 
         # 1. Greetings, casual small talk & assistant identity NEVER trigger vector search
         if _GREETING_OR_CASUAL_PATTERN.match(cleaned) or _IDENTITY_PATTERN.search(cleaned):
@@ -170,6 +182,7 @@ class QueryRouter:
                 allow_general_fallback=False,
                 intent_category="general",
                 confidence=1.0,
+                uses_conversation_context=has_followup_cue,
             )
 
         # With no available workspace documents, ordinary questions—including
@@ -195,10 +208,11 @@ class QueryRouter:
                 allow_general_fallback=False,
                 intent_category="general",
                 confidence=1.0,
+                uses_conversation_context=has_followup_cue,
             )
 
-        # 2. Mixed queries (document claims compared with modern industry practices or general concepts)
-        if has_doc_cues and _MIXED_INTENT_PATTERN.search(cleaned):
+        # 2. Mixed queries explicitly compare user-provided material with general context.
+        if explicit_document_request and _MIXED_INTENT_PATTERN.search(cleaned):
             return RouteDecision(
                 mode="rag",
                 reason="mixed_document_and_general_intent",
@@ -207,6 +221,7 @@ class QueryRouter:
                 allow_general_fallback=True,
                 intent_category="mixed",
                 confidence=0.95,
+                uses_conversation_context=has_followup_cue,
             )
 
         # 3. Explicit references to user files stay strictly document-grounded.
@@ -219,11 +234,11 @@ class QueryRouter:
                 allow_general_fallback=False,
                 intent_category="document",
                 confidence=1.0,
+                uses_conversation_context=has_followup_cue,
             )
 
         # 4. Conversation-mode continuity for multi-turn follow-ups
         last_mode = self.infer_last_mode(history=history, cached_last_mode=cached_last_mode)
-        has_followup_cue = bool(_ANAPHORIC_FOLLOWUP_PATTERN.search(cleaned))
 
         if last_mode == "general_chat" and not explicit_document_request:
             return RouteDecision(
@@ -232,8 +247,9 @@ class QueryRouter:
                 skip_retrieval=True,
                 explicit_doc_intent=False,
                 allow_general_fallback=False,
-                intent_category="followup",
+                intent_category="followup" if has_followup_cue else "general",
                 confidence=0.95,
+                uses_conversation_context=has_followup_cue,
             )
         if last_mode == "rag" and has_followup_cue:
             return RouteDecision(
@@ -244,19 +260,22 @@ class QueryRouter:
                 allow_general_fallback=False,
                 intent_category="followup",
                 confidence=0.95,
+                uses_conversation_context=True,
             )
 
-        # Ragvion/platform concepts should probe workspace documents when present,
-        # then use the existing general-chat fallback if retrieval is irrelevant.
-        if has_corpus_cue:
+        # Product-architecture and common open-domain questions are answered from
+        # the verified assistant knowledge base. Probe workspace files only when
+        # the user explicitly asks about those files.
+        if has_corpus_cue or has_general_knowledge_cue:
             return RouteDecision(
-                mode="rag",
-                reason="platform_concept_with_general_fallback",
-                skip_retrieval=False,
+                mode="general_chat",
+                reason=("ragvion_architecture_general_knowledge" if has_corpus_cue else "general_knowledge_query"),
+                skip_retrieval=True,
                 explicit_doc_intent=False,
-                allow_general_fallback=True,
-                intent_category="document",
-                confidence=0.75,
+                allow_general_fallback=False,
+                intent_category="general",
+                confidence=0.9,
+                uses_conversation_context=has_followup_cue,
             )
 
         # Open-domain queries with workspace documents probe the current workspace,
@@ -270,6 +289,7 @@ class QueryRouter:
                 allow_general_fallback=True,
                 intent_category="document",
                 confidence=0.75,
+                uses_conversation_context=has_followup_cue,
             )
 
         # Offline testing mode preserves strict document-scoped refusal semantics on non-greeting queries

@@ -17,30 +17,30 @@ def resolve_source_types(
     *,
     conversation_mode: str,
     answer: str,
-    retrieved_sources: Iterable[object],
+    verified_document_citations: Iterable[object],
     conversation_context_used: bool,
     execution_trace: Iterable[str] = (),
 ) -> List[SourceType]:
-    """Describe only sources that the response-generation path actually used.
+    """Describe answer contributors using the route, verified citations, and explicit labels.
 
-    A RAG answer is marked hybrid only when relevant document context was passed
-    and the answer explicitly labels its supplementary general-knowledge section.
+    A retrieved chunk alone is not evidence it contributed. Document provenance
+    requires a verified citation; general knowledge in a RAG answer requires the
+    model's explicit supplement label. History is counted only when routing chose
+    to supply relevant prior turns to generation.
     """
-    sources = list(retrieved_sources)
     trace = list(execution_trace)
+    citations = list(verified_document_citations)
     result: List[SourceType] = []
 
     if conversation_mode == "general_chat" or "generation:general_chat" in trace:
         result.append("general_knowledge")
-    elif sources:
+    elif citations:
         result.append("document")
         if _GENERAL_KNOWLEDGE_MARKER.search(answer):
             result.append("general_knowledge")
-    elif "unsupported_refusal" in trace or any(
-        item.startswith("conversational_gap:") for item in trace
-    ):
-        # The gap path generates from the general assistant prompt, without
-        # retrieved passages. This does not claim any document support.
+    elif _GENERAL_KNOWLEDGE_MARKER.search(answer):
+        # A labeled supplement can contribute even when no verified document
+        # citation survived validation.
         result.append("general_knowledge")
 
     if conversation_context_used and result:
