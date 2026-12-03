@@ -352,6 +352,13 @@ export interface EvaluationProgress {
   current_attempt?: number | null;
   last_heartbeat_at?: string | null;
   stage?: string;
+  performance?: {
+    execution_duration_ms?: number;
+    average_case_latency_ms?: number;
+    median_case_latency_ms?: number;
+    p95_case_latency_ms?: number;
+    completed_case_measurements?: number;
+  };
   strategy_progress?: Record<string, { total: number; completed: number; failed: number; running: number; pending: number }>;
 }
 

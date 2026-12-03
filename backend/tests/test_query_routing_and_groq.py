@@ -141,14 +141,14 @@ async def test_groq_client_passes_history_and_errors_gracefully() -> None:
         side_effect=RuntimeError("APIConnectionError connecting to api.groq.com with key gsk_live_test_secret_12345")
     )
     with pytest.raises(LLMInferenceError) as exc_info:
-        await live_like.generate_general("Hello?", history=[])
+        await live_like.generate_general("Explain support vector machines?", history=[])
     assert "Unable to reach Groq API service" in exc_info.value.message or "Groq LLM service error" in exc_info.value.message
 
     # In non-testing mode without API key, fail loudly instead of silently returning hardcoded text
     prod_missing = GroqLLMClient(api_key="")
     prod_missing.allow_offline_mock = False
     with pytest.raises(LLMInferenceError) as missing_exc:
-        await prod_missing.generate_general("Hi")
+        await prod_missing.generate_general("Explain support vector machines?")
     assert "GROQ_API_KEY" in missing_exc.value.message
 
 

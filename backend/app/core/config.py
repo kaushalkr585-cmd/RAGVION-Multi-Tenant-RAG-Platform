@@ -118,7 +118,12 @@ class Settings(BaseSettings):
     NVIDIA_EVALUATION_MAX_TOKENS: int = Field(default=1024, ge=64, le=8192)
     NVIDIA_REQUEST_TIMEOUT_SECONDS: float = Field(default=60.0, ge=5.0, le=300.0)
     NVIDIA_EVALUATION_MAX_CONCURRENCY: int = Field(default=3, ge=1, le=16)
-    EVALUATION_MAX_CONCURRENCY: int = Field(default=1, ge=1, le=16)
+    EVALUATION_REQUEST_TIMEOUT: float = Field(default=60.0, ge=5.0, le=300.0)
+    EVALUATION_RETRY_LIMIT: int = Field(default=2, ge=0, le=8)
+    EVALUATION_MAX_CONCURRENCY: int = Field(default=2, ge=1, le=16)
+    EVALUATION_WORKER_COUNT: int = Field(default=1, ge=1, le=16)
+    EVALUATION_QUEUE_POLL_SECONDS: float = Field(default=2.0, ge=0.2, le=60.0)
+    EVALUATION_WORKER_LEASE_SECONDS: int = Field(default=90, ge=30, le=3600)
     EVALUATION_CASE_TIMEOUT_SECONDS: float = Field(default=180.0, ge=10.0, le=3600.0)
     EVALUATION_PROVIDER_WAIT_TIMEOUT_SECONDS: float = Field(
         default=300.0, ge=0.0, le=1800.0
@@ -179,6 +184,10 @@ class Settings(BaseSettings):
     RERANKER_MODEL_NAME: str = Field(
         default="cross-encoder/ms-marco-MiniLM-L-6-v2",
         description="Cross-encoder model for re-ranking candidates (~80MB footprint, fast CPU inference).",
+    )
+    RERANKER_FORCE_FALLBACK: bool = Field(
+        default=False,
+        description="Use lightweight token-overlap reranking instead of loading the PyTorch cross-encoder (useful on low-memory hosts).",
     )
     RETRIEVAL_SCORE_THRESHOLD: float = Field(
         default=0.0,

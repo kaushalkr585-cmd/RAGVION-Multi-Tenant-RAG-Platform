@@ -20,6 +20,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -467,6 +468,15 @@ class EvaluationRunRecord(Base):
     """Persisted historical RAGAS evaluation execution record."""
 
     __tablename__ = "evaluation_runs"
+    __table_args__ = (
+        Index(
+            "uq_evaluation_run_active_owner",
+            "owner_id",
+            unique=True,
+            postgresql_where=text("status IN ('queued', 'running')"),
+            sqlite_where=text("status IN ('queued', 'running')"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
     owner_id: Mapped[str] = mapped_column(
@@ -488,6 +498,8 @@ class EvaluationRunRecord(Base):
     )
     status: Mapped[str] = mapped_column(String(32), default="completed", nullable=False)
     error_details: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    worker_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    heartbeat_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )

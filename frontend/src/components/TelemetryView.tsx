@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -258,6 +258,13 @@ export function TelemetryView({
 }: TelemetryViewProps) {
   const [selectedDatasetId, setSelectedDatasetId] = useState<string>("");
   const [selectedRunId, setSelectedRunId] = useState<string>("");
+  const [clockNow, setClockNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!benchmarkLoading) return;
+    const timer = window.setInterval(() => setClockNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [benchmarkLoading]);
   const [selectedTraceId, setSelectedTraceId] = useState<string>("");
   const [expandedSpanId, setExpandedSpanId] = useState<string | null>(null);
   const [expandedQueryId, setExpandedQueryId] = useState<string | null>(null);
@@ -504,6 +511,12 @@ export function TelemetryView({
                 {benchmarkProgress.progress?.completed || 0} / {benchmarkProgress.progress?.total || benchmarkProgress.total_test_samples} cases completed
                 {` · ${benchmarkProgress.progress?.running || 0} running · ${benchmarkProgress.progress?.pending ?? 0} pending · ${benchmarkProgress.progress?.failed || 0} failed`}
               </div>
+              <div className="text-[10px] text-muted mt-1">
+                {(() => {
+                  const elapsed = Math.floor(Math.max(0, clockNow - new Date(benchmarkProgress.timestamp).getTime()) / 1000);
+                  return `Elapsed ${Math.floor(elapsed / 60)}m ${elapsed % 60}s`;
+                })()}
+              </div>
               {benchmarkProgress.progress?.last_heartbeat_at && (
                 <div className="text-[10px] text-muted mt-1">Last backend update {new Date(benchmarkProgress.progress.last_heartbeat_at).toLocaleTimeString()}</div>
               )}
@@ -522,6 +535,19 @@ export function TelemetryView({
           )}
         </section>
       )}
+
+      {(benchmarkProgress?.progress?.performance || latestRun?.progress?.performance) && (() => {
+        const performance = benchmarkProgress?.progress?.performance || latestRun?.progress?.performance;
+        if (!performance) return null;
+        return (
+          <div className={`${surfaceClass} px-4 py-3 text-[11px] text-muted`}>
+            Case latency · average {Math.round(performance.average_case_latency_ms || 0)} ms
+            {` · median ${Math.round(performance.median_case_latency_ms || 0)} ms`}
+            {` · p95 ${Math.round(performance.p95_case_latency_ms || 0)} ms`}
+            {` · worker execution ${Math.round((performance.execution_duration_ms || 0) / 1000)} s`}
+          </div>
+        );
+      })()}
 
       {recoveryRun && !benchmarkLoading && (
         <div role="status" className="px-3.5 py-2.5 rounded-lg border border-amber-500/25 bg-amber-500/[0.04] text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between gap-3">

@@ -2,7 +2,7 @@
 
 ## Architecture
 
-The Compose stack runs Next.js, FastAPI, PostgreSQL, Qdrant, and Nginx. Nginx is the only published application service. It serves the frontend and proxies `/api/` to FastAPI with response buffering disabled so chat SSE remains streaming. The API runs as one process: document ingestion, evaluation, tracing, and the in-process BM25 index are not separate worker services. On restart, BM25 is rehydrated from SQL-backed chunks. Uploaded source files are stored in a persistent volume; embeddings and metadata live in PostgreSQL and Qdrant.
+The Compose stack runs Next.js, FastAPI, PostgreSQL, Qdrant, an independent evaluation worker, and Nginx. Nginx is the only published application service. It serves the frontend and proxies `/api/` to FastAPI with response buffering disabled so chat SSE remains streaming. Evaluation runs are queued in PostgreSQL and claimed atomically by worker processes; per-case results and worker leases are persisted. On worker restart, expired leases are requeued and completed cases are skipped. On API restart, queued work remains available. The in-process BM25 index is rehydrated from SQL-backed chunks. Uploaded source files are stored in a persistent volume; embeddings and metadata live in PostgreSQL and Qdrant.
 
 ## Local Docker startup
 
@@ -13,6 +13,8 @@ docker compose ps
 ```
 
 Open `http://localhost:3000`. Set `GROQ_API_KEY` or `NVIDIA_API_KEY` in `.env` to enable live model calls; configure Google credentials only when using OAuth or Drive integration. Do not commit real credentials. The development defaults are intentionally not suitable for production.
+
+The `evaluation-worker` service is independent of the API and shares its database, Qdrant, uploaded-file volume, and model cache. `EVALUATION_WORKER_COUNT` controls concurrent run slots in each worker container; case-level concurrency is separately limited by `EVALUATION_MAX_CONCURRENCY` (and the NVIDIA-specific cap). Additional worker containers can be started with Compose replicas. For hosts that cannot run a persistent background service, deploy a separate always-on worker service from the same image with command `python -m app.worker`, the same database and provider settings, and network access to PostgreSQL and Qdrant. A web-only or scale-to-zero deployment cannot guarantee prompt queue execution or restart-safe processing.
 
 To stop while retaining data, run `docker compose down`. To remove all persisted databases, vector data, files, and model cache, run `docker compose down -v` (destructive).
 
@@ -63,6 +65,7 @@ The workflow builds and publishes images; it does not SSH into a server or deplo
 - Do not pass `.env`, `.env.production`, OAuth files, model caches, databases, uploads, local builds, or test artifacts into Docker build contexts. `.dockerignore` excludes them.
 - The backend and frontend runtime containers run as unprivileged users. PostgreSQL and Qdrant ports stay on the internal Compose network.
 - Frontend `NEXT_PUBLIC_API_URL` is baked into the image at build time and defaults to same-origin `/api/v1`.
+- On memory-constrained hosts, set `RERANKER_FORCE_FALLBACK=true` to skip loading the PyTorch cross-encoder and use lightweight token-overlap reranking. Dense embeddings and BM25 retrieval remain enabled.
 - Nginx disables proxy buffering and permits long API streams; preserve those settings when adding an upstream proxy.
 - Set the Compose `HTTP_PORT` only for local use or behind a properly configured TLS terminator.
 

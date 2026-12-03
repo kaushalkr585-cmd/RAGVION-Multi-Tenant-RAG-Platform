@@ -306,32 +306,44 @@ async def refresh_session(
     db: Session = Depends(get_db),
 ) -> AuthTokenResponse:
     """Rotate refresh token and issue a fresh short-lived JWT access token."""
-    raw_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
-    if not raw_refresh:
-        body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
-        raw_refresh = body.get("refresh_token")
-
-    if not raw_refresh:
+    body = {}
+    if request.headers.get("content-type", "").startswith("application/json"):
+        try:
+            parsed_body = await request.json()
+            body = parsed_body if isinstance(parsed_body, dict) else {}
+        except Exception:
+            body = {}
+    candidates = list(dict.fromkeys(
+        token for token in (body.get("refresh_token"), request.cookies.get(REFRESH_COOKIE_NAME))
+        if isinstance(token, str) and token
+    ))
+    if not candidates:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing refresh token.")
 
-    token_digest = hash_token(raw_refresh)
-    sess = db.query(UserSession).filter(UserSession.refresh_token_hash == token_digest).first()
-    if not sess or sess.revoked:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session revoked or invalid.")
-
-    exp = sess.expires_at
-    if exp.tzinfo is None:
-        exp = exp.replace(tzinfo=timezone.utc)
-    if exp < datetime.now(timezone.utc):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token expired.")
-
-    user = db.query(User).filter(User.id == sess.user_id, User.is_active.is_(True)).first()
-    if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User inactive.")
-
-    sess.revoked = True
-    db.commit()
-    return _issue_session(db, response, user, request)
+    for raw_refresh in candidates:
+        token_digest = hash_token(raw_refresh)
+        sess = db.query(UserSession).filter(UserSession.refresh_token_hash == token_digest).first()
+        if not sess or sess.revoked:
+            continue
+        exp = sess.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if exp < datetime.now(timezone.utc):
+            continue
+        user = db.query(User).filter(User.id == sess.user_id, User.is_active.is_(True)).first()
+        if not user:
+            continue
+        # Conditional rotation makes a single-use refresh token safe under
+        # concurrent requests from multiple tabs or browser clients.
+        rotated = db.query(UserSession).filter(
+            UserSession.id == sess.id,
+            UserSession.revoked.is_(False),
+        ).update({"revoked": True}, synchronize_session=False)
+        if rotated != 1:
+            continue
+        db.commit()
+        return _issue_session(db, response, user, request)
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session revoked, expired, or invalid.")
 
 
 @router.post("/logout", response_model=MessageResponse)

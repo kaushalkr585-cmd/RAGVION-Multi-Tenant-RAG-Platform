@@ -1,5 +1,7 @@
 """NVIDIA NIM client for benchmark answer generation and evaluation judging."""
 
+import asyncio
+import random
 from typing import Any, Dict, Optional
 
 import httpx
@@ -26,8 +28,17 @@ class NvidiaNemotronClient:
         self.api_key = api_key if api_key is not None else settings.NVIDIA_API_KEY
         self.model = model or settings.NVIDIA_NEMOTRON_MODEL
         self.base_url = settings.NVIDIA_NIM_BASE_URL.rstrip("/")
-        self.timeout = settings.NVIDIA_REQUEST_TIMEOUT_SECONDS
+        self.timeout = min(settings.NVIDIA_REQUEST_TIMEOUT_SECONDS, settings.EVALUATION_REQUEST_TIMEOUT)
         self.max_tokens = settings.NVIDIA_EVALUATION_MAX_TOKENS
+        self.retry_limit = settings.EVALUATION_RETRY_LIMIT
+        self._client = httpx.AsyncClient(
+            timeout=self.timeout,
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        )
+
+    async def aclose(self) -> None:
+        """Close the pooled HTTP connections during service shutdown."""
+        await self._client.aclose()
 
     @property
     def is_live(self) -> bool:
@@ -121,18 +132,34 @@ class NvidiaNemotronClient:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=timeout or self.timeout) as client:
-                response = await client.post(
-                    f"{self.base_url}/chat/completions",
-                    headers=headers,
-                    json=payload,
-                )
-            if response.status_code == 429:
-                raise LLMInferenceError("NVIDIA NIM rate limit reached. Check the NVIDIA API limits for this key.")
+            for attempt in range(self.retry_limit + 1):
+                try:
+                    response = await self._client.post(
+                        f"{self.base_url}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                        timeout=timeout or self.timeout,
+                    )
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    if attempt >= self.retry_limit:
+                        raise LLMInferenceError("Unable to reach NVIDIA NIM for evaluation.") from exc
+                    await asyncio.sleep(min(8.0, 0.5 * (2 ** attempt) + random.uniform(0.0, 0.25)))
+                    continue
+                if response.status_code == 429 or response.status_code >= 500:
+                    if attempt >= self.retry_limit:
+                        if response.status_code == 429:
+                            raise LLMInferenceError("NVIDIA NIM rate limit reached. Check the NVIDIA API limits for this key.")
+                        raise LLMInferenceError("NVIDIA NIM is temporarily unavailable. Retry the evaluation later.")
+                    retry_after = response.headers.get("Retry-After", "")
+                    try:
+                        delay = min(30.0, max(0.0, float(retry_after)))
+                    except ValueError:
+                        delay = min(8.0, 0.5 * (2 ** attempt))
+                    await asyncio.sleep(delay + random.uniform(0.0, 0.25))
+                    continue
+                break
             if response.status_code in {401, 403}:
                 raise LLMInferenceError("NVIDIA NIM authentication failed. Verify NVIDIA_API_KEY.")
-            if response.status_code >= 500:
-                raise LLMInferenceError("NVIDIA NIM is temporarily unavailable. Retry the evaluation later.")
             response.raise_for_status()
             data = response.json()
             content = data["choices"][0]["message"].get("content")
@@ -141,8 +168,6 @@ class NvidiaNemotronClient:
             return content
         except LLMInferenceError:
             raise
-        except httpx.TimeoutException as exc:
-            raise LLMInferenceError("NVIDIA NIM evaluation request timed out.") from exc
         except httpx.HTTPError as exc:
             raise LLMInferenceError("Unable to reach NVIDIA NIM for evaluation.") from exc
         except (KeyError, IndexError, TypeError, ValueError) as exc:

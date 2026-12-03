@@ -96,6 +96,39 @@ services:
     cpus: 4.0
     networks: [ragvion]
 
+  evaluation-worker:
+    image: ragvion-backend:${IMAGE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: backend-runtime
+    command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
+    init: true
+    env_file:
+      - path: ${RAGVION_ENV_FILE:-.env}
+        required: false
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DEBUG: "false"
+      DATABASE_URL: postgresql+psycopg2://ragvion:${POSTGRES_PASSWORD:-ragvion_local_only}@postgres:5432/ragvion
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ""
+    volumes:
+      - ragvion_storage:/app/storage
+      - ragvion_model_cache:/home/ragvion/.cache
+    depends_on:
+      backend:
+        condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_healthy
+    stop_grace_period: 90s
+    mem_limit: 4g
+    cpus: 3.0
+    networks: [ragvion]
+
   frontend:
     image: ragvion-frontend:${IMAGE_TAG:-local}
     build:

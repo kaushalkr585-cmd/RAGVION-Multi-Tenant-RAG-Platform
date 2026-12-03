@@ -147,18 +147,24 @@ async function apiFetch(
   }
   cleanup();
 
-  if (res.status === 401 && retry && !path.startsWith("/auth/")) {
+  const mayRefreshSession = !path.startsWith("/auth/") || path === "/auth/me";
+  if (res.status === 401 && retry && mayRefreshSession) {
     if (!refreshTokensRequest) {
       refreshTokensRequest = (async () => {
         const { refreshToken } = getStoredTokens();
+        const requestRefresh = (token: string | null) => fetch(`${API_BASE}/auth/refresh`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify(token ? { refresh_token: token } : {}),
+        });
         let refreshRes: Response;
         try {
-          refreshRes = await fetch(`${API_BASE}/auth/refresh`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            credentials: "include",
-            body: JSON.stringify(refreshToken ? { refresh_token: refreshToken } : {}),
-          });
+          refreshRes = await requestRefresh(refreshToken);
+          const latestRefreshToken = getStoredTokens().refreshToken;
+          if (refreshRes.status === 401 && latestRefreshToken && latestRefreshToken !== refreshToken) {
+            refreshRes = await requestRefresh(latestRefreshToken);
+          }
         } catch (error) {
           throw normalizeConnectionError(error);
         }
@@ -1045,11 +1051,21 @@ export async function watchEvaluationRun(
   onProgress?: (run: BenchmarkRunResponse) => void
 ): Promise<BenchmarkRunResponse> {
   const terminal = new Set(["completed", "partially_completed", "failed", "cancelled"]);
+  let consecutiveFailures = 0;
   while (true) {
-    const run = await fetchEvaluationRun(runId);
-    onProgress?.(run);
-    if (run.status && terminal.has(run.status)) return run;
-    await new Promise<void>((resolve) => window.setTimeout(resolve, 1800));
+    try {
+      const run = await fetchEvaluationRun(runId);
+      consecutiveFailures = 0;
+      onProgress?.(run);
+      if (run.status && terminal.has(run.status)) return run;
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 1800));
+    } catch (error) {
+      const retryable = !(error instanceof ApiError) || error.status === 408 || error.status === 429 || error.status >= 500;
+      if (!retryable) throw error;
+      consecutiveFailures += 1;
+      const delay = Math.min(10000, 1800 * 2 ** Math.min(consecutiveFailures, 3));
+      await new Promise<void>((resolve) => window.setTimeout(resolve, delay));
+    }
   }
 }
 

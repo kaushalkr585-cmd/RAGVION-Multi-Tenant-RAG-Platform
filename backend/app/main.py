@@ -12,9 +12,8 @@ from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.deps import get_bm25_index, get_embedding_provider, get_ingestion_pipeline, get_reranker, get_vector_store
+from app.api.deps import get_bm25_index, get_embedding_provider, get_ingestion_pipeline, get_metrics_evaluator, get_reranker, get_vector_store
 from app.api.v1.guest import _ensure_public_demo_knowledge
-from app.api.v1.evaluation import recover_interrupted_evaluation_runs
 from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.core.errors import AppException
@@ -34,7 +33,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         init_db()
         logger.info("Database schema verified and initialized.")
-        recover_interrupted_evaluation_runs()
     except Exception as e:
         logger.error(f"Database initialization error: {str(e)}")
 
@@ -87,7 +85,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.error(f"Warmup warning: {str(e)}")
 
     # Warm up CrossEncoder reranker asynchronously so startup stays fast while avoiding 1st-query stall
-    if settings.APP_ENV != "testing":
+    if settings.APP_ENV != "testing" and not settings.RERANKER_FORCE_FALLBACK:
         async def _prewarm_reranker() -> None:
             try:
                 reranker = get_reranker()
@@ -99,6 +97,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     yield
 
+    if get_metrics_evaluator.cache_info().currsize:
+        judge = get_metrics_evaluator().llm
+        close = getattr(judge, "aclose", None)
+        if close:
+            await close()
+        else:
+            client = getattr(judge, "client", None)
+            close = getattr(client, "close", None)
+            if close:
+                result = close()
+                if asyncio.iscoroutine(result):
+                    await result
     logger.info("Application shutting down gracefully.")
 
 

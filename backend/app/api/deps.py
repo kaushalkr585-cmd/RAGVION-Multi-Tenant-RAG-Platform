@@ -74,7 +74,8 @@ def get_google_drive_client() -> GoogleDriveClient:
 @lru_cache(maxsize=1)
 def get_reranker() -> CrossEncoderReranker:
     """Return shared CrossEncoder reranker."""
-    return CrossEncoderReranker()
+    settings = get_settings()
+    return CrossEncoderReranker(force_fallback=settings.RERANKER_FORCE_FALLBACK)
 
 
 def get_hybrid_retriever(
@@ -191,4 +192,24 @@ def get_rag_evaluator(
         retriever=retriever,
         metrics_evaluator=metrics,
     )
+
+
+def build_rag_evaluator() -> RAGEvaluator:
+    """Build the shared evaluator outside FastAPI dependency injection (worker entrypoint)."""
+    retriever = get_hybrid_retriever(
+        get_vector_store(), get_embedding_provider(), get_bm25_index(), get_reranker()
+    )
+    llm = get_llm_client()
+    orchestrator = get_rag_workflow(
+        retriever,
+        llm,
+        QueryTransformer(llm_client=llm),
+        get_conversation_memory(),
+        get_input_guardrail(),
+        get_relevance_gate(),
+        get_output_guardrail(),
+        get_observability_service(),
+        get_query_router(),
+    )
+    return get_rag_evaluator(orchestrator, retriever, get_metrics_evaluator())
 

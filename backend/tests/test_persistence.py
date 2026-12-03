@@ -1,8 +1,12 @@
 """Persistence & Full Lifecycle Verification Tests (Workspaces, Docs, Chats, Eval)."""
 
 import io
-import time
+import asyncio
 from fastapi.testclient import TestClient
+
+from app.api.deps import get_rag_evaluator
+from app.api.v1.evaluation import _execute_evaluation_run
+from app.worker import claim_next_run
 
 
 def test_workspace_document_lifecycle_retry_and_delete(client: TestClient) -> None:
@@ -103,12 +107,11 @@ def test_custom_evaluation_dataset_and_run_history_persistence(client: TestClien
     )
     assert bench_res.status_code == 202
     bench_id = bench_res.json()["benchmark_id"]
-    final_run = bench_res.json()
-    for _ in range(200):
-        final_run = client.get(f"/api/v1/evaluation/runs/{bench_id}").json()
-        if final_run["status"] in {"completed", "partially_completed", "failed"}:
-            break
-        time.sleep(0.025)
+    claimed = claim_next_run("persistence-test-worker")
+    assert claimed is not None and claimed[0] == bench_id
+    test_evaluator = client.app.dependency_overrides[get_rag_evaluator]()
+    asyncio.run(_execute_evaluation_run(*claimed, test_evaluator, "persistence-test-worker"))
+    final_run = client.get(f"/api/v1/evaluation/runs/{bench_id}").json()
     assert final_run["status"] == "completed"
 
     # Verify run history persisted

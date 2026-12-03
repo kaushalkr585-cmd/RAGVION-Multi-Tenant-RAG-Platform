@@ -12,15 +12,20 @@ Verifies:
 
 import pytest
 import asyncio
-import time
+from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from app.core.errors import LLMInferenceError
 from app.evaluation.dataset import get_golden_samples
 from app.evaluation.metrics import RAGMetricsEvaluator
 from app.evaluation.evaluator import RAGEvaluator
+from app.api.v1.evaluation import _execute_evaluation_run
+from app.worker import claim_next_run, recover_stale_runs
+from app.db.database import SessionLocal
+from app.db.models import EvaluationRunRecord, User
 import app.evaluation.evaluator as evaluator_module
 from app.retrieval.hybrid import HybridRetriever
 from app.api.deps import get_rag_evaluator
@@ -583,9 +588,8 @@ def test_automated_benchmark_endpoint(test_client: TestClient) -> None:
         def evaluate_semantic_similarity(self, **_):
             return MetricScore(metric_name="semantic_similarity", score=0.8, passed=True)
 
-    test_client.app.dependency_overrides[get_rag_evaluator] = lambda: RAGEvaluator(
-        FakeOrchestrator(), retriever=None, metrics_evaluator=FakeMetrics()
-    )
+    test_evaluator = RAGEvaluator(FakeOrchestrator(), retriever=None, metrics_evaluator=FakeMetrics())
+    test_client.app.dependency_overrides[get_rag_evaluator] = lambda: test_evaluator
 
     benchmark_payload = {
         "strategies": ["dense", "bm25", "hybrid"],
@@ -601,14 +605,50 @@ def test_automated_benchmark_endpoint(test_client: TestClient) -> None:
     queued = resp.json()
     run_id = queued["benchmark_id"]
     assert run_id.startswith("bench-")
-    report = queued
-    for _ in range(200):
-        report = test_client.get(f"/api/v1/evaluation/runs/{run_id}").json()
-        if report["status"] in {"completed", "partially_completed", "failed", "cancelled"}:
-            break
-        time.sleep(0.025)
+    assert queued["status"] == "queued"
+    duplicate = test_client.post("/api/v1/evaluation/benchmark", json=benchmark_payload)
+    assert duplicate.status_code == 409
+    claimed = claim_next_run("test-worker")
+    assert claimed is not None and claimed[0] == run_id
+    asyncio.run(_execute_evaluation_run(*claimed, test_evaluator, "test-worker"))
+    report = test_client.get(f"/api/v1/evaluation/runs/{run_id}").json()
     assert report["status"] == "completed"
     assert len(report["strategy_summaries"]) == 3
     assert "summary_markdown_table" in report
     assert report["recommended_strategy"] in ["dense", "bm25", "hybrid"]
     assert len(report["detailed_results"]) == 3
+
+
+def test_worker_recovers_stale_run_and_preserves_completed_cases(test_client: TestClient) -> None:
+    now = datetime.now(timezone.utc)
+    run_id = f"bench-{uuid4().hex}"
+    with SessionLocal() as db:
+        owner = db.query(User).first()
+        assert owner is not None
+        db.add(EvaluationRunRecord(
+            id=run_id,
+            owner_id=owner.id,
+            configuration_json={"workspace_id": None, "total_samples": 2},
+            metrics_json={
+                "detailed_results": [{"sample_id": "saved-case"}],
+                "case_statuses": {"dense:unfinished": {"status": "running"}},
+                "progress": {"total": 2, "completed": 1, "running": 1, "pending": 0},
+            },
+            status="running",
+            worker_id="crashed-worker",
+            heartbeat_at=now - timedelta(minutes=2),
+        ))
+        db.commit()
+
+    assert recover_stale_runs(now) == 1
+    with SessionLocal() as db:
+        recovered = db.get(EvaluationRunRecord, run_id)
+        assert recovered is not None
+        assert recovered.status == "queued"
+        assert recovered.metrics_json["detailed_results"] == [{"sample_id": "saved-case"}]
+        assert recovered.metrics_json["case_statuses"]["dense:unfinished"]["status"] == "pending"
+
+    first_claim = claim_next_run("recovery-worker")
+    assert first_claim is not None and first_claim[0] == run_id
+    second_claim = claim_next_run("duplicate-worker")
+    assert second_claim is None or second_claim[0] != run_id

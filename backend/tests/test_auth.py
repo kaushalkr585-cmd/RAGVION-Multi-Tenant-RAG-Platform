@@ -68,6 +68,14 @@ def test_register_login_verify_refresh_reset_and_logout(client: TestClient) -> N
     new_access = refresh.json()["access_token"]
     assert new_access
 
+    # A stale cookie must not override a newer refresh token held by the client.
+    anon.cookies.set("ragvion_refresh_token", login_data["refresh_token"])
+    refreshed_with_latest_body = anon.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh.json()["refresh_token"]},
+    )
+    assert refreshed_with_latest_body.status_code == 200
+
     # Old refresh token cannot be reused (test on fresh client without rotated cookie)
     fresh_anon = TestClient(client.app)
     reuse = fresh_anon.post("/api/v1/auth/refresh", json={"refresh_token": login_data["refresh_token"]})

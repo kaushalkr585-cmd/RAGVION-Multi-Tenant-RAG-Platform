@@ -3,13 +3,17 @@
 import asyncio
 from datetime import datetime, timezone
 import logging
+import math
+import statistics
+import time
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_metrics_evaluator, get_rag_evaluator
+from app.api.deps import get_metrics_evaluator
 from app.core.security import get_current_user
 from app.db.database import SessionLocal, get_db
 from app.db.models import EvaluationDatasetRecord, EvaluationRunRecord, User
@@ -93,24 +97,6 @@ class EvaluationHistoryStatsOut(BaseModel):
     running_runs: int
 
 
-_active_evaluation_tasks: Dict[str, asyncio.Task] = {}
-
-
-def recover_interrupted_evaluation_runs() -> None:
-    """Mark worker runs interrupted by process restart as resumable partials."""
-    with SessionLocal() as db:
-        rows = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.status.in_(["queued", "running"])).all()
-        for row in rows:
-            state = dict(row.metrics_json or {})
-            completed = state.get("detailed_results") or []
-            row.status = "partially_completed" if completed else "failed"
-            row.error_details = "Server restarted during evaluation. Completed cases are preserved; resume to continue."
-            state["progress"] = {**(state.get("progress") or {}), "stage": "Interrupted; resume available", "current_case": None}
-            row.metrics_json = state
-        if rows:
-            db.commit()
-
-
 def _run_report(row: EvaluationRunRecord) -> BenchmarkRunResponse:
     metrics = row.metrics_json or {}
     config = row.configuration_json or {}
@@ -136,14 +122,19 @@ async def _execute_evaluation_run(
     owner_id: str,
     workspace_id: Optional[str],
     evaluator: RAGEvaluator,
+    worker_id: Optional[str] = None,
 ) -> None:
-    """Execute a durable run in the background and persist each case independently."""
+    """Execute a claimed durable run and persist every case in its own transaction."""
+    execution_started = time.monotonic()
     try:
         with SessionLocal() as db:
             row = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.id == run_id).first()
             if not row:
                 return
+            dataset_id = row.dataset_id
             row.status = "running"
+            row.worker_id = worker_id
+            row.heartbeat_at = datetime.now(timezone.utc)
             state = dict(row.metrics_json or {})
             state["progress"] = {**(state.get("progress") or {}), "stage": "Initializing", "current_case": None}
             row.metrics_json = state
@@ -161,6 +152,8 @@ async def _execute_evaluation_run(
                 row = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.id == run_id).first()
                 if not row:
                     return
+                if row.status == "cancelled" and case_status != "cancelled":
+                    raise asyncio.CancelledError()
                 state = dict(row.metrics_json or {})
                 statuses = dict(state.get("case_statuses") or {})
                 now = datetime.now(timezone.utc).isoformat()
@@ -223,7 +216,19 @@ async def _execute_evaluation_run(
                     "stage": (statuses.get(active, {}).get("stage") if active else stage),
                 }
                 row.metrics_json = state
+                row.heartbeat_at = datetime.now(timezone.utc)
                 db.commit()
+                if case_status in {"completed", "failed"} or starting_attempt:
+                    logger.info(
+                        "Evaluation case state changed",
+                        extra={
+                            "evaluation_run_id": run_id,
+                            "case_id": case_key.split(":", 1)[1],
+                            "dataset_id": dataset_id,
+                            "worker_id": worker_id,
+                            "case_status": case_status,
+                        },
+                    )
 
         async def on_case_update(case_key: str, case_status: str, result: Optional[SampleEvaluationResult], error: Optional[str], stage: str) -> None:
             persist_case(case_key, case_status, result, error, stage)
@@ -243,9 +248,21 @@ async def _execute_evaluation_run(
                 state["detailed_results"] = [item.model_dump(mode="json") for item in report.detailed_results]
                 state["failed_cases"] = report.failed_cases
                 state["summary_markdown_table"] = report.summary_markdown_table
+                case_latencies = sorted(
+                    result.latency_ms for result in report.detailed_results if result.latency_ms >= 0
+                )
+                if case_latencies:
+                    state["performance"] = {
+                        "execution_duration_ms": round((time.monotonic() - execution_started) * 1000, 2),
+                        "average_case_latency_ms": round(sum(case_latencies) / len(case_latencies), 2),
+                        "median_case_latency_ms": round(statistics.median(case_latencies), 2),
+                        "p95_case_latency_ms": round(case_latencies[max(0, math.ceil(0.95 * len(case_latencies)) - 1)], 2),
+                        "completed_case_measurements": len(case_latencies),
+                    }
                 state["progress"] = {
                     **(state.get("progress") or {}),
                     **report.progress,
+                    "performance": state.get("performance", {}),
                     "stage": "Completed" if report.status == "completed" else "Partially completed",
                     "current_case": None,
                     "current_strategy": None,
@@ -256,16 +273,30 @@ async def _execute_evaluation_run(
                 row.summary_json = [item.model_dump(mode="json") for item in report.strategy_summaries]
                 row.recommended_strategy = report.recommended_strategy or None
                 row.status = report.status
+                row.worker_id = None
+                row.heartbeat_at = datetime.now(timezone.utc)
                 first_error = report.failed_cases[0].get("error") if report.failed_cases else None
                 row.error_details = None if report.status == "completed" else (
                     f"{len(report.failed_cases)} evaluation case(s) failed. {first_error or 'Completed cases are preserved.'} Resume to retry failed cases."
                 )
                 db.commit()
+                logger.info(
+                    "Evaluation run finished",
+                    extra={
+                        "evaluation_run_id": run_id,
+                        "dataset_id": dataset_id,
+                        "worker_id": worker_id,
+                        "run_status": row.status,
+                        "execution_duration_ms": round((time.monotonic() - execution_started) * 1000, 2),
+                    },
+                )
     except asyncio.CancelledError:
         with SessionLocal() as db:
             row = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.id == run_id).first()
             if row:
                 row.status = "cancelled"
+                row.worker_id = None
+                row.heartbeat_at = datetime.now(timezone.utc)
                 row.error_details = "Run cancelled. Completed cases were saved; resume to continue."
                 state = dict(row.metrics_json or {})
                 progress = dict(state.get("progress") or {})
@@ -280,10 +311,10 @@ async def _execute_evaluation_run(
             row = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.id == run_id).first()
             if row:
                 row.status = "partially_completed" if (row.metrics_json or {}).get("detailed_results") else "failed"
+                row.worker_id = None
+                row.heartbeat_at = datetime.now(timezone.utc)
                 row.error_details = "Evaluation worker failed. Completed cases were saved; resume to retry remaining cases."
                 db.commit()
-    finally:
-        _active_evaluation_tasks.pop(run_id, None)
 
 
 @router.get("/dataset", response_model=List[GoldenSample], summary="List built-in golden evaluation samples")
@@ -496,7 +527,6 @@ async def run_evaluation_benchmark(
     workspace_id: Optional[str] = Query(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-    evaluator: RAGEvaluator = Depends(get_rag_evaluator),
 ) -> BenchmarkRunResponse:
     custom_samples: Optional[List[GoldenSample]] = None
     if dataset_id:
@@ -539,11 +569,20 @@ async def run_evaluation_benchmark(
         status="queued",
     )
     db.add(run_row)
-    db.commit()
-    _active_evaluation_tasks[run_id] = asyncio.create_task(
-        _execute_evaluation_run(run_id, current_user.id, workspace_id, evaluator),
-        name=f"evaluation-{run_id}",
-    )
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        active = db.query(EvaluationRunRecord).filter(
+            EvaluationRunRecord.owner_id == current_user.id,
+            EvaluationRunRecord.status.in_(["queued", "running"]),
+        ).first()
+        if active:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Evaluation run {active.id} is already in progress.",
+            ) from exc
+        raise
     return _run_report(run_row)
 
 
@@ -574,18 +613,9 @@ async def cancel_evaluation_run(
     ).first()
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evaluation run not found.")
-    task = _active_evaluation_tasks.get(run_id)
-    if task and not task.done() and row.status == "queued":
-        task.cancel()
-        _active_evaluation_tasks.pop(run_id, None)
+    if row.status in {"queued", "running"}:
         row.status = "cancelled"
-        row.error_details = "Run cancelled before it started."
-        db.commit()
-    elif task and not task.done():
-        task.cancel()
-    elif row.status in {"queued", "running"}:
-        row.status = "cancelled"
-        row.error_details = "Run cancelled before it started."
+        row.error_details = "Run cancelled. Completed cases were saved."
         db.commit()
     db.refresh(row)
     return _run_report(row)
@@ -596,7 +626,6 @@ async def resume_evaluation_run(
     run_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-    evaluator: RAGEvaluator = Depends(get_rag_evaluator),
 ) -> BenchmarkRunResponse:
     row = db.query(EvaluationRunRecord).filter(
         EvaluationRunRecord.id == run_id,
@@ -604,21 +633,19 @@ async def resume_evaluation_run(
     ).first()
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evaluation run not found.")
-    if row.status in {"queued", "running"} or (run_id in _active_evaluation_tasks and not _active_evaluation_tasks[run_id].done()):
+    if row.status in {"queued", "running"}:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This evaluation run is already active.")
     configuration = dict(row.configuration_json or {})
     if not configuration.get("request") or not (row.metrics_json or {}).get("samples_snapshot"):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This run predates resumable case persistence and cannot be resumed.")
     row.status = "queued"
+    row.worker_id = None
+    row.heartbeat_at = None
     row.error_details = None
     state = dict(row.metrics_json or {})
     state["progress"] = {**(state.get("progress") or {}), "stage": "Queued to resume", "current_case": None}
     row.metrics_json = state
     db.commit()
-    _active_evaluation_tasks[run_id] = asyncio.create_task(
-        _execute_evaluation_run(run_id, current_user.id, configuration.get("workspace_id"), evaluator),
-        name=f"evaluation-{run_id}-resume",
-    )
     return _run_report(row)
 
 
