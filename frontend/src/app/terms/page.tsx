@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import { LegalPage, LegalSection } from "@/components/LegalPage";
 
 export const metadata: Metadata = {
@@ -17,7 +18,7 @@ export default function TermsOfServicePage() {
       </LegalSection>
 
       <LegalSection title="Your content and permissions">
-        <p>You retain your rights to the documents, prompts, and other content you submit. You must have the rights and permissions needed to submit that content and to authorize Ragvion to process it for the features you request. You authorize Ragvion to store, index, retrieve, and process your content as described in the <a href="/privacy">Privacy Policy</a>.</p>
+        <p>You retain your rights to the documents, prompts, and other content you submit. You must have the rights and permissions needed to submit that content and to authorize Ragvion to process it for the features you request. You authorize Ragvion to store, index, retrieve, and process your content as described in the <Link href="/privacy">Privacy Policy</Link>.</p>
         <p>When connecting Google Drive, you authorize Ragvion to use read-only permissions that can cover files across your Drive to browse and import files you select or synchronize. You can disconnect the integration in Ragvion or revoke access through Google. Disconnecting stops future access but does not remove copies you previously imported; delete those from your Ragvion workspace.</p>
       </LegalSection>
 
