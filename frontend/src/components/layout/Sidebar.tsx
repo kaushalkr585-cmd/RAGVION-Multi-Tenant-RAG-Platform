@@ -583,9 +583,19 @@ export function Sidebar({
         className="shrink-0 border-t border-[var(--border-subtle)] p-2.5 relative"
       >
         {authStatus === "loading" ? (
-          <div className="flex items-center gap-2.5 px-2 py-2" aria-label="Restoring your session">
+          <div
+            className={`w-full min-w-0 flex items-center ${
+              isCollapsedView ? "justify-center p-1.5" : "gap-2.5 px-2 py-2"
+            }`}
+            aria-label="Restoring your session"
+          >
             <div className="w-8 h-8 rounded-full bg-[var(--surface-hover)] animate-pulse" />
-            <div className="space-y-1.5 flex-1"><div className="h-3 w-24 rounded bg-[var(--surface-hover)] animate-pulse" /><div className="h-2.5 w-32 rounded bg-[var(--surface-hover)] animate-pulse" /></div>
+            {!isCollapsedView && (
+              <div className="space-y-1.5 flex-1 min-w-0">
+                <div className="h-3 w-24 rounded bg-[var(--surface-hover)] animate-pulse" />
+                <div className="h-2.5 w-32 rounded bg-[var(--surface-hover)] animate-pulse" />
+              </div>
+            )}
           </div>
         ) : authStatus === "error" ? (
           <div className="px-2 py-2">
