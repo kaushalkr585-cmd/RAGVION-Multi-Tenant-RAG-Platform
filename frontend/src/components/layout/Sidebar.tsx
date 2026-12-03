@@ -18,6 +18,8 @@ import {
   Plus,
   Search,
   CircleDot,
+  FileText,
+  Shield,
   Settings,
   Trash2,
   X,
@@ -659,6 +661,31 @@ export function Sidebar({
               <Settings className="w-4 h-4 text-muted shrink-0" />
               <span>Settings</span>
             </button>
+
+            <Link
+              href="/privacy"
+              role="menuitem"
+              onClick={() => {
+                setProfileMenuOpen(false);
+                onCloseMobile();
+              }}
+              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer"
+            >
+              <Shield className="w-4 h-4 text-muted shrink-0" aria-hidden="true" />
+              <span>Privacy Policy</span>
+            </Link>
+            <Link
+              href="/terms"
+              role="menuitem"
+              onClick={() => {
+                setProfileMenuOpen(false);
+                onCloseMobile();
+              }}
+              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer"
+            >
+              <FileText className="w-4 h-4 text-muted shrink-0" aria-hidden="true" />
+              <span>Terms of Service</span>
+            </Link>
 
             <div className="border-t border-[var(--border-subtle)] my-1" />
 

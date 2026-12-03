@@ -17,9 +17,10 @@ from app.api.deps import get_bm25_index, get_vector_store
 from app.core.config import get_settings
 from app.core.security import clear_auth_cookies, get_current_user, record_audit_event
 from app.db.database import get_db
-from app.db.models import DriveIntegrationRecord, User, UserPreference, UserSession
+from app.db.models import DocumentRecord, DriveIntegrationRecord, User, UserPreference, UserSession
 from app.retrieval.sparse_bm25 import BM25Index
 from app.retrieval.vector_qdrant import QdrantVectorStore
+from app.services.document_ingestion import delete_stored_file
 from app.schemas.account import (
     DeleteAccountResponse,
     GoogleDriveConnectRequest,
@@ -438,6 +439,13 @@ async def delete_account(
     uid = current_user.id
     _cleanup_local_avatars(uid)
     await _destroy_cloudinary_avatar(uid, current_user.avatar_url)
+    stored_document_paths = [
+        path
+        for (path,) in db.query(DocumentRecord.storage_path)
+        .filter(DocumentRecord.owner_id == uid)
+        .all()
+        if path
+    ]
     vector_store.delete_by_user(uid)
     removed_bm25 = bm25_index.delete_by_user(uid)
 
@@ -451,6 +459,8 @@ async def delete_account(
     )
     db.delete(current_user)
     db.commit()
+    for storage_path in stored_document_paths:
+        delete_stored_file(storage_path)
     clear_auth_cookies(response)
 
     return DeleteAccountResponse(
