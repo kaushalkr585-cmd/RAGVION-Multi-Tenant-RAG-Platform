@@ -52,6 +52,7 @@ import {
   fetchObservabilityStats,
   fetchRecentTraces,
   getConversationMessages,
+  getConversation,
   editConversationMessage,
   getDocumentStatus,
   getDriveOAuthUrl,
@@ -102,6 +103,7 @@ import { RagvionLogo } from "@/components/shared/RagvionLogo";
 interface RagvionHomePageProps {
   initialGreeting: DynamicGreeting;
   initialGreetingSessionKey: string;
+  initialConversationId?: string | null;
 }
 
 type AuthInitializationState = "loading" | "authenticated" | "unauthenticated" | "error";
@@ -144,7 +146,7 @@ function persistDocumentSelection(docs: ManagedDocument[], userId: string, works
   } catch { /* Keep selection in memory when storage is unavailable. */ }
 }
 
-export default function RagvionHomePage({ initialGreeting, initialGreetingSessionKey }: RagvionHomePageProps) {
+export default function RagvionHomePage({ initialGreeting, initialGreetingSessionKey, initialConversationId = null }: RagvionHomePageProps) {
   const router = useRouter();
   const [bootstrapping, setBootstrapping] = useState(true);
   const [authStatus, setAuthStatus] = useState<AuthInitializationState>("loading");
@@ -202,7 +204,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
 
   // Single Unified Chat / Ask State
   const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
   const [activeSessionId, setActiveSessionId] = useState<string>("");
+  const conversationRouteLoadRef = useRef(0);
+  const loadedConversationIdsRef = useRef(new Set<string>());
   const [greetingSessionKey, setGreetingSessionKey] = useState(initialGreetingSessionKey);
   const [sessionSearch, setSessionSearch] = useState<string>("");
   const [isSearchingSessions, setIsSearchingSessions] = useState(false);
@@ -285,6 +291,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setDocuments([]);
     setDocumentsLoading(false);
     setSessions([]);
+    loadedConversationIdsRef.current.clear();
     setConversationsLoading(false);
     setActiveSessionId("");
   };
@@ -295,6 +302,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     if (!wsId || !userId) return;
     setDocuments([]);
     setSessions([]);
+    loadedConversationIdsRef.current.clear();
     setActiveSessionId("");
     setDocumentsLoading(true);
     setConversationsLoading(true);
@@ -443,6 +451,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setActiveWorkspaceId("");
     setDocuments([]);
     setSessions([]);
+    loadedConversationIdsRef.current.clear();
     setActiveSessionId("");
     setAuthStatus("loading");
     setAuthError(null);
@@ -807,52 +816,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setSelectedContext("");
     setActiveSessionId(convId);
     setActiveTab("ask");
+    if (!isGuest && initialConversationId !== convId) router.push(`/c/${encodeURIComponent(convId)}`);
     if (sessions.find((session) => session.id === convId)?.isUnread) {
       setSessions((prev) => prev.map((session) => session.id === convId ? { ...session, isUnread: false } : session));
       void updateConversationState(convId, { is_unread: false }).catch(() => {});
     }
-    if (isGuest || convId === streamingConvIdRef.current) return;
-    if (!isAuthenticated) return;
-    const requestedUserId = authUserIdRef.current;
-    const requestedWorkspaceId = activeWorkspaceIdRef.current;
-    const msgs = await getConversationMessages(convId).catch(() => []);
-    if (convId === streamingConvIdRef.current || requestedUserId !== authUserIdRef.current || requestedWorkspaceId !== activeWorkspaceIdRef.current) return;
-    setSessions((prev) =>
-      prev.map((s) =>
-        s.id === convId
-          ? {
-              ...s,
-              messages: msgs.map((m: any) => ({
-                id: m.id,
-                role: m.role,
-                content: m.content,
-                createdAt: m.created_at,
-                responseMeta:
-                  m.role === "assistant"
-                    ? {
-                        answer: m.content,
-                        conversation_id: m.conversation_id,
-                        sources: m.sources || [],
-                        citations: m.citations || [],
-                        guardrails: m.guardrails || null,
-                        model: "groq",
-                        conversation_mode: m.conversation_mode || "rag",
-                        source_types: m.source_types || [],
-                        retrieval_count: (m.sources || []).length,
-                        strategy_used: m.strategy_used || "hybrid",
-                        query_mode_used: m.query_mode_used || "rewrite",
-                        sub_queries: [],
-                        execution_trace: m.execution_trace || [],
-                        suggested_follow_ups: [],
-                        execution_time_ms: m.latency_ms || 0,
-                        trace_id: m.trace_id,
-                      }
-                    : undefined,
-              })),
-            }
-          : s
-      )
-    );
   };
 
   // New Chat cleanly returns Ask to the original hero landing state
@@ -862,7 +830,98 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setQuery("");
     setGreetingSessionKey(`draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
     setActiveTab("ask");
+    if (initialConversationId) router.push("/");
   };
+
+  useEffect(() => {
+    const routeRequest = ++conversationRouteLoadRef.current;
+    const isCurrentRouteRequest = () => routeRequest === conversationRouteLoadRef.current;
+
+    if (!initialConversationId) {
+      setActiveSessionId("");
+      setActiveTab("ask");
+      return;
+    }
+    if (bootstrapping || authStatus === "loading" || (isAuthenticated && conversationsLoading)) return;
+    if (!isAuthenticated) {
+      router.replace(`/auth?mode=login&next=${encodeURIComponent(`/c/${initialConversationId}`)}`);
+      return;
+    }
+
+    setActiveTab("ask");
+    setSelectedContext("");
+    setActiveSessionId(initialConversationId);
+    if (streamingConvIdRef.current === initialConversationId || loadedConversationIdsRef.current.has(initialConversationId)) return;
+
+    const requestedUserId = authUserIdRef.current;
+    void (async () => {
+      try {
+        let conversation = sessionsRef.current.find((session) => session.id === initialConversationId);
+        if (!conversation) {
+          const details = await getConversation(initialConversationId);
+          if (!isCurrentRouteRequest() || requestedUserId !== authUserIdRef.current) return;
+          conversation = {
+            id: details.id,
+            workspaceId: details.workspace_id,
+            title: details.title,
+            messages: [],
+            updatedAt: details.updated_at,
+            messageCount: details.message_count,
+            isPinned: Boolean(details.is_pinned),
+            isUnread: Boolean(details.is_unread),
+            isArchived: Boolean(details.is_archived),
+            pinnedAt: details.pinned_at || null,
+          };
+          setSessions((prev) => [conversation!, ...prev.filter((session) => session.id !== initialConversationId)]);
+        }
+
+        const messages = await getConversationMessages(initialConversationId);
+        if (!isCurrentRouteRequest() || requestedUserId !== authUserIdRef.current) return;
+        const hydratedMessages: ChatThreadItem[] = messages.map((message: any) => ({
+          id: message.id,
+          role: message.role,
+          content: message.content,
+          createdAt: message.created_at,
+          responseMeta: message.role === "assistant" ? {
+            answer: message.content,
+            conversation_id: message.conversation_id,
+            sources: message.sources || [],
+            citations: message.citations || [],
+            guardrails: message.guardrails || null,
+            model: "groq",
+            conversation_mode: message.conversation_mode || "rag",
+            source_types: message.source_types || [],
+            retrieval_count: (message.sources || []).length,
+            strategy_used: message.strategy_used || "hybrid",
+            query_mode_used: message.query_mode_used || "rewrite",
+            sub_queries: [],
+            execution_trace: message.execution_trace || [],
+            suggested_follow_ups: [],
+            execution_time_ms: message.latency_ms || 0,
+            trace_id: message.trace_id,
+          } : undefined,
+        }));
+        setSessions((prev) => prev.map((session) => session.id === initialConversationId
+          ? { ...session, messages: hydratedMessages }
+          : session));
+        loadedConversationIdsRef.current.add(initialConversationId);
+      } catch (error) {
+        if (!isCurrentRouteRequest() || requestedUserId !== authUserIdRef.current) return;
+        if (error instanceof ApiError && error.status === 401) {
+          router.replace(`/auth?mode=login&next=${encodeURIComponent(`/c/${initialConversationId}`)}`);
+          return;
+        }
+        setGlobalError(error instanceof ApiError && error.status === 404
+          ? "That conversation is unavailable or you don’t have access to it."
+          : error instanceof Error ? error.message : "Couldn’t load this conversation.");
+        router.replace("/");
+      }
+    })();
+
+    return () => {
+      if (routeRequest === conversationRouteLoadRef.current) conversationRouteLoadRef.current += 1;
+    };
+  }, [initialConversationId, bootstrapping, authStatus, isAuthenticated, conversationsLoading, router]);
 
   const handleAskAboutSelection = (text: string) => {
     setSelectedContext(text);
@@ -972,6 +1031,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
           : s));
         setActiveSessionId(created.id);
         streamingConvIdRef.current = created.id;
+        router.push(`/c/${encodeURIComponent(created.id)}`);
       }
 
       const onlyOneDoc = selectedFiles.length === 1 ? selectedFiles[0].id : undefined;
@@ -1485,6 +1545,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setDocuments([]);
     setDocumentsLoading(false);
     setSessions([]);
+    loadedConversationIdsRef.current.clear();
     setConversationsLoading(false);
     setActiveSessionId("");
     setActiveTab("ask");
@@ -1503,6 +1564,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setDocuments([]);
     setDocumentsLoading(false);
     setSessions([]);
+    loadedConversationIdsRef.current.clear();
     setConversationsLoading(false);
     router.replace("/auth?mode=login");
   };
@@ -1536,7 +1598,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         onDeleteSession={async (id) => {
           await deleteConversation(id);
           setSessions((prev) => prev.filter((s) => s.id !== id));
-          if (activeSessionId === id) setActiveSessionId("");
+          loadedConversationIdsRef.current.delete(id);
+          if (activeSessionId === id) {
+            setActiveSessionId("");
+            router.replace("/");
+          }
         }}
         onClearGuestSession={handleClearGuestSession}
         isGuest={isGuest}

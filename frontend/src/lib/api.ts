@@ -495,6 +495,11 @@ export async function createConversation(title: string, workspaceId?: string): P
   return parseJsonOrThrow(res, "Failed to create conversation");
 }
 
+export async function getConversation(conversationId: string): Promise<any> {
+  const res = await apiFetch(`/chat/conversations/${encodeURIComponent(conversationId)}`);
+  return parseJsonOrThrow(res, "Failed to load conversation");
+}
+
 export async function renameConversation(conversationId: string, title: string): Promise<any> {
   const res = await apiFetch(`/chat/conversations/${encodeURIComponent(conversationId)}`, {
     method: "PATCH",

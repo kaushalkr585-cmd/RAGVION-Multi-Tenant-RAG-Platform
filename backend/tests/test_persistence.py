@@ -61,6 +61,10 @@ def test_conversation_and_message_persistence(client: TestClient) -> None:
     conv_res = client.post("/api/v1/chat/conversations", json={"title": "Qdrant Deep Dive"})
     assert conv_res.status_code == 201
     conv_id = conv_res.json()["id"]
+    detail_res = client.get(f"/api/v1/chat/conversations/{conv_id}")
+    assert detail_res.status_code == 200
+    assert detail_res.json()["id"] == conv_id
+    assert detail_res.json()["message_count"] == 0
 
     # Send message to conversation
     chat_res = client.post(
@@ -68,15 +72,34 @@ def test_conversation_and_message_persistence(client: TestClient) -> None:
         json={"conversation_id": conv_id, "message": "How does Qdrant support multi-tenancy?", "top_k": 3},
     )
     assert chat_res.status_code == 200
+    assert chat_res.json()["conversation_id"] == conv_id
+
+    # Follow-up turns continue using the same persistent conversation ID.
+    for turn in range(5):
+        follow_up = client.post(
+            "/api/v1/chat/completions",
+            json={
+                "conversation_id": conv_id,
+                "message": f"Follow-up {turn + 1}: summarize the key point.",
+                "top_k": 3,
+            },
+        )
+        assert follow_up.status_code == 200
+        assert follow_up.json()["conversation_id"] == conv_id
+
+    second_conv = client.post("/api/v1/chat/conversations", json={"title": "A separate thread"})
+    assert second_conv.status_code == 201
+    assert second_conv.json()["id"] != conv_id
 
     # Verify messages persisted in DB
     msgs_res = client.get(f"/api/v1/chat/conversations/{conv_id}/messages")
     assert msgs_res.status_code == 200
     msgs = msgs_res.json()
-    assert len(msgs) == 2
+    assert len(msgs) == 12
     assert msgs[0]["role"] == "user"
     assert msgs[1]["role"] == "assistant"
     assert len(msgs[1]["sources"]) >= 1
+    assert client.get(f"/api/v1/chat/conversations/{conv_id}").json()["message_count"] == 12
 
     # Rename & list conversations
     ren = client.patch(f"/api/v1/chat/conversations/{conv_id}", json={"title": "Renamed Qdrant Thread"})

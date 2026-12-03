@@ -43,6 +43,7 @@ def test_cross_tenant_isolation_across_all_resources(client: TestClient) -> None
     assert search_b["results"] == []
 
     # Tenant B MUST NOT access Tenant A's conversation or trace
+    assert base.get(f"/api/v1/chat/conversations/{conv_a}", headers=headers_b).status_code == 404
     assert base.get(f"/api/v1/chat/conversations/{conv_a}/messages", headers=headers_b).status_code == 404
     assert base.get(f"/api/v1/observability/traces/{trace_a}", headers=headers_b).status_code == 404
     assert base.patch(f"/api/v1/workspaces/{ws_a}", json={"name": "Hijacked"}, headers=headers_b).status_code == 404

@@ -387,6 +387,59 @@ async def create_conversation(
     )
 
 
+@router.get(
+    "/conversations/{conversation_id}",
+    response_model=ConversationOut,
+    summary="Get an owned conversation",
+)
+async def get_conversation(
+    conversation_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ConversationOut:
+    conv = (
+        db.query(Conversation)
+        .filter(
+            Conversation.id == conversation_id,
+            Conversation.owner_id == current_user.id,
+            Conversation.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+
+    state = (
+        db.query(ConversationStateRecord)
+        .filter_by(conversation_id=conversation_id)
+        .first()
+    )
+    pin_order = (
+        db.query(ConversationPinOrderRecord)
+        .filter_by(conversation_id=conversation_id)
+        .first()
+    )
+    message_count = (
+        db.query(MessageRecord)
+        .filter(MessageRecord.conversation_id == conversation_id)
+        .count()
+    )
+    return ConversationOut(
+        id=conv.id,
+        workspace_id=conv.workspace_id,
+        title=conv.title,
+        message_count=message_count,
+        created_at=conv.created_at.isoformat(),
+        updated_at=conv.updated_at.isoformat(),
+        is_pinned=bool(state and state.is_pinned),
+        is_unread=bool(state and state.is_unread),
+        is_archived=bool(state and state.is_archived),
+        pinned_at=pin_order.pinned_at.isoformat()
+        if state and state.is_pinned and pin_order
+        else None,
+    )
+
+
 @router.patch(
     "/conversations/{conversation_id}",
     response_model=ConversationOut,
@@ -1126,6 +1179,15 @@ async def chat_stream(
                     conversation_context_used=route_decision.uses_conversation_context,
                     execution_trace=trace,
                 )
+                followup_started = time.perf_counter()
+                follow_ups = await workflow.memory.suggest_follow_ups(
+                    query=sanitized_query,
+                    answer=complete,
+                    context_chunks=[],
+                    llm_client=llm,
+                )
+                followup_ms = (time.perf_counter() - followup_started) * 1000.0
+                trace.append(f"latency:followups={followup_ms:.1f}ms")
                 workflow.memory.add_turn(conv_id, sanitized_query, complete)
                 workflow.memory.set_last_mode(conv_id, "general_chat")
 
@@ -1193,7 +1255,7 @@ async def chat_stream(
                         "query_mode": effective_query_mode,
                         "citations": [],
                         "guardrails": g_report.model_dump(),
-                        "suggested_follow_ups": [],
+                        "suggested_follow_ups": follow_ups,
                         "execution_trace": trace,
                         "experiment_id": assignment.experiment_id,
                         "variant_name": assignment.variant_name,
