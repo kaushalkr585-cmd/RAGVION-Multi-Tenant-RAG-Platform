@@ -26,11 +26,36 @@ def test_query_router_classifications() -> None:
             assert dec.mode == "general_chat", f"Expected general_chat for '{msg}', got {dec}"
             assert dec.skip_retrieval is True
 
-    # General knowledge queries with 0 user docs bypass vector DB cleanly when Groq is live
-    for msg in ["What is Python?", "What is an SVM?", "What is machine learning?"]:
+    # With no workspace documents, general, coding, math, and platform questions
+    # bypass retrieval and use the configured conversational model.
+    for msg in [
+        "What is Python?",
+        "Write a Python function that reverses a linked list.",
+        "What is 17 times 24?",
+        "What is machine learning?",
+        "How does Ragvion's hybrid retrieval pipeline work?",
+    ]:
         dec = router.classify(msg, has_user_documents=False, is_llm_live=True)
         assert dec.mode == "general_chat"
         assert dec.skip_retrieval is True
+
+    # A platform concept probes documents when available and allows general fallback.
+    platform_dec = router.classify(
+        "How does Ragvion's hybrid retrieval pipeline work?",
+        has_user_documents=True,
+        is_llm_live=True,
+    )
+    assert platform_dec.mode == "rag"
+    assert platform_dec.skip_retrieval is False
+    assert platform_dec.allow_general_fallback is True
+
+    offline_no_docs_dec = router.classify(
+        "How does Ragvion's hybrid retrieval pipeline work?",
+        has_user_documents=False,
+        is_llm_live=False,
+    )
+    assert offline_no_docs_dec.mode == "general_chat"
+    assert offline_no_docs_dec.skip_retrieval is True
 
     # Open general query when user DOES have uploaded docs probes docs with fallback allowed
     dec_probe = router.classify("What is Python?", has_user_documents=True, is_llm_live=True)
@@ -104,6 +129,41 @@ def test_greetings_never_trigger_vector_retrieval(client: TestClient) -> None:
             assert UNSUPPORTED_REFUSAL_MESSAGE not in g_body
 
         mock_search.assert_not_called()
+
+
+def test_platform_question_without_documents_streams_general_chat(client: TestClient) -> None:
+    """A Ragvion concept question in an empty workspace should stream general AI without retrieval."""
+    from tests.helpers import register_and_login
+
+    _, headers = register_and_login(client, name="Empty Workspace General Chat")
+    query = "How does Ragvion's hybrid retrieval pipeline work?"
+
+    with patch("app.retrieval.hybrid.HybridRetriever.search_with_metrics") as mock_search:
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json={"message": query, "strategy": "hybrid_rerank", "query_mode": "rewrite"},
+            headers=headers,
+        ) as response:
+            assert response.status_code == 200
+            body = "".join(response.iter_text())
+
+    assert "event: token" in body
+    assert '"conversation_mode": "general_chat"' in body
+    assert "No documents are currently uploaded" not in body
+    assert '"sources": []' in body
+    mock_search.assert_not_called()
+
+    completion = client.post(
+        "/api/v1/chat/completions",
+        json={"message": query},
+        headers=headers,
+    )
+    assert completion.status_code == 200
+    completion_data = completion.json()
+    assert completion_data["conversation_mode"] == "general_chat"
+    assert completion_data["sources"] == []
+    assert "No documents are currently uploaded" not in completion_data["answer"]
 
 
 @pytest.mark.asyncio

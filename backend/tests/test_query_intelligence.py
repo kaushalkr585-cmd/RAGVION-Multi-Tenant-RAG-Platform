@@ -191,6 +191,7 @@ async def test_langgraph_workflow_orchestration():
         "strategy": "hybrid",
         "query_mode": "rewrite",
         "top_k": 2,
+        "has_user_documents": True,
     }
 
     final_state = await workflow.ainvoke(input_state)

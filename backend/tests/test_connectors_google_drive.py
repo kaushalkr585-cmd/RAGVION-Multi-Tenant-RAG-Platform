@@ -126,7 +126,7 @@ def test_manual_import_and_query_flow(test_client: TestClient) -> None:
     assert any(s["filename"] == "astronomy.pdf" for s in chat_data["sources"])
     assert any(c["filename"] == "astronomy.pdf" for c in chat_data["citations"])
 
-    # Step 3: Multi-tenant verification (another user should NOT see this document)
+    # Step 3: Multi-tenant verification (another user gets general chat, never this document)
     diff_resp = test_client.post(
         "/api/v1/chat/completions",
         json=chat_payload,
@@ -135,7 +135,9 @@ def test_manual_import_and_query_flow(test_client: TestClient) -> None:
     assert diff_resp.status_code == 200
     diff_data = diff_resp.json()
     assert len(diff_data["sources"]) == 0
-    assert diff_data["guardrails"]["unsupported_question"] is True
+    assert diff_data["citations"] == []
+    assert diff_data["conversation_mode"] == "general_chat"
+    assert diff_data["guardrails"]["unsupported_question"] is False
 
 
 def test_batch_import_endpoint(test_client: TestClient) -> None:

@@ -347,7 +347,7 @@ def test_api_multi_tenant_isolation_and_citations(isolated_m5_client):
     assert len(alice_data["citations"]) >= 1
     assert alice_data["citations"][0]["filename"] == "astronomy.txt"
 
-    # Bob asks the exact same question -> isolated! Must get unsupported refusal and 0 sources
+    # Bob asks the exact same general question -> isolated general chat, with no Alice sources
     bob_chat = isolated_m5_client.post(
         "/api/v1/chat/completions",
         headers=bob_headers,
@@ -357,8 +357,10 @@ def test_api_multi_tenant_isolation_and_citations(isolated_m5_client):
     bob_data = bob_chat.json()
     assert bob_data["sources"] == []
     assert bob_data["citations"] == []
-    assert bob_data["guardrails"]["unsupported_question"] is True
-    assert UNSUPPORTED_REFUSAL_MESSAGE in bob_data["answer"]
+    assert bob_data["conversation_mode"] == "general_chat"
+    assert bob_data["guardrails"]["unsupported_question"] is False
+    assert bob_data["answer"]
+    assert UNSUPPORTED_REFUSAL_MESSAGE not in bob_data["answer"]
 
 
 def test_api_prompt_injection_blocked_in_langgraph(isolated_m5_client):

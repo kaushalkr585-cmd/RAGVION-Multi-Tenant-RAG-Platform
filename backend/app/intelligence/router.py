@@ -117,7 +117,7 @@ class RouteDecision:
 
 
 class QueryRouter:
-    """Classifies user messages between conversational general chat and RAG."""
+    """Route empty workspaces to chat and document-backed queries through RAG."""
 
     @staticmethod
     def infer_last_mode(
@@ -156,6 +156,9 @@ class QueryRouter:
     ) -> RouteDecision:
         """Route a query deterministically with 4-tier classification and confidence."""
         cleaned = (query or "").strip()
+        explicit_document_request = bool(_EXPLICIT_DOC_PATTERN.search(cleaned))
+        has_corpus_cue = bool(_RAGVION_CORPUS_PATTERN.search(cleaned))
+        has_doc_cues = explicit_document_request or has_corpus_cue
 
         # 1. Greetings, casual small talk & assistant identity NEVER trigger vector search
         if _GREETING_OR_CASUAL_PATTERN.match(cleaned) or _IDENTITY_PATTERN.search(cleaned):
@@ -169,8 +172,32 @@ class QueryRouter:
                 confidence=1.0,
             )
 
+        # With no available workspace documents, ordinary questions—including
+        # questions about Ragvion's public concepts—must not be forced through RAG.
+        # Preserve an honest missing-file response only for requests that explicitly
+        # require analysis of an uploaded/attached document.
+        if not has_user_documents:
+            if explicit_document_request:
+                return RouteDecision(
+                    mode="rag",
+                    reason="explicit_document_request_without_workspace_documents",
+                    skip_retrieval=False,
+                    explicit_doc_intent=True,
+                    allow_general_fallback=False,
+                    intent_category="document",
+                    confidence=1.0,
+                )
+            return RouteDecision(
+                mode="general_chat",
+                reason="no_workspace_documents",
+                skip_retrieval=True,
+                explicit_doc_intent=False,
+                allow_general_fallback=False,
+                intent_category="general",
+                confidence=1.0,
+            )
+
         # 2. Mixed queries (document claims compared with modern industry practices or general concepts)
-        has_doc_cues = bool(_EXPLICIT_DOC_PATTERN.search(cleaned) or _RAGVION_CORPUS_PATTERN.search(cleaned))
         if has_doc_cues and _MIXED_INTENT_PATTERN.search(cleaned):
             return RouteDecision(
                 mode="rag",
@@ -182,11 +209,11 @@ class QueryRouter:
                 confidence=0.95,
             )
 
-        # 3. Explicit document or Ragvion-corpus cues ALWAYS run RAG
-        if has_doc_cues:
+        # 3. Explicit references to user files stay strictly document-grounded.
+        if explicit_document_request:
             return RouteDecision(
                 mode="rag",
-                reason="explicit_document_or_corpus_intent",
+                reason="explicit_document_intent",
                 skip_retrieval=False,
                 explicit_doc_intent=True,
                 allow_general_fallback=False,
@@ -198,7 +225,7 @@ class QueryRouter:
         last_mode = self.infer_last_mode(history=history, cached_last_mode=cached_last_mode)
         has_followup_cue = bool(_ANAPHORIC_FOLLOWUP_PATTERN.search(cleaned))
 
-        if last_mode == "general_chat" and not has_doc_cues:
+        if last_mode == "general_chat" and not explicit_document_request:
             return RouteDecision(
                 mode="general_chat",
                 reason="general_chat_followup_continuity",
@@ -219,32 +246,22 @@ class QueryRouter:
                 confidence=0.95,
             )
 
-        # 5. Clear general knowledge / programming / conceptual query when user has NO uploaded docs
-        if _GENERAL_KNOWLEDGE_PATTERN.search(cleaned) and not has_doc_cues and not has_user_documents:
+        # Ragvion/platform concepts should probe workspace documents when present,
+        # then use the existing general-chat fallback if retrieval is irrelevant.
+        if has_corpus_cue:
             return RouteDecision(
-                mode="general_chat",
-                reason="general_knowledge_query",
-                skip_retrieval=True,
+                mode="rag",
+                reason="platform_concept_with_general_fallback",
+                skip_retrieval=False,
                 explicit_doc_intent=False,
-                allow_general_fallback=False,
-                intent_category="general",
-                confidence=0.95,
+                allow_general_fallback=True,
+                intent_category="document",
+                confidence=0.75,
             )
 
-        # 6. Open domain queries when live Groq is available:
-        #    - Zero user documents in workspace -> answer via Groq directly without error or document refusal
-        #    - User HAS uploaded documents -> probe user documents first, but permit graceful general fallback if irrelevant
+        # Open-domain queries with workspace documents probe the current workspace,
+        # and permit graceful general fallback if retrieval is irrelevant.
         if is_llm_live:
-            if not has_user_documents:
-                return RouteDecision(
-                    mode="general_chat",
-                    reason="general_query_no_user_docs",
-                    skip_retrieval=True,
-                    explicit_doc_intent=False,
-                    allow_general_fallback=False,
-                    intent_category="general",
-                    confidence=0.9,
-                )
             return RouteDecision(
                 mode="rag",
                 reason="domain_probe_with_general_fallback",
