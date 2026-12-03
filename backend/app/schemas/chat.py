@@ -14,6 +14,7 @@ QueryModeType = Literal[
     "direct", "rewrite", "decompose", "hyde", "step_back", "multi_query"
 ]
 ConversationModeType = Literal["general_chat", "rag"]
+SourceType = Literal["document", "general_knowledge", "conversation_context"]
 
 
 class ChatMessage(BaseModel):
@@ -23,6 +24,16 @@ class ChatMessage(BaseModel):
         ..., description="Speaker role"
     )
     content: str = Field(..., min_length=1, description="Text message content")
+
+
+class GenerationConfig(BaseModel):
+    """Settings needed to reproduce a prior generation request."""
+
+    document_id: Optional[str] = None
+    selected_context: Optional[str] = None
+    top_k: int = Field(default=4, ge=1, le=20)
+    strategy: Optional[RetrievalStrategyType] = None
+    query_mode: Optional[QueryModeType] = None
 
 
 class ChatRequest(BaseModel):
@@ -139,6 +150,10 @@ class ChatResponse(BaseModel):
         default="rag",
         description="Selected routing mode: 'general_chat' (direct Groq) or 'rag' (document-grounded)",
     )
+    source_types: List[SourceType] = Field(
+        default_factory=list,
+        description="Actual sources used by generation; document and general knowledge may both be present for a hybrid answer.",
+    )
     retrieval_count: int = Field(
         ..., ge=0, description="Total chunks retrieved and considered"
     )
@@ -222,7 +237,9 @@ class MessageOut(BaseModel):
     strategy_used: Optional[str] = None
     query_mode_used: Optional[str] = None
     conversation_mode: Optional[ConversationModeType] = None
+    source_types: List[SourceType] = Field(default_factory=list)
     tokens_used: Optional[int] = None
     latency_ms: Optional[float] = None
     trace_id: Optional[str] = None
+    generation_config: Optional[GenerationConfig] = None
     created_at: str

@@ -42,6 +42,7 @@ from app.guardrails.relevance import (
     is_document_overview_query,
 )
 from app.intelligence.graph import RAGWorkflowOrchestrator
+from app.intelligence.provenance import resolve_source_types
 from app.intelligence.query_transform import QueryTransformer
 from app.schemas.chat import (
     ChatMessage,
@@ -189,7 +190,9 @@ def _persist_chat_exchange(
     trace_id: Optional[str],
     variant_name: Optional[str] = None,
     conversation_mode: str = "rag",
+    source_types: Optional[List[str]] = None,
     replace_message_id: Optional[str] = None,
+    generation_config: Optional[Dict[str, Any]] = None,
 ) -> None:
     prompt_toks = max(1, len(user_message) // 4)
     comp_toks = max(1, len(assistant_message) // 4)
@@ -197,6 +200,9 @@ def _persist_chat_exchange(
     g_payload["execution_trace"] = execution_trace
     g_payload["query_mode_used"] = query_mode_used
     g_payload["conversation_mode"] = conversation_mode
+    g_payload["source_types"] = source_types or []
+    if generation_config is not None:
+        g_payload["generation_config"] = generation_config
     exchange_time = datetime.now(timezone.utc)
 
     if replace_message_id:
@@ -213,6 +219,19 @@ def _persist_chat_exchange(
         if not user_row:
             raise HTTPException(status_code=404, detail="Edited message not found.")
         user_row.content = user_message
+        ordered_rows = (
+            db.query(MessageRecord)
+            .filter(MessageRecord.conversation_id == conv.id)
+            .order_by(MessageRecord.created_at.asc(), MessageRecord.id.asc())
+            .all()
+        )
+        user_index = next(
+            (index for index, row in enumerate(ordered_rows) if row.id == user_row.id),
+            None,
+        )
+        if user_index is not None:
+            for later_row in ordered_rows[user_index + 1 :]:
+                db.delete(later_row)
     else:
         db.add(
             MessageRecord(
@@ -602,7 +621,7 @@ async def get_conversation_messages(
             guardrails={
                 k: v
                 for k, v in (r.guardrails_json or {}).items()
-                if k not in ("execution_trace", "query_mode_used", "conversation_mode")
+                if k not in ("execution_trace", "query_mode_used", "conversation_mode", "source_types", "generation_config")
             }
             if r.guardrails_json
             else None,
@@ -610,11 +629,14 @@ async def get_conversation_messages(
             strategy_used=r.strategy_used,
             query_mode_used=(r.guardrails_json or {}).get("query_mode_used"),
             conversation_mode=(r.guardrails_json or {}).get("conversation_mode"),
+            source_types=(r.guardrails_json or {}).get("source_types")
+            or (["general_knowledge"] if (r.guardrails_json or {}).get("conversation_mode") == "general_chat" else []),
             tokens_used=(r.prompt_tokens + r.completion_tokens)
             if (r.prompt_tokens or r.completion_tokens)
             else None,
             latency_ms=r.latency_ms,
             trace_id=r.trace_id,
+            generation_config=(r.guardrails_json or {}).get("generation_config"),
             created_at=r.created_at.isoformat(),
         )
         for r in rows
@@ -676,6 +698,13 @@ async def chat_completions(
     effective_query_mode = request.query_mode or assignment.config.query_mode
     effective_top_k = request.top_k or assignment.config.top_k
     effective_threshold = request.score_threshold
+    generation_config = {
+        "document_id": request.document_id,
+        "selected_context": request.selected_context,
+        "top_k": effective_top_k,
+        "strategy": effective_strategy,
+        "query_mode": effective_query_mode,
+    }
 
     try:
         has_user_docs = _user_has_documents(
@@ -735,6 +764,13 @@ async def chat_completions(
 
         sources = final_state.get("retrieved_chunks", [])
         citations = final_state.get("citations", [])
+        source_types = resolve_source_types(
+            conversation_mode=conv_mode,
+            answer=final_state["answer"],
+            retrieved_sources=sources,
+            conversation_context_used=bool(history),
+            execution_trace=final_state.get("execution_trace", []),
+        )
         logger.info(
             f"[llm-route] endpoint=completions mode={conv_mode} retrieval_triggered={not final_state.get('skip_retrieval', False)} "
             f"retrieved_chunks={len(sources)} llm_provider=groq llm_model={workflow.llm.model} total_ms={duration_ms:.1f}"
@@ -753,7 +789,9 @@ async def chat_completions(
             latency_ms=duration_ms,
             trace_id=trace_id,
             conversation_mode=conv_mode,
+            source_types=source_types,
             replace_message_id=request.replace_message_id,
+            generation_config=generation_config,
         )
 
         return ChatResponse(
@@ -764,6 +802,7 @@ async def chat_completions(
             guardrails=guardrail_report,
             model=workflow.llm.model,
             conversation_mode=conv_mode,  # type: ignore[arg-type]
+            source_types=source_types,
             retrieval_count=len(sources),
             strategy_used=effective_strategy,
             query_mode_used=effective_query_mode,
@@ -852,6 +891,13 @@ async def chat_stream(
     )
     effective_top_k = request.top_k or assignment.config.top_k
     effective_threshold = request.score_threshold
+    generation_config = {
+        "document_id": request.document_id,
+        "selected_context": request.selected_context,
+        "top_k": effective_top_k,
+        "strategy": effective_strategy,
+        "query_mode": effective_query_mode,
+    }
 
     async def event_generator() -> AsyncIterator[str]:
         trace_record = workflow.observability.create_trace(
@@ -946,6 +992,7 @@ async def chat_stream(
                                 dur,
                                 trace_id,
                                 replace_message_id=request.replace_message_id,
+                                generation_config=generation_config,
                             )
                     async for event in _emit_response_delivery(
                         [
@@ -1031,6 +1078,13 @@ async def chat_stream(
                     }
                 llm_ms = (time.perf_counter() - t_gen0) * 1000.0
                 complete = "".join(gen_parts)
+                source_types = resolve_source_types(
+                    conversation_mode="general_chat",
+                    answer=complete,
+                    retrieved_sources=[],
+                    conversation_context_used=bool(history),
+                    execution_trace=trace,
+                )
                 workflow.memory.add_turn(conv_id, sanitized_query, complete)
                 workflow.memory.set_last_mode(conv_id, "general_chat")
 
@@ -1073,7 +1127,9 @@ async def chat_stream(
                             dur,
                             trace_id,
                             conversation_mode="general_chat",
+                            source_types=source_types,
                             replace_message_id=request.replace_message_id,
+                            generation_config=generation_config,
                         )
                 logger.info(
                     f"[llm-route request_id={request_id}] mode=general_chat retrieval_triggered={not route_decision.skip_retrieval} "
@@ -1086,6 +1142,7 @@ async def chat_stream(
                         "request_id": request_id,
                         "model": llm.model,
                         "conversation_mode": "general_chat",
+                        "source_types": source_types,
                         "latency_ms": round(dur, 2),
                         "strategy": effective_strategy,
                         "query_mode": effective_query_mode,
@@ -1322,6 +1379,14 @@ async def chat_stream(
                     tenant_user_id=active_user_id,
                 )
                 dur = (time.perf_counter() - start_time) * 1000.0
+                gap_mode = "general_chat" if llm.is_live else "rag"
+                source_types = resolve_source_types(
+                    conversation_mode=gap_mode,
+                    answer=gap_answer,
+                    retrieved_sources=[],
+                    conversation_context_used=bool(history),
+                    execution_trace=trace,
+                )
                 experiment_mgr.record_impression(
                     experiment_id=assignment.experiment_id,
                     variant_name=assignment.variant_name,
@@ -1350,7 +1415,10 @@ async def chat_stream(
                             effective_query_mode,
                             dur,
                             trace_id,
+                            conversation_mode=gap_mode,
+                            source_types=source_types,
                             replace_message_id=request.replace_message_id,
+                            generation_config=generation_config,
                         )
                 logger.info(
                     f"[rag request_id={request_id}] conversational_gap user={active_user_id} "
@@ -1360,7 +1428,7 @@ async def chat_stream(
                 async for event in _emit_response_delivery(
                     [
                         f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': [], 'citations': []})}\n\n",
-                        f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'execution_trace': trace})}\n\n",
+                        f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'execution_trace': trace, 'conversation_mode': gap_mode, 'source_types': source_types})}\n\n",
                         "event: done\ndata: {}\n\n",
                     ],
                     sanitized_query,
@@ -1415,6 +1483,7 @@ async def chat_stream(
                             dur,
                             trace_id,
                             replace_message_id=request.replace_message_id,
+                            generation_config=generation_config,
                         )
                 async for event in _emit_response_delivery(
                     [
@@ -1550,6 +1619,13 @@ async def chat_stream(
 
             stage = "output_guard"
             complete_answer = "".join(full_answer_parts)
+            source_types = resolve_source_types(
+                conversation_mode="rag",
+                answer=complete_answer,
+                retrieved_sources=retrieved_chunks,
+                conversation_context_used=bool(history),
+                execution_trace=trace,
+            )
             with workflow.observability.span(
                 trace_id,
                 "Grounding Validation and Citation Extraction",
@@ -1631,7 +1707,9 @@ async def chat_stream(
                         duration_ms,
                         trace_id,
                         conversation_mode="rag",
+                        source_types=source_types,
                         replace_message_id=request.replace_message_id,
+                        generation_config=generation_config,
                     )
 
             logger.info(
@@ -1646,6 +1724,7 @@ async def chat_stream(
                     "request_id": request_id,
                     "model": llm.model,
                     "conversation_mode": "rag",
+                    "source_types": source_types,
                     "latency_ms": round(duration_ms, 2),
                     "strategy": effective_strategy,
                     "query_mode": effective_query_mode,

@@ -150,6 +150,7 @@ def test_platform_question_without_documents_streams_general_chat(client: TestCl
 
     assert "event: token" in body
     assert '"conversation_mode": "general_chat"' in body
+    assert '"source_types": ["general_knowledge"]' in body
     assert "No documents are currently uploaded" not in body
     assert '"sources": []' in body
     mock_search.assert_not_called()
@@ -162,6 +163,7 @@ def test_platform_question_without_documents_streams_general_chat(client: TestCl
     assert completion.status_code == 200
     completion_data = completion.json()
     assert completion_data["conversation_mode"] == "general_chat"
+    assert completion_data["source_types"] == ["general_knowledge", "conversation_context"]
     assert completion_data["sources"] == []
     assert "No documents are currently uploaded" not in completion_data["answer"]
 

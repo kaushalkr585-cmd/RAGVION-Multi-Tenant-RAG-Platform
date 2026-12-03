@@ -64,6 +64,13 @@ export const AssistantMessage = React.memo(
   const citations = meta?.citations || [];
   const followUps = meta?.suggested_follow_ups || [];
   const traceId = meta?.trace_id;
+  const sourceTypes = meta?.source_types || [];
+  const sourceLabels = {
+    document: "Uploaded documents",
+    general_knowledge: "General AI knowledge",
+    conversation_context: "Conversation context",
+  } as const;
+  const sourceLabel = sourceTypes.map((source) => sourceLabels[source]).join(" + ") || null;
 
   const formatDuration = (ms: number) => {
     if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
@@ -165,6 +172,11 @@ export const AssistantMessage = React.memo(
         <div className="flex items-center gap-2">
           <RagvionLogo showWordmark={false} size="xs" />
           <span className="font-sans font-semibold text-ink text-[13px] tracking-tight">Ragvion</span>
+          {sourceLabel && !isStreaming && (
+            <span className="font-sans text-[10px] text-muted" aria-label={`Answer source: ${sourceLabel}`}>
+              {sourceLabel}
+            </span>
+          )}
           {isStreaming && message.content && (
             <span
               className="inline-block w-1.5 h-1.5 rounded-full bg-ink/55"

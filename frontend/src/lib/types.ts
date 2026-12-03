@@ -140,6 +140,7 @@ export interface ChatResponse {
   guardrails?: GuardrailReport | null;
   model: string;
   conversation_mode?: "general_chat" | "rag";
+  source_types?: Array<"document" | "general_knowledge" | "conversation_context">;
   retrieval_count: number;
   strategy_used: string;
   query_mode_used: string;
