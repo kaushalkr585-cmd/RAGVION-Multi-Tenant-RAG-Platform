@@ -5,6 +5,7 @@ Reciprocal Rank Fusion (RRF), and Cross-Encoder neural reranking with configurab
 strategy dispatching and score threshold gating.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -29,6 +30,7 @@ from app.schemas.retrieval import (
 )
 
 logger = get_logger(__name__)
+_HYBRID_SEARCH_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ragvion-hybrid")
 
 
 def _deduplicate_chunks(chunks: List[RetrievedChunk]) -> List[RetrievedChunk]:
@@ -196,7 +198,33 @@ class HybridRetriever:
             total_candidates = len(results)
 
         elif strategy in ("hybrid", "hybrid_rerank"):
-            candidate_pool_size = max(top_k * 3, 15)
+            candidate_pool_size = max(top_k * 3, 12)
+
+            # Run BM25 lexical search concurrently while embedding + Qdrant vector search execute
+            def _run_bm25():
+                b_started_at = datetime.now(timezone.utc)
+                b_t0 = time.perf_counter()
+                b_status = "completed"
+                b_err: Optional[str] = None
+                b_res: List[RetrievedChunk] = []
+                try:
+                    b_res = self.bm25_index.search(
+                        query=query,
+                        top_k=candidate_pool_size,
+                        document_id=document_id,
+                        user_id=user_id,
+                        workspace_id=workspace_id,
+                    )
+                except Exception as exc:
+                    b_status = "failed"
+                    b_err = str(exc)
+                    raise
+                finally:
+                    b_dur = (time.perf_counter() - b_t0) * 1000.0
+                    b_ended_at = datetime.now(timezone.utc)
+                return b_res, b_dur, b_started_at, b_ended_at, b_status, b_err
+
+            bm25_future = _HYBRID_SEARCH_POOL.submit(_run_bm25)
 
             # Stage 1: Query Embedding + Dense Retrieval
             te = time.perf_counter()
@@ -214,17 +242,20 @@ class HybridRetriever:
                 )
             dense_latency_ms = (time.perf_counter() - t0) * 1000.0
 
-            # Stage 2: BM25 Sparse Retrieval
-            t1 = time.perf_counter()
-            with measured_stage("BM25 Retrieval", {"top_k": candidate_pool_size}):
-                bm25_candidates = self.bm25_index.search(
-                    query=query,
-                    top_k=candidate_pool_size,
-                    document_id=document_id,
-                    user_id=user_id,
-                    workspace_id=workspace_id,
+            # Join Stage 2: BM25 Sparse Retrieval
+            bm25_candidates, bm25_latency_ms, b_started_at, b_ended_at, b_status, b_err = (
+                bm25_future.result()
+            )
+            if stage_callback:
+                stage_callback(
+                    name="BM25 Retrieval",
+                    start_time=b_started_at,
+                    end_time=b_ended_at,
+                    duration_ms=bm25_latency_ms,
+                    metadata={"top_k": candidate_pool_size},
+                    status=b_status,
+                    status_message=b_err,
                 )
-            bm25_latency_ms = (time.perf_counter() - t1) * 1000.0
 
             # Stage 3: Reciprocal Rank Fusion (preserving underlying Qdrant cosine score)
             dense_score_by_id = {c.chunk_id: c.score for c in dense_candidates}

@@ -78,6 +78,7 @@ def get_reranker() -> CrossEncoderReranker:
     return CrossEncoderReranker(force_fallback=settings.RERANKER_FORCE_FALLBACK)
 
 
+@lru_cache(maxsize=8)
 def get_hybrid_retriever(
     vector_store: QdrantVectorStore = Depends(get_vector_store),
     embedder: FastEmbedBGEProvider = Depends(get_embedding_provider),
@@ -123,6 +124,7 @@ def get_output_guardrail() -> OutputGuardrail:
     return OutputGuardrail()
 
 
+@lru_cache(maxsize=4)
 def get_query_transformer(
     llm: GroqLLMClient = Depends(get_llm_client),
 ) -> QueryTransformer:
@@ -142,6 +144,7 @@ def get_observability_service() -> LangfuseObservabilityService:
     return LangfuseObservabilityService()
 
 
+@lru_cache(maxsize=8)
 def get_rag_workflow(
     retriever: HybridRetriever = Depends(get_hybrid_retriever),
     llm: GroqLLMClient = Depends(get_llm_client),
@@ -164,6 +167,29 @@ def get_rag_workflow(
         output_guard=output_guard,
         observability=observability,
         router=router,
+    )
+
+
+def warmup_rag_singletons() -> None:
+    """Initialize heavy workflow, Langfuse client, and LangGraph graph during startup."""
+    llm = get_llm_client()
+    obs = get_observability_service()
+    retriever = get_hybrid_retriever(
+        vector_store=get_vector_store(),
+        embedder=get_embedding_provider(),
+        bm25_index=get_bm25_index(),
+        reranker=get_reranker(),
+    )
+    get_rag_workflow(
+        retriever=retriever,
+        llm=llm,
+        transformer=get_query_transformer(llm=llm),
+        memory=get_conversation_memory(),
+        input_guard=get_input_guardrail(),
+        relevance_gate=get_relevance_gate(),
+        output_guard=get_output_guardrail(),
+        observability=obs,
+        router=get_query_router(),
     )
 
 

@@ -104,8 +104,8 @@ class Settings(BaseSettings):
         le=8192,
         description="Maximum number of completion tokens generated per query.",
     )
-    GROQ_MAX_CONCURRENT_REQUESTS: int = Field(default=1, ge=1, le=32)
-    GROQ_MIN_REQUEST_INTERVAL_SECONDS: float = Field(default=2.2, ge=0.0, le=60.0)
+    GROQ_MAX_CONCURRENT_REQUESTS: int = Field(default=4, ge=1, le=32)
+    GROQ_MIN_REQUEST_INTERVAL_SECONDS: float = Field(default=0.05, ge=0.0, le=60.0)
     GROQ_MAX_RETRIES: int = Field(default=4, ge=0, le=8)
     GROQ_MAX_RATE_LIMIT_RETRIES: int = Field(default=1, ge=0, le=3)
     GROQ_REQUEST_TIMEOUT_SECONDS: float = Field(default=30.0, ge=5.0, le=300.0)

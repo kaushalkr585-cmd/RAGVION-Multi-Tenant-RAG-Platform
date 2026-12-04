@@ -308,7 +308,16 @@ class Conversation(Base):
     """Persisted multi-turn conversation thread."""
 
     __tablename__ = "conversations"
-    __table_args__ = (Index("ix_conv_owner_updated", "owner_id", "updated_at"),)
+    __table_args__ = (
+        Index("ix_conv_owner_updated", "owner_id", "updated_at"),
+        Index(
+            "ix_conv_owner_ws_del_upd",
+            "owner_id",
+            "workspace_id",
+            "is_deleted",
+            "updated_at",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
     owner_id: Mapped[str] = mapped_column(
@@ -335,6 +344,9 @@ class ConversationStateRecord(Base):
     """User-visible sidebar state kept separately for backwards-compatible schema creation."""
 
     __tablename__ = "conversation_states"
+    __table_args__ = (
+        Index("ix_conv_state_arch_pin", "is_archived", "is_pinned", "conversation_id"),
+    )
 
     conversation_id: Mapped[str] = mapped_column(
         ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
@@ -364,7 +376,17 @@ class MessageRecord(Base):
     """Persisted user or assistant turn with genuine retrieved sources, citations & telemetry."""
 
     __tablename__ = "messages"
-    __table_args__ = (Index("ix_msg_conv_created", "conversation_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_msg_conv_created", "conversation_id", "created_at"),
+        Index("ix_msg_conv_created_id", "conversation_id", "created_at", "id"),
+        Index(
+            "ix_msg_conv_role_created_id",
+            "conversation_id",
+            "role",
+            "created_at",
+            "id",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
     conversation_id: Mapped[str] = mapped_column(

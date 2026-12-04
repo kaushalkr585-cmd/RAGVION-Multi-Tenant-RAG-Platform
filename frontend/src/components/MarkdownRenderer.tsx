@@ -9,6 +9,11 @@ import rehypeHighlight from "rehype-highlight";
 import { Copy, Check } from "@/components/icons";
 import { CitationItem } from "@/lib/types";
 
+const CITATION_PATTERN = /(?:【(?:Source\s+)?(\d+)】|\[(?:Source\s+)?(\d+)\])/g;
+const TABLE_HTML_TAG_PATTERN = /<\/?(?:ul|ol|li|br|strong|b|em|i|code|p)\b/i;
+const REMARK_PLUGINS = [remarkGfm, remarkMath];
+const REHYPE_PLUGINS = [rehypeKatex, rehypeHighlight];
+
 interface MarkdownRendererProps {
   content: string;
   isStreaming?: boolean;
@@ -478,37 +483,36 @@ function parseSafeCellHtml(
   return root.children;
 }
 
-export const MarkdownRenderer = React.memo(function MarkdownRenderer({
-  content,
-  isStreaming = false,
-  citations = [],
-  onCitationClick,
-  activeCitationIndex,
-  className = "",
-}: MarkdownRendererProps) {
-  const processedText = useMemo(
-    () => preprocessMarkdown(stabilizeStreamingMarkdown(content, isStreaming)),
-    [content, isStreaming]
-  );
-
-  const renderTextWithCitations = (textStr: string, keyPrefix = "txt"): React.ReactNode => {
-    const citationRegex = /(?:【(?:Source\s+)?(\d+)】|\[(?:Source\s+)?(\d+)\])/g;
-    if (!citationRegex.test(textStr)) {
+function createCitationTextRenderer(
+  citations: CitationItem[],
+  activeCitationIndex: number | null | undefined,
+  onCitationClick?: (citation: CitationItem) => void
+) {
+  const citByIndex = new Map<number, CitationItem>();
+  for (const c of citations) {
+    citByIndex.set(c.citation_index, c);
+  }
+  return function renderTextWithCitations(
+    textStr: string,
+    keyPrefix = "txt"
+  ): React.ReactNode {
+    CITATION_PATTERN.lastIndex = 0;
+    if (!CITATION_PATTERN.test(textStr)) {
       return textStr;
     }
 
     const elements: React.ReactNode[] = [];
     let lastIndex = 0;
-    citationRegex.lastIndex = 0;
+    CITATION_PATTERN.lastIndex = 0;
     let match: RegExpExecArray | null;
 
-    while ((match = citationRegex.exec(textStr)) !== null) {
+    while ((match = CITATION_PATTERN.exec(textStr)) !== null) {
       if (match.index > lastIndex) {
         elements.push(textStr.slice(lastIndex, match.index));
       }
 
       const citNum = Number(match[1] || match[2]);
-      const matchedCit = citations.find((c) => c.citation_index === citNum);
+      const matchedCit = citByIndex.get(citNum);
       const isActive = activeCitationIndex === citNum;
 
       elements.push(
@@ -531,7 +535,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
         </button>
       );
 
-      lastIndex = citationRegex.lastIndex;
+      lastIndex = CITATION_PATTERN.lastIndex;
     }
 
     if (lastIndex < textStr.length) {
@@ -540,106 +544,133 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
 
     return <React.Fragment key={keyPrefix}>{elements}</React.Fragment>;
   };
+}
+
+export const MarkdownRenderer = React.memo(function MarkdownRenderer({
+  content,
+  isStreaming = false,
+  citations = [],
+  onCitationClick,
+  activeCitationIndex,
+  className = "",
+}: MarkdownRendererProps) {
+  const processedText = useMemo(
+    () => preprocessMarkdown(stabilizeStreamingMarkdown(content, isStreaming)),
+    [content, isStreaming]
+  );
+
+  const renderTextWithCitations = useMemo(
+    () => createCitationTextRenderer(citations, activeCitationIndex, onCitationClick),
+    [citations, activeCitationIndex, onCitationClick]
+  );
 
   /**
    * Recursively traverse React children to activate inline citations (and safe table HTML when enabled).
    */
-  const transformChildren = (
-    children: React.ReactNode,
-    allowTableHtml = false,
-    depth = 0
-  ): React.ReactNode => {
-    return React.Children.map(children, (child, idx) => {
-      if (typeof child === "string") {
-        if (allowTableHtml && /<\/?(?:ul|ol|li|br|strong|b|em|i|code|p)\b/i.test(child)) {
-          return parseSafeCellHtml(child, renderTextWithCitations, `d${depth}-i${idx}`);
+  const transformChildren = useMemo(() => {
+    const walk = (
+      children: React.ReactNode,
+      allowTableHtml = false,
+      depth = 0
+    ): React.ReactNode => {
+      return React.Children.map(children, (child, idx) => {
+        if (typeof child === "string") {
+          if (allowTableHtml && TABLE_HTML_TAG_PATTERN.test(child)) {
+            return parseSafeCellHtml(child, renderTextWithCitations, `d${depth}-i${idx}`);
+          }
+          return renderTextWithCitations(child, `d${depth}-i${idx}`);
         }
-        return renderTextWithCitations(child, `d${depth}-i${idx}`);
-      }
 
-      if (React.isValidElement(child)) {
-        // Do not alter code, pre, or interactive link/button subtrees
-        if (child.type === "code" || child.type === "pre" || child.type === "button") {
-          return child;
+        if (React.isValidElement(child)) {
+          // Do not alter code, pre, or interactive link/button subtrees
+          if (child.type === "code" || child.type === "pre" || child.type === "button") {
+            return child;
+          }
+          const childProps = child.props as { children?: React.ReactNode };
+          if (childProps && childProps.children !== undefined) {
+            return React.cloneElement(child, {
+              ...childProps,
+              children: walk(childProps.children, allowTableHtml, depth + 1),
+            } as React.Attributes);
+          }
         }
-        const childProps = child.props as { children?: React.ReactNode };
-        if (childProps && childProps.children !== undefined) {
-          return React.cloneElement(child, {
-            ...childProps,
-            children: transformChildren(childProps.children, allowTableHtml, depth + 1),
-          } as React.Attributes);
-        }
-      }
 
-      return child;
-    });
-  };
+        return child;
+      });
+    };
+    return walk;
+  }, [renderTextWithCitations]);
+
+  const markdownComponents = useMemo<React.ComponentProps<typeof ReactMarkdown>["components"]>(
+    () => ({
+      pre: CodeBlockPre,
+      code: ({ className: codeClass, children, ...props }) => (
+        <code className={codeClass} {...props}>
+          {children}
+        </code>
+      ),
+      table: ({ children, ...props }) => (
+        <div className="ragvion-table-wrapper">
+          <table {...props}>{children}</table>
+        </div>
+      ),
+      th: ({ children, ...props }) => (
+        <th {...props}>{transformChildren(children, true)}</th>
+      ),
+      td: ({ children, ...props }) => (
+        <td {...props}>{transformChildren(children, true)}</td>
+      ),
+      p: ({ children }) => <p>{transformChildren(children)}</p>,
+      li: ({ children }) => <li>{transformChildren(children)}</li>,
+      a: ({ href, children, ...props }) => (
+        <a
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-ink font-medium underline underline-offset-2 hover:opacity-75 transition"
+          {...props}
+        >
+          {children}
+        </a>
+      ),
+      h1: ({ children }) => (
+        <h1 className="font-sans font-semibold text-[1.4rem] md:text-[1.5rem] tracking-[-0.015em] text-ink mt-6 mb-3 pb-2 border-b border-black/[0.07] dark:border-white/[0.08]">
+          {transformChildren(children)}
+        </h1>
+      ),
+      h2: ({ children }) => (
+        <h2 className="font-sans font-semibold text-[1.18rem] md:text-[1.25rem] tracking-[-0.01em] text-ink mt-6 mb-2.5">
+          {transformChildren(children)}
+        </h2>
+      ),
+      h3: ({ children }) => (
+        <h3 className="font-sans font-semibold text-[1.03rem] md:text-[1.08rem] tracking-[-0.008em] text-ink mt-4 mb-2">
+          {transformChildren(children)}
+        </h3>
+      ),
+      h4: ({ children }) => (
+        <h4 className="font-sans font-semibold text-[0.95rem] text-ink/90 mt-3.5 mb-1.5">
+          {transformChildren(children)}
+        </h4>
+      ),
+      blockquote: ({ children }) => (
+        <blockquote className="border-l-2 border-black/20 dark:border-white/25 pl-4 py-0.5 my-4 text-ink/80">
+          {transformChildren(children)}
+        </blockquote>
+      ),
+      hr: () => (
+        <hr className="my-6 border-0 border-t border-black/[0.08] dark:border-white/[0.08]" />
+      ),
+    }),
+    [transformChildren]
+  );
 
   return (
     <div className={`ragvion-prose font-sans ${className}`}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex, rehypeHighlight]}
-        components={{
-          pre: CodeBlockPre,
-          code: ({ className: codeClass, children, ...props }) => (
-            <code className={codeClass} {...props}>
-              {children}
-            </code>
-          ),
-          table: ({ children, ...props }) => (
-            <div className="ragvion-table-wrapper">
-              <table {...props}>{children}</table>
-            </div>
-          ),
-          th: ({ children, ...props }) => (
-            <th {...props}>{transformChildren(children, true)}</th>
-          ),
-          td: ({ children, ...props }) => (
-            <td {...props}>{transformChildren(children, true)}</td>
-          ),
-          p: ({ children }) => <p>{transformChildren(children)}</p>,
-          li: ({ children }) => <li>{transformChildren(children)}</li>,
-          a: ({ href, children, ...props }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-ink font-medium underline underline-offset-2 hover:opacity-75 transition"
-              {...props}
-            >
-              {children}
-            </a>
-          ),
-          h1: ({ children }) => (
-            <h1 className="font-sans font-semibold text-[1.4rem] md:text-[1.5rem] tracking-[-0.015em] text-ink mt-6 mb-3 pb-2 border-b border-black/[0.07] dark:border-white/[0.08]">
-              {transformChildren(children)}
-            </h1>
-          ),
-          h2: ({ children }) => (
-            <h2 className="font-sans font-semibold text-[1.18rem] md:text-[1.25rem] tracking-[-0.01em] text-ink mt-6 mb-2.5">
-              {transformChildren(children)}
-            </h2>
-          ),
-          h3: ({ children }) => (
-            <h3 className="font-sans font-semibold text-[1.03rem] md:text-[1.08rem] tracking-[-0.008em] text-ink mt-4 mb-2">
-              {transformChildren(children)}
-            </h3>
-          ),
-          h4: ({ children }) => (
-            <h4 className="font-sans font-semibold text-[0.95rem] text-ink/90 mt-3.5 mb-1.5">
-              {transformChildren(children)}
-            </h4>
-          ),
-          blockquote: ({ children }) => (
-            <blockquote className="border-l-2 border-black/20 dark:border-white/25 pl-4 py-0.5 my-4 text-ink/80">
-              {transformChildren(children)}
-            </blockquote>
-          ),
-          hr: () => (
-            <hr className="my-6 border-0 border-t border-black/[0.08] dark:border-white/[0.08]" />
-          ),
-        }}
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
+        components={markdownComponents}
       >
         {processedText}
       </ReactMarkdown>

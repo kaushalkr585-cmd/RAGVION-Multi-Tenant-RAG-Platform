@@ -19,7 +19,12 @@ class FastEmbedBGEProvider(BaseEmbeddingProvider):
         self._model_name = model_name or settings.EMBEDDING_MODEL_NAME
         self._dimension = settings.EMBEDDING_DIMENSION
         try:
-            self._model = TextEmbedding(model_name=self._model_name)
+            try:
+                self._model = TextEmbedding(
+                    model_name=self._model_name, local_files_only=True
+                )
+            except Exception:
+                self._model = TextEmbedding(model_name=self._model_name)
         except Exception as e:
             raise EmbeddingError(
                 f"Failed to initialize FastEmbed model '{self._model_name}': {str(e)}"

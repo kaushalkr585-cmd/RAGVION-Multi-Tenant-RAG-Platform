@@ -280,12 +280,12 @@ class ConversationMemoryManager:
         try:
             with SessionLocal() as db:
                 last_row = (
-                    db.query(MessageRecord)
+                    db.query(MessageRecord.guardrails_json)
                     .filter(
                         MessageRecord.conversation_id == conversation_id,
                         MessageRecord.role == "assistant",
                     )
-                    .order_by(MessageRecord.created_at.desc())
+                    .order_by(MessageRecord.created_at.desc(), MessageRecord.id.desc())
                     .first()
                 )
                 if last_row and isinstance(last_row.guardrails_json, dict):
@@ -304,17 +304,18 @@ class ConversationMemoryManager:
 
         try:
             with SessionLocal() as db:
+                max_messages = self.max_turns * 2
                 rows = (
-                    db.query(MessageRecord)
+                    db.query(MessageRecord.role, MessageRecord.content)
                     .filter(MessageRecord.conversation_id == conversation_id)
-                    .order_by(MessageRecord.created_at.asc())
+                    .order_by(MessageRecord.created_at.desc(), MessageRecord.id.desc())
+                    .limit(max_messages)
                     .all()
                 )
                 if rows:
-                    max_messages = self.max_turns * 2
                     msgs = [
                         ChatMessage(role=r.role, content=r.content)
-                        for r in rows[-max_messages:]
+                        for r in reversed(rows)
                     ]  # type: ignore[arg-type]
                     self._sessions[conversation_id] = msgs
                     return list(msgs)
@@ -366,7 +367,6 @@ class ConversationMemoryManager:
             "do not have enough relevant information" in low_ans
             or "i cannot process" in low_ans
             or len(answer.strip()) < 40
-            or not context_chunks
         ):
             return []
 
@@ -374,12 +374,17 @@ class ConversationMemoryManager:
         if not llm.is_live or llm._client is None:
             return []
 
-        context_snippet = " ".join([c.text[:120] for c in context_chunks[:2]])
+        context_snippet = (
+            " ".join([c.text[:120] for c in context_chunks[:2]])
+            if context_chunks
+            else "No document context; use only the user's question and the assistant's answer."
+        )
         prompt = (
-            "Given the user's question, the assistant's answer, and relevant document context, "
-            f"suggest up to {count} concise, highly relevant follow-up questions the user might genuinely want to ask next.\n"
-            "Only suggest questions if the topic invites further exploration; otherwise return an empty response.\n"
-            "Return ONLY the questions, one per line. Do not number them or use bullet points.\n\n"
+            "Given the user's question, the assistant's answer, and optional document context, "
+            f"suggest 2 or 3 short, distinct follow-up questions (maximum 12 words each). "
+            "Each question must directly continue the user's topic, add a useful next angle, "
+            "and avoid repeating something already answered. Never suggest uploading a file unless the user asked for document analysis.\n"
+            "Return ONLY the questions, one per line, without numbering or bullets.\n\n"
             f"User Question: {query}\n"
             f"Answer Summary: {answer[:300]}\n"
             f"Context: {context_snippet}\n\n"
@@ -396,12 +401,22 @@ class ConversationMemoryManager:
                     timeout=6.0,
                 )
             ).strip()
-            questions = [
-                q.strip().lstrip("-*123456789. ")
-                for q in raw.split("\n")
-                if q.strip() and "?" in q
-            ]
-            return questions[:count]
+            questions: List[str] = []
+            seen = set()
+            for line in raw.splitlines():
+                question = line.strip().lstrip("-*123456789. ").strip('"\' ')
+                normalized = re.sub(r"\W+", " ", question.lower()).strip()
+                if (
+                    question
+                    and "?" in question
+                    and len(question.split()) <= 12
+                    and normalized not in seen
+                ):
+                    questions.append(question)
+                    seen.add(normalized)
+                if len(questions) >= count:
+                    break
+            return questions
         except Exception as e:
             logger.debug(
                 f"Follow-up generation skipped or failed ({e}). Returning empty list."

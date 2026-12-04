@@ -42,6 +42,9 @@ def _build_engine():
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA temp_store=MEMORY")
             cursor.close()
 
         return engine
@@ -60,10 +63,23 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, futu
 
 
 def init_db() -> None:
-    """Create all tables if not already created and ensure default schema state."""
+    """Create all tables and missing composite indexes if not already created."""
+    from sqlalchemy import inspect as sa_inspect
     from app.db import models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+    inspector = sa_inspect(engine)
+    for table in Base.metadata.tables.values():
+        try:
+            existing_cols = {c["name"] for c in inspector.get_columns(table.name)}
+        except Exception:
+            continue
+        for idx in table.indexes:
+            if all(col.name in existing_cols for col in idx.columns):
+                try:
+                    idx.create(bind=engine, checkfirst=True)
+                except Exception:
+                    pass
 
 
 def get_db() -> Generator[Session, None, None]:

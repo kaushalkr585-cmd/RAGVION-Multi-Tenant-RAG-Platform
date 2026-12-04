@@ -121,7 +121,7 @@ def _user_has_documents(
             q = q.filter(DocumentRecord.id == document_id)
         elif workspace_id:
             q = q.filter(DocumentRecord.workspace_id == workspace_id)
-        return q.count() > 0
+        return q.with_entities(DocumentRecord.id).first() is not None
 
 
 def _diagnose_empty_retrieval(
@@ -280,8 +280,24 @@ def list_conversations(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> List[ConversationOut]:
+    msg_count_subq = (
+        db.query(
+            MessageRecord.conversation_id.label("conversation_id"),
+            func.count(MessageRecord.id).label("msg_count"),
+        )
+        .filter(MessageRecord.owner_id == current_user.id)
+        .group_by(MessageRecord.conversation_id)
+        .subquery()
+    )
     query = (
-        db.query(Conversation)
+        db.query(
+            Conversation,
+            func.coalesce(ConversationStateRecord.is_pinned, False).label("is_pinned"),
+            func.coalesce(ConversationStateRecord.is_unread, False).label("is_unread"),
+            func.coalesce(ConversationStateRecord.is_archived, False).label("is_archived"),
+            ConversationPinOrderRecord.pinned_at.label("pinned_at"),
+            func.coalesce(msg_count_subq.c.msg_count, 0).label("msg_count"),
+        )
         .outerjoin(
             ConversationStateRecord,
             ConversationStateRecord.conversation_id == Conversation.id,
@@ -289,6 +305,10 @@ def list_conversations(
         .outerjoin(
             ConversationPinOrderRecord,
             ConversationPinOrderRecord.conversation_id == Conversation.id,
+        )
+        .outerjoin(
+            msg_count_subq,
+            msg_count_subq.c.conversation_id == Conversation.id,
         )
         .filter(
             Conversation.owner_id == current_user.id,
@@ -300,7 +320,7 @@ def list_conversations(
         query = query.filter(Conversation.workspace_id == workspace_id)
     if search and search.strip():
         query = query.filter(Conversation.title.ilike(f"%{search.strip()}%"))
-    convs = (
+    rows = (
         query.order_by(
             func.coalesce(ConversationStateRecord.is_pinned, False).desc(),
             ConversationPinOrderRecord.pinned_at.desc().nullslast(),
@@ -310,56 +330,21 @@ def list_conversations(
         .limit(limit)
         .all()
     )
-    states = (
-        {
-            state.conversation_id: state
-            for state in db.query(ConversationStateRecord)
-            .filter(ConversationStateRecord.conversation_id.in_([c.id for c in convs]))
-            .all()
-        }
-        if convs
-        else {}
-    )
-    pin_orders = (
-        {
-            pin.conversation_id: pin
-            for pin in db.query(ConversationPinOrderRecord)
-            .filter(
-                ConversationPinOrderRecord.conversation_id.in_([c.id for c in convs])
-            )
-            .all()
-        }
-        if convs
-        else {}
-    )
-    message_counts = (
-        dict(
-            db.query(MessageRecord.conversation_id, func.count(MessageRecord.id))
-            .filter(MessageRecord.conversation_id.in_([c.id for c in convs]))
-            .group_by(MessageRecord.conversation_id)
-            .all()
-        )
-        if convs
-        else {}
-    )
 
     result: List[ConversationOut] = []
-    for c in convs:
-        msg_count = message_counts.get(c.id, 0)
+    for c, is_pinned, is_unread, is_archived, pinned_at, msg_count in rows:
         result.append(
             ConversationOut(
                 id=c.id,
                 workspace_id=c.workspace_id,
                 title=c.title,
-                message_count=msg_count,
+                message_count=int(msg_count or 0),
                 created_at=c.created_at.isoformat(),
                 updated_at=c.updated_at.isoformat(),
-                is_pinned=bool(getattr(states.get(c.id), "is_pinned", False)),
-                is_unread=bool(getattr(states.get(c.id), "is_unread", False)),
-                is_archived=bool(getattr(states.get(c.id), "is_archived", False)),
-                pinned_at=pin_orders[c.id].pinned_at.isoformat()
-                if c.id in pin_orders
-                else None,
+                is_pinned=bool(is_pinned),
+                is_unread=bool(is_unread),
+                is_archived=bool(is_archived),
+                pinned_at=pinned_at.isoformat() if pinned_at is not None else None,
             )
         )
     return result
@@ -1170,6 +1155,8 @@ async def chat_stream(
                 t_gen0 = time.perf_counter()
                 generation_timings: Dict[str, float] = {}
                 gen_parts: List[str] = []
+                gen_chars = 0
+                followup_task: Optional[asyncio.Task[List[str]]] = None
                 with workflow.observability.span(
                     trace_id,
                     "LLM Generation and Streaming",
@@ -1186,11 +1173,27 @@ async def chat_stream(
                     ):
                         if await http_request.is_disconnected():
                             generation_span.status = "cancelled"
+                            if followup_task and not followup_task.done():
+                                followup_task.cancel()
                             return
                         gen_parts.append(tok)
+                        gen_chars += len(tok)
                         yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
+                        if (
+                            followup_task is None
+                            and gen_chars >= 260
+                            and llm.is_live
+                        ):
+                            followup_task = asyncio.create_task(
+                                workflow.memory.suggest_follow_ups(
+                                    query=sanitized_query,
+                                    answer="".join(gen_parts)[:300],
+                                    context_chunks=[],
+                                    llm_client=llm,
+                                )
+                            )
                     generation_span.output_data = {
-                        "completion_characters": sum(len(part) for part in gen_parts)
+                        "completion_characters": gen_chars
                     }
                 llm_ms = (time.perf_counter() - t_gen0) * 1000.0
                 trace.append(
@@ -1207,12 +1210,28 @@ async def chat_stream(
                     execution_trace=trace,
                 )
                 followup_started = time.perf_counter()
-                follow_ups = await workflow.memory.suggest_follow_ups(
-                    query=sanitized_query,
-                    answer=complete,
-                    context_chunks=[],
-                    llm_client=llm,
-                )
+                follow_ups: List[str] = []
+                if followup_task is not None:
+                    try:
+                        follow_ups = await asyncio.wait_for(
+                            asyncio.shield(followup_task), timeout=0.5
+                        )
+                    except Exception:
+                        if not followup_task.done():
+                            followup_task.cancel()
+                elif len(complete.strip()) >= 40 and llm.is_live:
+                    try:
+                        follow_ups = await asyncio.wait_for(
+                            workflow.memory.suggest_follow_ups(
+                                query=sanitized_query,
+                                answer=complete,
+                                context_chunks=[],
+                                llm_client=llm,
+                            ),
+                            timeout=0.9,
+                        )
+                    except Exception:
+                        follow_ups = []
                 followup_ms = (time.perf_counter() - followup_started) * 1000.0
                 trace.append(f"latency:followups={followup_ms:.1f}ms")
                 workflow.memory.add_turn(conv_id, sanitized_query, complete)
@@ -1722,6 +1741,8 @@ async def chat_stream(
             t_llm0 = time.perf_counter()
             generation_timings: Dict[str, float] = {}
             full_answer_parts: List[str] = []
+            rag_chars = 0
+            rag_followup_task: Optional[asyncio.Task[List[str]]] = None
             with workflow.observability.span(
                 trace_id,
                 "LLM Generation and Streaming",
@@ -1739,16 +1760,30 @@ async def chat_stream(
                 ):
                     if await http_request.is_disconnected():
                         generation_span.status = "cancelled"
+                        if rag_followup_task and not rag_followup_task.done():
+                            rag_followup_task.cancel()
                         logger.info(
                             f"[rag request_id={request_id}] Client disconnected mid-stream"
                         )
                         return
                     full_answer_parts.append(token)
+                    rag_chars += len(token)
                     yield f"event: token\ndata: {json.dumps({'delta': token})}\n\n"
+                    if (
+                        rag_followup_task is None
+                        and rag_chars >= 260
+                        and llm.is_live
+                    ):
+                        rag_followup_task = asyncio.create_task(
+                            workflow.memory.suggest_follow_ups(
+                                query=sanitized_query,
+                                answer="".join(full_answer_parts)[:300],
+                                context_chunks=retrieved_chunks,
+                                llm_client=llm,
+                            )
+                        )
                 generation_span.output_data = {
-                    "completion_characters": sum(
-                        len(part) for part in full_answer_parts
-                    )
+                    "completion_characters": rag_chars
                 }
             llm_ms = (time.perf_counter() - t_llm0) * 1000.0
             trace.append(f"8.llm_generation_completed:{llm_ms:.1f}ms")
@@ -1804,12 +1839,31 @@ async def chat_stream(
                 tenant_user_id=active_user_id,
             )
 
-            follow_ups = await workflow.memory.suggest_follow_ups(
-                query=sanitized_query,
-                answer=complete_answer,
-                context_chunks=retrieved_chunks,
-                llm_client=llm,
-            )
+            follow_ups: List[str] = []
+            if is_refusal:
+                if rag_followup_task and not rag_followup_task.done():
+                    rag_followup_task.cancel()
+            elif rag_followup_task is not None:
+                try:
+                    follow_ups = await asyncio.wait_for(
+                        asyncio.shield(rag_followup_task), timeout=0.45
+                    )
+                except Exception:
+                    if not rag_followup_task.done():
+                        rag_followup_task.cancel()
+            elif len(complete_answer.strip()) >= 40 and llm.is_live:
+                try:
+                    follow_ups = await asyncio.wait_for(
+                        workflow.memory.suggest_follow_ups(
+                            query=sanitized_query,
+                            answer=complete_answer,
+                            context_chunks=retrieved_chunks,
+                            llm_client=llm,
+                        ),
+                        timeout=0.9,
+                    )
+                except Exception:
+                    follow_ups = []
             workflow.memory.add_turn(
                 conversation_id=conv_id,
                 user_message=sanitized_query,

@@ -6,7 +6,8 @@
     "dev": "node node_modules/next/dist/bin/next dev",
     "build": "node node_modules/next/dist/bin/next build",
     "start": "node node_modules/next/dist/bin/next start",
-    "lint": "node node_modules/eslint/bin/eslint.js src"
+    "lint": "node node_modules/eslint/bin/eslint.js src",
+    "test:stream": "node --test scripts/smooth-stream.test.mjs"
   },
   "dependencies": {
     "katex": "^0.19.1",

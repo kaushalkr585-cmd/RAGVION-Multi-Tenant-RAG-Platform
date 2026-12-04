@@ -6,7 +6,7 @@ and candidate passages using sentence-transformers CrossEncoder models.
 
 import math
 from threading import Lock
-from typing import List, Optional
+from typing import Any, List, Optional
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.reranking.base import BaseReranker
@@ -86,6 +86,25 @@ class CrossEncoderReranker(BaseReranker):
                         f"Failed to load CrossEncoder model '{self.model_name}': {str(e)}"
                     ) from e
 
+    def _predict_scores(self, pairs: List[List[str]]) -> Any:
+        """Run fast inference without tqdm overhead or autograd tracking."""
+        try:
+            import torch
+
+            with torch.inference_mode():
+                return self._model.predict(pairs, show_progress_bar=False, batch_size=32)
+        except Exception:
+            return self._model.predict(pairs, show_progress_bar=False)
+
+    def warmup(self) -> None:
+        """Load weights and run a 1-pair dummy pass so first user rerank has zero cold stall."""
+        self._ensure_loaded()
+        if not self._fallback_mode and self._model is not None:
+            try:
+                self._predict_scores([["warmup query", "warmup passage"]])
+            except Exception as exc:
+                logger.debug(f"CrossEncoder warmup dummy pass skipped: {exc}")
+
     def _heuristic_rerank_score(self, query: str, text: str) -> float:
         """Lightweight token overlap scoring for testing or offline environments."""
         q_tokens = set(query.lower().split())
@@ -143,7 +162,7 @@ class CrossEncoderReranker(BaseReranker):
 
         # Full neural CrossEncoder inference
         pairs = [[query, chunk.text] for chunk in chunks]
-        raw_scores = self._model.predict(pairs)
+        raw_scores = self._predict_scores(pairs)
 
         # Handle single float vs numpy array outputs
         if not hasattr(raw_scores, "__iter__"):

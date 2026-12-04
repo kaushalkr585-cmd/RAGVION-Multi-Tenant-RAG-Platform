@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useRef, useEffect, useMemo } from "react";
+import React, { useState, useRef, useEffect, useMemo, useCallback } from "react";
 import {
   X,
   PanelRight,
@@ -36,6 +36,8 @@ interface UnifiedAskViewProps {
   hasOlderMessages?: boolean;
   loadingOlderMessages?: boolean;
   onLoadOlderMessages?: () => Promise<void>;
+  getSavedScrollState?: (conversationId: string) => { scrollTop: number | null; isAtBottom: boolean } | null;
+  onSaveScrollState?: (conversationId: string, scrollTop: number | null, isAtBottom: boolean) => void;
   greetingSessionKey: string;
   initialGreeting: DynamicGreeting;
   documents: ManagedDocument[];
@@ -51,6 +53,7 @@ interface UnifiedAskViewProps {
   onEditMessage: (messageId: string, content: string) => Promise<void>;
   isLoading: boolean;
   streamingMessageId?: string | null;
+  streamingText?: string;
   onFeedback: (payload: { messageId: string; responseId: string; score: number; question: string; answer: string; reason?: string; comment?: string }) => Promise<void>;
   onOpenDocuments: () => void;
   onUploadLocalFiles: (files: FileList) => Promise<void>;
@@ -72,6 +75,8 @@ export function UnifiedAskView({
   hasOlderMessages = false,
   loadingOlderMessages = false,
   onLoadOlderMessages,
+  getSavedScrollState,
+  onSaveScrollState,
   greetingSessionKey,
   initialGreeting,
   documents,
@@ -87,6 +92,7 @@ export function UnifiedAskView({
   onEditMessage,
   isLoading,
   streamingMessageId = null,
+  streamingText = "",
   onFeedback,
   onOpenDocuments,
   onUploadLocalFiles,
@@ -124,6 +130,9 @@ export function UnifiedAskView({
   const lastScrollTopRef = useRef<number>(0);
   const isProgrammaticScrollRef = useRef<boolean>(false);
   const prevMsgCountRef = useRef<number>(0);
+  const activeMsgCountRef = useRef<number>(activeSession.messages.length);
+  activeMsgCountRef.current = activeSession.messages.length;
+  const pendingInitialScrollSessionRef = useRef<string | null>(activeSession.id || null);
 
   const selectedFiles = documents.filter((d) => d.selected && d.status === "completed");
   const isLanding = activeSession.messages.length === 0 && !isConversationLoading;
@@ -150,19 +159,61 @@ export function UnifiedAskView({
   }, [mounted, selectedFiles, promptSeed]);
 
   useEffect(() => {
+    pendingInitialScrollSessionRef.current = activeSession.id || null;
+    prevMsgCountRef.current = activeMsgCountRef.current;
     userScrolledUpRef.current = false;
     lastScrollTopRef.current = 0;
     setShowJumpToPresent(false);
   }, [activeSession.id]);
 
-  // Intelligently auto-scroll while streaming if user hasn't scrolled upward
+  // Intelligently position scroll on conversation open (restore saved offset or instant bottom)
+  // and auto-scroll while streaming if user hasn't scrolled upward.
   useEffect(() => {
     const container = messagesContainerRef.current;
     const msgCount = activeSession.messages.length;
+    if (!container) return;
+
+    if (pendingInitialScrollSessionRef.current === activeSession.id) {
+      if (isConversationLoading || msgCount === 0) return;
+      pendingInitialScrollSessionRef.current = null;
+      prevMsgCountRef.current = msgCount;
+
+      const saved = activeSession.id && activeSession.id !== "draft"
+        ? getSavedScrollState?.(activeSession.id)
+        : null;
+
+      if (saved && !saved.isAtBottom && saved.scrollTop !== null) {
+        userScrolledUpRef.current = true;
+        const targetTop = saved.scrollTop;
+        requestAnimationFrame(() => {
+          const el = messagesContainerRef.current;
+          if (!el) return;
+          isProgrammaticScrollRef.current = true;
+          el.scrollTop = targetTop;
+          lastScrollTopRef.current = el.scrollTop;
+          const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+          setShowJumpToPresent(dist > 80);
+          requestAnimationFrame(() => {
+            isProgrammaticScrollRef.current = false;
+          });
+        });
+      } else {
+        userScrolledUpRef.current = false;
+        setShowJumpToPresent(false);
+        isProgrammaticScrollRef.current = true;
+        container.scrollTop = container.scrollHeight;
+        lastScrollTopRef.current = container.scrollTop;
+        requestAnimationFrame(() => {
+          isProgrammaticScrollRef.current = false;
+        });
+      }
+      return;
+    }
+
     const isNewMessage = msgCount > prevMsgCountRef.current;
     prevMsgCountRef.current = msgCount;
 
-    if (!container || userScrolledUpRef.current) return;
+    if (userScrolledUpRef.current) return;
 
     isProgrammaticScrollRef.current = true;
     if (isNewMessage && !isLoading) {
@@ -175,7 +226,7 @@ export function UnifiedAskView({
     requestAnimationFrame(() => {
       isProgrammaticScrollRef.current = false;
     });
-  }, [activeSession.messages, isLoading]);
+  }, [activeSession.id, activeSession.messages, streamingText, isLoading, isConversationLoading, getSavedScrollState]);
 
   const handleContainerScroll = () => {
     const container = messagesContainerRef.current;
@@ -193,21 +244,48 @@ export function UnifiedAskView({
       }
     }
     lastScrollTopRef.current = scrollTop;
+    if (
+      !isProgrammaticScrollRef.current &&
+      pendingInitialScrollSessionRef.current !== activeSession.id &&
+      activeSession.id &&
+      activeSession.id !== "draft"
+    ) {
+      onSaveScrollState?.(activeSession.id, scrollTop, distanceFromBottom <= 60);
+    }
   };
 
   const handleLoadOlderMessages = async () => {
     const container = messagesContainerRef.current;
+    const convId = activeSession.id;
     const previousHeight = container?.scrollHeight || 0;
     const previousTop = container?.scrollTop || 0;
+    userScrolledUpRef.current = true;
     await onLoadOlderMessages?.();
     requestAnimationFrame(() => {
-      if (container) container.scrollTop = previousTop + container.scrollHeight - previousHeight;
+      const el = messagesContainerRef.current;
+      if (!el) return;
+      isProgrammaticScrollRef.current = true;
+      const targetTop = previousTop + (el.scrollHeight - previousHeight);
+      el.scrollTop = targetTop;
+      lastScrollTopRef.current = el.scrollTop;
+      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+      setShowJumpToPresent(dist > 80);
+      if (convId && convId !== "draft") {
+        onSaveScrollState?.(convId, el.scrollTop, dist <= 60);
+      }
+      requestAnimationFrame(() => {
+        isProgrammaticScrollRef.current = false;
+      });
     });
   };
 
   const jumpToPresent = () => {
     userScrolledUpRef.current = false;
     setShowJumpToPresent(false);
+    const container = messagesContainerRef.current;
+    if (container && activeSession.id && activeSession.id !== "draft") {
+      onSaveScrollState?.(activeSession.id, container.scrollHeight, true);
+    }
     messagesEndRef.current?.scrollIntoView({
       behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
         ? "auto"
@@ -216,24 +294,57 @@ export function UnifiedAskView({
     });
   };
 
-  const lastAssistantWithMeta = [...activeSession.messages]
-    .reverse()
-    .find((m) => m.role === "assistant" && m.responseMeta);
+  const lastAssistantWithMeta = useMemo(() => {
+    for (let i = activeSession.messages.length - 1; i >= 0; i -= 1) {
+      const m = activeSession.messages[i];
+      if (m.role === "assistant" && m.responseMeta) return m;
+    }
+    return undefined;
+  }, [activeSession.messages]);
 
   const activeMeta = lastAssistantWithMeta?.responseMeta;
   const activeCitation: CitationItem | null =
     selectedCitation || activeMeta?.citations?.[0] || null;
   const activeTrace = activeMeta?.execution_trace || [];
 
-  const handleCitationClick = (cit: CitationItem) => {
+  const handleCitationClick = useCallback((cit: CitationItem) => {
     setSelectedCitation(cit);
     setInspectorOpen(true);
-  };
+  }, []);
 
-  const handleUserSubmit = (override?: string) => {
-    userScrolledUpRef.current = false;
-    onSubmitQuery(override, selectedContext ? { selectedContext } : undefined);
-  };
+  const handleOpenSourcesPanel = useCallback(() => {
+    setInspectorOpen(true);
+  }, []);
+
+  const handleOpenTracePanel = useCallback(() => {
+    setInspectorOpen(true);
+    setTraceExpanded(true);
+  }, []);
+
+  const handleUserSubmit = useCallback(
+    (override?: string) => {
+      userScrolledUpRef.current = false;
+      onSubmitQuery(override, selectedContext ? { selectedContext } : undefined);
+    },
+    [onSubmitQuery, selectedContext]
+  );
+
+  const handleFollowUpClick = useCallback(
+    (fq: string) => {
+      handleUserSubmit(fq);
+    },
+    [handleUserSubmit]
+  );
+
+  const handleRegenerateClick = useCallback(
+    (userMessageId: string, prompt: string) => {
+      userScrolledUpRef.current = false;
+      setSelectedCitation(null);
+      setInspectorOpen(false);
+      onRetryPrompt(prompt, userMessageId);
+    },
+    [onRetryPrompt]
+  );
 
   const inspectorContent = (
     <div className="flex flex-col justify-between h-full gap-5 min-w-0">
@@ -481,6 +592,7 @@ export function UnifiedAskView({
             <div className="relative flex-1 min-h-0">
               <div
                 ref={messagesContainerRef}
+                data-thread-scroll="true"
                 onScroll={handleContainerScroll}
                 className="h-full overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-8 pt-5 pb-14 md:pb-8"
               >
@@ -504,61 +616,56 @@ export function UnifiedAskView({
                   </div>
                 )}
                 {activeSession.messages.map((msg, idx) => {
+                  const isCurrentStreaming = streamingMessageId
+                    ? msg.id === streamingMessageId
+                    : isLoading && idx === activeSession.messages.length - 1;
                   if (msg.role === "user") {
                     return (
-                      <UserMessage
-                        key={msg.id}
-                        id={msg.id}
-                        content={msg.content}
-                        selectedContext={msg.selectedContext}
-                        createdAt={msg.createdAt}
-                        isLoading={isLoading}
-                        onRetry={() => {
-                          userScrolledUpRef.current = false;
-                          setSelectedCitation(null);
-                          setInspectorOpen(false);
-                          onRetryPrompt(msg.content, msg.id);
-                        }}
-                        onEdit={async (messageId, content) => {
-                          setSelectedCitation(null);
-                          setInspectorOpen(false);
-                          await onEditMessage(messageId, content);
-                        }}
-                      />
+                      <div key={msg.id} className="ragvion-turn-item">
+                        <UserMessage
+                          id={msg.id}
+                          content={msg.content}
+                          selectedContext={msg.selectedContext}
+                          createdAt={msg.createdAt}
+                          isLoading={isLoading}
+                          onRetry={() => {
+                            userScrolledUpRef.current = false;
+                            setSelectedCitation(null);
+                            setInspectorOpen(false);
+                            onRetryPrompt(msg.content, msg.id);
+                          }}
+                          onEdit={async (messageId, content) => {
+                            setSelectedCitation(null);
+                            setInspectorOpen(false);
+                            await onEditMessage(messageId, content);
+                          }}
+                        />
+                      </div>
                     );
                   }
 
+                  const effectiveMsg =
+                    isCurrentStreaming && streamingText && msg.content !== streamingText
+                      ? { ...msg, content: streamingText }
+                      : msg;
+
                   return (
-                    <AssistantMessage
-                      key={msg.id}
-                      message={msg}
-                      isStreaming={
-                        streamingMessageId
-                          ? msg.id === streamingMessageId
-                          : isLoading && idx === activeSession.messages.length - 1
-                      }
-                      previousUserPrompt={activeSession.messages[idx - 1]?.content || ""}
-                      previousUserMessageId={activeSession.messages[idx - 1]?.id}
-                      onRegenerateResponse={(userMessageId, prompt) => {
-                        userScrolledUpRef.current = false;
-                        setSelectedCitation(null);
-                        setInspectorOpen(false);
-                        onRetryPrompt(prompt, userMessageId);
-                      }}
-                      onFeedback={onFeedback}
-                      onCitationClick={handleCitationClick}
-                      onOpenSources={() => setInspectorOpen(true)}
-                      onOpenTrace={() => {
-                        setInspectorOpen(true);
-                        setTraceExpanded(true);
-                      }}
-                      onFollowUpClick={(fq) => {
-                        userScrolledUpRef.current = false;
-                        handleUserSubmit(fq);
-                      }}
-                      activeCitationIndex={selectedCitation?.citation_index ?? null}
-                      isGuest={isGuest}
-                    />
+                    <div key={msg.id} className={isCurrentStreaming ? undefined : "ragvion-turn-item"}>
+                      <AssistantMessage
+                        message={effectiveMsg}
+                        isStreaming={isCurrentStreaming}
+                        previousUserPrompt={activeSession.messages[idx - 1]?.content || ""}
+                        previousUserMessageId={activeSession.messages[idx - 1]?.id}
+                        onRegenerateResponse={handleRegenerateClick}
+                        onFeedback={onFeedback}
+                        onCitationClick={handleCitationClick}
+                        onOpenSources={handleOpenSourcesPanel}
+                        onOpenTrace={handleOpenTracePanel}
+                        onFollowUpClick={handleFollowUpClick}
+                        activeCitationIndex={selectedCitation?.citation_index ?? null}
+                        isGuest={isGuest}
+                      />
+                    </div>
                   );
                 })}
                   <div ref={messagesEndRef} className="h-2" />

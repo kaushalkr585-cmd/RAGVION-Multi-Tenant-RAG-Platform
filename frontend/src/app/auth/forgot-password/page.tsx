@@ -31,7 +31,7 @@ export default function ForgotPasswordPage() {
   return (
     <AuthShell
       title="Reset your password"
-      subtitle="Enter your email address and we will issue a single-use password reset link."
+      subtitle="Enter your email address and I'll email you a single-use password reset link."
       footer={
         <Link href="/auth?mode=login" className="font-semibold text-ink underline underline-offset-4">
           Back to sign in

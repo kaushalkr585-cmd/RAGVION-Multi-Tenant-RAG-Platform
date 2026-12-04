@@ -70,6 +70,7 @@ from app.guardrails.relevance import (
 from app.ingestion.parsers import validate_file_content
 from app.ingestion.pipeline import IngestionPipeline
 from app.intelligence.query_transform import QueryTransformer
+from app.intelligence.memory import ConversationMemoryManager
 from app.intelligence.router import ConversationModeType, QueryRouter
 from app.retrieval.hybrid import HybridRetriever
 from app.retrieval.sparse_bm25 import BM25Index
@@ -612,12 +613,14 @@ async def guest_chat_stream(
     request_id = uuid4().hex[:12]
     _purge_expired_guest_data(vector_store, bm25_index)
     gid = _validate_guest_id(request.guest_session_id)
+    followup_suggester = ConversationMemoryManager()
     has_guest_docs = bool(_GUEST_SESSION_DOCS.get(gid)) or bool(request.document_id)
     last_mode = _GUEST_LAST_MODE.get(gid)
     route_preview = query_router.classify(
         query=request.message,
         history=request.history,
         has_user_documents=has_guest_docs,
+        selected_document=bool(request.document_id),
         cached_last_mode=last_mode,
         is_llm_live=llm.is_live,
     )
@@ -671,6 +674,7 @@ async def guest_chat_stream(
                 query=sanitized_query,
                 history=request.history,
                 has_user_documents=has_guest_docs,
+                selected_document=bool(request.document_id),
                 cached_last_mode=last_mode,
                 is_llm_live=llm.is_live,
             )
@@ -698,6 +702,13 @@ async def guest_chat_stream(
                     gen_parts.append(tok)
                     yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
                 llm_ms = (time.perf_counter() - t_gen0) * 1000.0
+                complete = "".join(gen_parts)
+                follow_ups = await followup_suggester.suggest_follow_ups(
+                    query=sanitized_query,
+                    answer=complete,
+                    context_chunks=[],
+                    llm_client=llm,
+                )
                 _GUEST_LAST_MODE[gid] = "general_chat"
 
                 dur = (time.perf_counter() - start_time) * 1000.0
@@ -716,7 +727,7 @@ async def guest_chat_stream(
                     f"retrieved_chunks=0 llm_provider=groq llm_model={llm.model} llm_ms={llm_ms:.1f} total_ms={dur:.1f}"
                 )
                 yield f"event: sources\ndata: {json.dumps({'strategy': request.strategy, 'sources': [], 'citations': []})}\n\n"
-                yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': 'general_chat', 'strategy': request.strategy, 'query_mode': request.query_mode, 'citations': [], 'guardrails': g_report.model_dump(), 'execution_trace': trace_steps})}\n\n"
+                yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': 'general_chat', 'strategy': request.strategy, 'query_mode': request.query_mode, 'citations': [], 'guardrails': g_report.model_dump(), 'suggested_follow_ups': follow_ups, 'execution_trace': trace_steps})}\n\n"
                 yield "event: done\ndata: {}\n\n"
 
             if route_decision.skip_retrieval and route_decision.mode == "general_chat":

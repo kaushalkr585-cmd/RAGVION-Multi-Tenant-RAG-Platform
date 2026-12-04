@@ -6,21 +6,81 @@ versioned API routers.
 
 import asyncio
 from contextlib import asynccontextmanager
+import time
 from typing import AsyncIterator
+import uuid
 import anyio
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.api.deps import get_bm25_index, get_embedding_provider, get_ingestion_pipeline, get_metrics_evaluator, get_reranker, get_vector_store
+from app.api.deps import (
+    get_bm25_index,
+    get_embedding_provider,
+    get_ingestion_pipeline,
+    get_metrics_evaluator,
+    get_reranker,
+    get_vector_store,
+    warmup_rag_singletons,
+)
 from app.api.v1.guest import _ensure_public_demo_knowledge
+from app.api.v1.health import seed_health_chunk_count
 from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.core.errors import AppException
-from app.core.logging import setup_logging
+from app.core.logging import get_logger, setup_logging
 from app.db.database import SessionLocal, init_db
 from app.db.models import DocumentChunkRecord, DocumentRecord
 from app.schemas.document import TextChunk
+
+_perf_logger = get_logger("app.perf")
+
+
+class ServerTimingMiddleware:
+    """Zero-buffering ASGI middleware emitting Server-Timing and X-Request-ID headers."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        started = time.perf_counter()
+        path = scope.get("path", "")
+        method = scope.get("method", "GET")
+        req_id = uuid.uuid4().hex[:12]
+        status_code = 200
+        is_stream = False
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal status_code, is_stream
+            if message["type"] == "http.response.start":
+                status_code = int(message.get("status", 200))
+                headers = MutableHeaders(scope=message)
+                content_type = headers.get("content-type", "")
+                if "text/event-stream" in content_type:
+                    is_stream = True
+                dur_ms = (time.perf_counter() - started) * 1000.0
+                headers.setdefault("X-Request-ID", req_id)
+                headers.append("Server-Timing", f"app;dur={dur_ms:.2f}")
+            elif (
+                message["type"] == "http.response.body"
+                and not message.get("more_body", False)
+                and not is_stream
+            ):
+                total_ms = (time.perf_counter() - started) * 1000.0
+                if total_ms >= 250.0:
+                    _perf_logger.info(
+                        f"[perf request_id={req_id}] {method} {path} status={status_code} duration_ms={total_ms:.1f}"
+                    )
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
 
 
 @asynccontextmanager
@@ -44,8 +104,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info(
             f"Embedding model '{settings.EMBEDDING_MODEL_NAME}' ready (dim={embedder.dimension})."
         )
+        initial_points = vector_store.count()
+        seed_health_chunk_count(initial_points)
         logger.info(
-            f"Qdrant collection '{vector_store.collection_name}' ready (points={vector_store.count()})."
+            f"Qdrant collection '{vector_store.collection_name}' ready (points={initial_points})."
         )
 
         with SessionLocal() as db:
@@ -81,6 +143,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             logger.info("Public demo knowledge verified and ready.")
         except Exception as demo_err:
             logger.warning(f"Demo knowledge seeding warning: {demo_err}")
+
+        warmup_rag_singletons()
+        logger.info("Compiled LangGraph workflow and telemetry singletons ready.")
     except Exception as e:
         logger.error(f"Warmup warning: {str(e)}")
 
@@ -89,7 +154,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async def _prewarm_reranker() -> None:
             try:
                 reranker = get_reranker()
-                await anyio.to_thread.run_sync(reranker._ensure_loaded)
+                await anyio.to_thread.run_sync(reranker.warmup)
             except Exception as exc:
                 logger.warning(f"Background reranker warmup warning: {exc}")
 
@@ -141,6 +206,8 @@ def create_app() -> FastAPI:
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-User-Id", "X-Requested-With"],
     )
+    app.add_middleware(GZipMiddleware, minimum_size=512)
+    app.add_middleware(ServerTimingMiddleware)
 
     # Register custom domain exception handler
     @app.exception_handler(AppException)

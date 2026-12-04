@@ -3,7 +3,10 @@
 Provides liveness and readiness monitoring for container orchestrators and deployment platforms.
 """
 
-from typing import Any, Dict
+from threading import Lock
+import time
+from typing import Any, Dict, Optional
+import anyio
 from fastapi import APIRouter, Depends
 from app.api.deps import get_llm_client, get_vector_store
 from app.core.config import Settings, get_settings
@@ -11,6 +14,19 @@ from app.generation.groq_client import GroqLLMClient
 from app.retrieval.vector_qdrant import QdrantVectorStore
 
 router = APIRouter(tags=["Health"])
+
+_COUNT_CACHE_LOCK = Lock()
+_CACHED_CHUNK_COUNT: Optional[int] = None
+_CACHED_CHUNK_COUNT_TS: float = 0.0
+_HEALTH_COUNT_TTL_SECONDS = 15.0
+
+
+def seed_health_chunk_count(count: int) -> None:
+    """Seed cached chunk count from startup warmup so first /health call is sub-millisecond."""
+    global _CACHED_CHUNK_COUNT, _CACHED_CHUNK_COUNT_TS
+    with _COUNT_CACHE_LOCK:
+        _CACHED_CHUNK_COUNT = count
+        _CACHED_CHUNK_COUNT_TS = time.monotonic()
 
 
 @router.get("/health", response_model=Dict[str, Any])
@@ -20,6 +36,25 @@ async def health_check(
     llm_client: GroqLLMClient = Depends(get_llm_client),
 ) -> Dict[str, Any]:
     """Return health status, active configuration, and indexed vector counts."""
+    global _CACHED_CHUNK_COUNT, _CACHED_CHUNK_COUNT_TS
+
+    now = time.monotonic()
+    chunk_count: Optional[int] = None
+    if settings.APP_ENV != "testing":
+        with _COUNT_CACHE_LOCK:
+            if (
+                _CACHED_CHUNK_COUNT is not None
+                and (now - _CACHED_CHUNK_COUNT_TS) < _HEALTH_COUNT_TTL_SECONDS
+            ):
+                chunk_count = _CACHED_CHUNK_COUNT
+
+    if chunk_count is None:
+        chunk_count = await anyio.to_thread.run_sync(vector_store.count)
+        if settings.APP_ENV != "testing":
+            with _COUNT_CACHE_LOCK:
+                _CACHED_CHUNK_COUNT = chunk_count
+                _CACHED_CHUNK_COUNT_TS = time.monotonic()
+
     return {
         "status": "healthy",
         "app_name": settings.APP_NAME,
@@ -28,5 +63,5 @@ async def health_check(
         "groq_model": settings.GROQ_MODEL,
         "embedding_model": settings.EMBEDDING_MODEL_NAME,
         "vector_store_type": "qdrant",
-        "total_indexed_chunks": vector_store.count(),
+        "total_indexed_chunks": chunk_count,
     }

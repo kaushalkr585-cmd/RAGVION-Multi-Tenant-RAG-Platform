@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import logging
 import re
+from threading import Thread
 import time
 from typing import Any, Dict, Generator, List, Optional
 import uuid
@@ -163,7 +164,6 @@ class LangfuseObservabilityService:
         )
         self._global_start_perf[tid] = time.perf_counter()
         self._in_memory_traces[tid] = trace
-        self._persist_trace_db(trace)
         return trace
 
     def _persist_trace_db(self, trace: TraceRecord) -> None:
@@ -240,7 +240,6 @@ class LangfuseObservabilityService:
         trace = self._in_memory_traces.get(trace_id)
         if trace:
             trace.spans.append(span_obj)
-            self._persist_trace_db(trace)
 
         try:
             yield span_obj
@@ -259,8 +258,6 @@ class LangfuseObservabilityService:
             duration = (time.perf_counter() - start_t) * 1000.0
             span_obj.duration_ms = round(duration, 2)
             span_obj.end_time = datetime.now(timezone.utc).isoformat()
-            if trace:
-                self._persist_trace_db(trace)
 
     def record_span(
         self,
@@ -302,7 +299,6 @@ class LangfuseObservabilityService:
             status_message=PIIMasker.mask_text(status_message) if (self.mask_pii and status_message) else status_message,
         )
         trace.spans.append(span_obj)
-        self._persist_trace_db(trace)
         return span_obj
 
     def finalize_trace(
@@ -332,12 +328,15 @@ class LangfuseObservabilityService:
         trace.token_usage = self.calculate_token_cost(p_tokens, c_tokens, model)
         self._persist_trace_db(trace)
 
-        # Export to live Langfuse if configured
+        # Export to live Langfuse asynchronously so SSE response closure never stalls
         if self._langfuse_client and not self.mock_mode:
-            try:
-                self._export_to_langfuse(trace, prompt_text, output_text, model)
-            except Exception as e:
-                logger.error(f"Failed to export trace to Langfuse: {e}")
+            def _bg_export() -> None:
+                try:
+                    self._export_to_langfuse(trace, prompt_text, output_text, model)
+                except Exception as exc:
+                    logger.error(f"Failed to export trace to Langfuse: {exc}")
+
+            Thread(target=_bg_export, daemon=True).start()
 
         return trace
 

@@ -1,13 +1,7 @@
 /**
- * Adaptive requestAnimationFrame Streaming Scheduler.
- *
- * Smoothly paces incoming LLM/SSE token bursts (including ultra-fast Groq LPU streams)
- * into natural, word-aligned progressive rendering (~28-36ms frames, 1-3 words per frame):
- * - Immediately reveals initial content with zero artificial startup hold.
- * - Preserves exact token order with zero dropped, reordered, or duplicated characters.
- * - Snaps advances cleanly to word/whitespace boundaries for readable visual rhythm.
- * - Automatically adapts slightly on large queues so long answers never stall or feel sluggish.
- * - Immediately cancels on AbortSignal and flushes cleanly in hidden tabs.
+ * Batches streamed provider deltas into animation-frame updates. Slow model
+ * output is rendered as it arrives; only a backlog is paced, so generation is
+ * never delayed and the UI does not turn into a character-by-character timer.
  */
 
 export interface SmoothTextStreamer {
@@ -19,7 +13,10 @@ export interface SmoothTextStreamer {
   getVisibleText: () => string;
 }
 
-const FRAME_INTERVAL_MS = 32; // ~30fps: balanced 25-40ms cadence
+const FRAME_INTERVAL_MS = 32;
+const BASE_RENDER_RATE = 150;
+const MAX_RENDER_RATE = 320;
+const BACKLOG_FOR_MAX_RATE = 4_000;
 
 export function createSmoothTextStreamer(options: {
   onUpdate: (visibleText: string) => void;
@@ -30,18 +27,19 @@ export function createSmoothTextStreamer(options: {
   let fullSource = "";
   let renderedLength = 0;
   let rafId: number | null = null;
-  let lastTickMs = 0;
+  let lastTickMs: number | null = null;
+  let renderCredit = 0;
   let streamEnded = false;
   let aborted = false;
   let drainResolvers: Array<(visibleText: string) => void> = [];
 
+  const visibleText = () => fullSource.slice(0, renderedLength);
+
   const resolveDrainWaiters = () => {
-    const current = fullSource.slice(0, renderedLength);
+    const current = visibleText();
     const waiters = drainResolvers;
     drainResolvers = [];
-    for (const resolve of waiters) {
-      resolve(current);
-    }
+    for (const resolve of waiters) resolve(current);
   };
 
   const stopLoop = () => {
@@ -51,58 +49,32 @@ export function createSmoothTextStreamer(options: {
     }
   };
 
+  // On Stop/error, show all content already received. This keeps a partial
+  // answer intact instead of dropping the text still waiting in the buffer.
   const abort = () => {
     if (aborted) return;
     aborted = true;
     stopLoop();
+    if (renderedLength < fullSource.length) {
+      renderedLength = fullSource.length;
+      onUpdate(fullSource);
+    }
     resolveDrainWaiters();
   };
 
   if (signal) {
-    if (signal.aborted) {
-      aborted = true;
-    } else {
-      signal.addEventListener("abort", abort, { once: true });
-    }
+    if (signal.aborted) aborted = true;
+    else signal.addEventListener("abort", abort, { once: true });
   }
 
-  /**
-   * Compute target character step (~1-3 words normally, scaling smoothly under deep queues).
-   */
-  const computeStepChars = (remaining: number, dtMs: number): number => {
-    const dtScale = Math.max(0.85, Math.min(2.0, dtMs / FRAME_INTERVAL_MS));
-
-    let basePerTick: number;
-    if (remaining <= 16) {
-      basePerTick = remaining;
-    } else if (remaining <= 120) {
-      basePerTick = 9;
-    } else if (remaining <= 400) {
-      basePerTick = streamEnded ? 14 : 11;
-    } else if (remaining <= 1200) {
-      basePerTick = streamEnded ? 20 : 16;
-    } else {
-      // Scale proportionally on very long technical/code answers so total reveal stays crisp
-      basePerTick = Math.min(34, Math.ceil(remaining / 48));
-    }
-
-    return Math.max(1, Math.min(38, Math.round(basePerTick * dtScale)));
-  };
-
-  /**
-   * Snap reveal boundary cleanly to the nearest word/whitespace end so whole words appear smoothly.
-   */
   const snapEndToWordBoundary = (targetEnd: number): number => {
     if (targetEnd >= fullSource.length) return fullSource.length;
+    if (targetEnd <= renderedLength) return renderedLength;
     if (/\s/.test(fullSource[targetEnd - 1])) return targetEnd;
 
-    // Look ahead to complete the active short word cleanly without cutting mid-word;
-    // allow raw progress on unbroken URLs/identifiers > 20 chars.
     const lookahead = fullSource.slice(targetEnd, targetEnd + 18);
-    const wsIndex = lookahead.search(/\s/);
-    if (wsIndex !== -1) {
-      return Math.min(fullSource.length, targetEnd + wsIndex + 1);
-    }
+    const whitespace = lookahead.search(/\s/);
+    if (whitespace >= 0) return Math.min(fullSource.length, targetEnd + whitespace + 1);
     return targetEnd;
   };
 
@@ -110,46 +82,68 @@ export function createSmoothTextStreamer(options: {
     rafId = null;
     if (aborted) return;
 
-    // Background-tab safeguard: browsers throttle rAF when hidden, so flush cleanly to avoid stalled awaits
     if (typeof document !== "undefined" && document.hidden) {
+      // rAF is heavily throttled in background tabs. Render received content so
+      // it is ready when the user returns, while still waiting for stream end.
       if (renderedLength < fullSource.length) {
         renderedLength = fullSource.length;
+        renderCredit = 0;
         onUpdate(fullSource);
       }
-      if (streamEnded) {
-        resolveDrainWaiters();
-      }
+      lastTickMs = now;
+      if (streamEnded) resolveDrainWaiters();
       return;
     }
 
-    const elapsed = lastTickMs === 0 ? FRAME_INTERVAL_MS : now - lastTickMs;
-    if (elapsed < FRAME_INTERVAL_MS - 4) {
+    if (lastTickMs !== null && now - lastTickMs < FRAME_INTERVAL_MS - 4) {
       rafId = requestAnimationFrame(tick);
       return;
     }
-    lastTickMs = now;
 
+    const elapsed = lastTickMs === null ? FRAME_INTERVAL_MS : Math.min(100, now - lastTickMs);
+    lastTickMs = now;
     const remaining = fullSource.length - renderedLength;
+
     if (remaining <= 0) {
-      if (streamEnded) {
-        resolveDrainWaiters();
-      }
+      renderCredit = 0;
+      if (streamEnded) resolveDrainWaiters();
       return;
     }
 
-    const step = computeStepChars(remaining, elapsed);
-    const rawTarget = Math.min(fullSource.length, renderedLength + step);
-    const nextEnd = snapEndToWordBoundary(rawTarget);
+    // Do not pace ordinary/sparse provider output: batch whatever arrived for
+    // this frame. Apply a readable cap only after input outruns rendering.
+    const frameBudget = (BASE_RENDER_RATE * elapsed) / 1_000;
+    if (remaining <= frameBudget + 12) {
+      renderedLength = fullSource.length;
+      renderCredit = 0;
+      onUpdate(fullSource);
+    } else {
+      const backlogRatio = Math.min(1, remaining / BACKLOG_FOR_MAX_RATE);
+      const adaptiveRate = BASE_RENDER_RATE + (MAX_RENDER_RATE - BASE_RENDER_RATE) * backlogRatio;
+      renderCredit += (adaptiveRate * elapsed) / 1_000;
+      const step = Math.max(1, Math.floor(renderCredit));
+      renderCredit -= step;
+      const nextEnd = snapEndToWordBoundary(Math.min(fullSource.length, renderedLength + step));
 
-    if (nextEnd > renderedLength) {
-      renderedLength = nextEnd;
-      onUpdate(fullSource.slice(0, renderedLength));
+      if (nextEnd > renderedLength) {
+        // Avoid splitting a UTF-16 surrogate pair when a long identifier or
+        // URL has no whitespace to snap to.
+        let safeEnd = nextEnd;
+        if (safeEnd < fullSource.length) {
+          const previous = fullSource.charCodeAt(safeEnd - 1);
+          const next = fullSource.charCodeAt(safeEnd);
+          if (previous >= 0xd800 && previous <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) safeEnd++;
+        }
+        renderedLength = safeEnd;
+        onUpdate(visibleText());
+      }
     }
 
     if (renderedLength < fullSource.length) {
       rafId = requestAnimationFrame(tick);
-    } else if (streamEnded) {
-      resolveDrainWaiters();
+    } else {
+      renderCredit = 0;
+      if (streamEnded) resolveDrainWaiters();
     }
   };
 
@@ -183,12 +177,10 @@ export function createSmoothTextStreamer(options: {
     waitUntilDrained(): Promise<string> {
       streamEnded = true;
       if (aborted || renderedLength >= fullSource.length) {
-        return Promise.resolve(fullSource.slice(0, renderedLength));
+        return Promise.resolve(visibleText());
       }
       scheduleTick();
-      return new Promise<string>((resolve) => {
-        drainResolvers.push(resolve);
-      });
+      return new Promise<string>((resolve) => drainResolvers.push(resolve));
     },
 
     abort,
@@ -198,7 +190,7 @@ export function createSmoothTextStreamer(options: {
     },
 
     getVisibleText() {
-      return fullSource.slice(0, renderedLength);
+      return visibleText();
     },
   };
 }

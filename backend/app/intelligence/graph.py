@@ -330,6 +330,13 @@ class RAGWorkflowOrchestrator:
                 query=generation_query, history=response_history
             )
 
+        follow_ups = await self.memory.suggest_follow_ups(
+            query=query,
+            answer=answer,
+            context_chunks=[],
+            llm_client=generation_llm,
+        )
+
         self.memory.add_turn(
             conversation_id=conv_id, user_message=query, assistant_message=answer
         )
@@ -352,7 +359,7 @@ class RAGWorkflowOrchestrator:
             "retrieved_chunks": [],
             "citations": [],
             "guardrail_report": report,
-            "suggested_follow_ups": [],
+            "suggested_follow_ups": follow_ups,
             "execution_trace": trace,
         }
 

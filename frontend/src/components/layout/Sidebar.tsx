@@ -47,6 +47,7 @@ interface SidebarProps {
   activeSessionId: string;
   isLanding: boolean;
   onSelectSession: (id: string) => void;
+  onPrefetchSession?: (id: string) => void;
   onRenameSession: (id: string, title: string) => Promise<void>;
   onDeleteSession: (id: string) => Promise<void>;
   onUpdateSessionState: (id: string, state: { is_pinned?: boolean; is_unread?: boolean; is_archived?: boolean }) => Promise<void>;
@@ -77,6 +78,7 @@ function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps): boole
   ) return false;
 
   for (let i = 0; i < previous.sessions.length; i += 1) {
+    if (previous.sessions === next.sessions) return true;
     const left = previous.sessions[i];
     const right = next.sessions[i];
     if (
@@ -112,6 +114,7 @@ export const Sidebar = React.memo(function Sidebar({
   activeSessionId,
   isLanding,
   onSelectSession,
+  onPrefetchSession,
   onRenameSession,
   onDeleteSession,
   onUpdateSessionState,
@@ -135,6 +138,13 @@ export const Sidebar = React.memo(function Sidebar({
   const profileMenuRef = useRef<HTMLDivElement>(null);
   const sessionMenuRef = useRef<HTMLDivElement>(null);
   const sessionMenuPortalRef = useRef<HTMLDivElement>(null);
+  const hoverPrefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (hoverPrefetchTimerRef.current) clearTimeout(hoverPrefetchTimerRef.current);
+    };
+  }, []);
 
   // Close popovers on outside click or Escape
   useEffect(() => {
@@ -287,6 +297,22 @@ export const Sidebar = React.memo(function Sidebar({
           onClick={() => {
             onSelectSession(s.id);
             onCloseMobile();
+          }}
+          onMouseEnter={() => {
+            if (!onPrefetchSession || s.id === activeSessionId) return;
+            if (hoverPrefetchTimerRef.current) clearTimeout(hoverPrefetchTimerRef.current);
+            hoverPrefetchTimerRef.current = setTimeout(() => {
+              onPrefetchSession(s.id);
+            }, 90);
+          }}
+          onMouseLeave={() => {
+            if (hoverPrefetchTimerRef.current) {
+              clearTimeout(hoverPrefetchTimerRef.current);
+              hoverPrefetchTimerRef.current = null;
+            }
+          }}
+          onFocus={() => {
+            if (onPrefetchSession && s.id !== activeSessionId) onPrefetchSession(s.id);
           }}
           title={s.title}
           className="flex-1 min-w-0 h-full px-2.5 text-left text-[13.5px] truncate cursor-pointer flex items-center gap-2"

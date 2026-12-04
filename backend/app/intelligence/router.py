@@ -48,8 +48,33 @@ _MIXED_INTENT_PATTERN = re.compile(
 _RAGVION_CORPUS_PATTERN = re.compile(
     r"\b("
     r"hybrid\s+retrieval|reciprocal\s+rank\s+fusion|rrf|cross[- ]encoder|"
-    r"guardrails?|hallucination|ragvion(?:'s|s)?\s+(?:architecture|pipeline|retrieval|guardrail)"
+    r"guardrails?|hallucination|ragvion(?:'s|s)?\s+(?:architecture|pipeline|retrieval|guardrail)|"
+    r"supported\s+(?:document|file)\s+formats?|(?:document|file)\s+formats?\s+(?:supported|accepted)|"
+    r"chunking\s+(?:methods?|strateg(?:y|ies)|approaches|algorithms?)|"
+    r"(?:fixed|recursive|semantic|agentic)\s+chunking|chunk\s+(?:size|overlap)"
     r")\b",
+    flags=re.IGNORECASE,
+)
+
+_EXPLICIT_USER_DOCUMENT_REFERENCE_PATTERN = re.compile(
+    r"\b(?:according\s+to|based\s+on|in|from|within)\s+"
+    r"(?:my|this|that|the|these|those|selected|uploaded|attached|provided)\s+"
+    r"(?:uploaded\s+|attached\s+|selected\s+)?"
+    r"(?:documents?|docs?|files?|pdfs?|docx|spreadsheets?|attachments?)\b|"
+    r"\b(?:summari[sz]e|recap|quote|extract)\s+"
+    r"(?:my|this|that|the|these|those|selected|uploaded|attached|provided)\s+"
+    r"(?:uploaded\s+|attached\s+|selected\s+)?"
+    r"(?:documents?|docs?|files?|pdfs?|docx|spreadsheets?|attachments?)\b|"
+    r"\bwhat\s+(?:does|do|did)\s+"
+    r"(?:my|this|that|the|these|those|selected|uploaded|attached|provided)\s+"
+    r"(?:uploaded\s+|attached\s+|selected\s+)?"
+    r"(?:documents?|docs?|files?|pdfs?|docx|spreadsheets?)\s+"
+    r"(?:say|state|mention|describe|contain|cover|recommend|use|specify|include|discuss)\b|"
+    r"\b(?:what|which|how|where|when|why)\b.{0,100}\b(?:does|do|did|is|are)\s+"
+    r"(?:my|this|that|the|selected|uploaded|attached|provided)\s+"
+    r"(?:uploaded\s+|attached\s+|selected\s+)?"
+    r"(?:documents?|docs?|files?|pdfs?|docx|spreadsheets?)\s+"
+    r"(?:say|state|mention|describe|contain|cover|recommend|use|specify|include|discuss)\b",
     flags=re.IGNORECASE,
 )
 
@@ -171,6 +196,9 @@ class QueryRouter:
         has_followup_cue = self.needs_conversation_context(cleaned)
         has_general_knowledge_cue = bool(_GENERAL_KNOWLEDGE_PATTERN.search(cleaned))
         has_doc_cues = explicit_document_request
+        has_explicit_user_document_reference = bool(
+            _EXPLICIT_USER_DOCUMENT_REFERENCE_PATTERN.search(cleaned)
+        )
 
         # 1. Greetings, casual small talk & assistant identity NEVER trigger vector search
         if _GREETING_OR_CASUAL_PATTERN.match(cleaned) or _IDENTITY_PATTERN.search(cleaned):
@@ -182,6 +210,26 @@ class QueryRouter:
                 allow_general_fallback=False,
                 intent_category="general",
                 confidence=1.0,
+                uses_conversation_context=has_followup_cue,
+            )
+
+        # Questions about Ragvion's supported formats or chunking capabilities are
+        # product questions, even though they contain the word "document". Keep
+        # them on the verified general-knowledge path unless the user explicitly
+        # asks what a selected/uploaded document says.
+        if (
+            has_corpus_cue
+            and not selected_document
+            and not has_explicit_user_document_reference
+        ):
+            return RouteDecision(
+                mode="general_chat",
+                reason="ragvion_capability_or_general_knowledge",
+                skip_retrieval=True,
+                explicit_doc_intent=False,
+                allow_general_fallback=False,
+                intent_category="general",
+                confidence=0.95,
                 uses_conversation_context=has_followup_cue,
             )
 

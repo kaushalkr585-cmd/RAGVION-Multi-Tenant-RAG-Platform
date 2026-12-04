@@ -1,10 +1,16 @@
 "use client";
 
 import type { DynamicGreeting } from "@/lib/greetings";
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { usePathname, useRouter } from "next/navigation";
 import { Loader2, AlertCircle, Upload, Trash2, FileText, Menu, Plus, ArrowLeft } from "@/components/icons";
 import { createSmoothTextStreamer, SmoothTextStreamer } from "@/lib/smoothStream";
+import {
+  conversationCache,
+  INITIAL_MESSAGE_PAGE_SIZE,
+  OLDER_MESSAGE_PAGE_SIZE,
+} from "@/lib/conversationCache";
+import { recordPerfMetric } from "@/lib/perfTelemetry";
 import {
   ActiveTab,
   BenchmarkRunResponse,
@@ -52,7 +58,6 @@ import {
   fetchObservabilityStats,
   fetchRecentTraces,
   getConversationMessages,
-  getConversation,
   editConversationMessage,
   getDocumentStatus,
   getDriveOAuthUrl,
@@ -98,7 +103,68 @@ import { VaultView } from "@/components/VaultView";
 import { TelemetryView } from "@/components/TelemetryView";
 import { SettingsView } from "@/components/SettingsView";
 import { GuestSignInGate } from "@/components/GuestSignInGate";
-import { RagvionLogo } from "@/components/shared/RagvionLogo";
+
+const EMPTY_THREAD: ChatThreadItem[] = [];
+const BOOTSTRAP_SNAPSHOT_KEY = "ragvion:bootstrap-snapshot:v1";
+
+interface BootstrapSnapshot {
+  userId: string;
+  workspaceId: string;
+  workspaces: WorkspaceItem[];
+  sessions: ChatSession[];
+  cachedAt: number;
+}
+
+function readBootstrapSnapshot(): BootstrapSnapshot | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(BOOTSTRAP_SNAPSHOT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as BootstrapSnapshot;
+    if (!parsed?.userId || !Array.isArray(parsed.sessions)) return null;
+    if (Date.now() - Number(parsed.cachedAt || 0) > 12 * 60 * 60 * 1000) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeBootstrapSnapshot(snapshot: BootstrapSnapshot | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (!snapshot) {
+      window.localStorage.removeItem(BOOTSTRAP_SNAPSHOT_KEY);
+      return;
+    }
+    const compactSessions = snapshot.sessions.slice(0, 50).map((s) => ({
+      ...s,
+      messages: EMPTY_THREAD,
+    }));
+    window.localStorage.setItem(
+      BOOTSTRAP_SNAPSHOT_KEY,
+      JSON.stringify({ ...snapshot, sessions: compactSessions, cachedAt: Date.now() })
+    );
+  } catch {}
+}
+
+function hasClientAuthHint(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    if (window.localStorage.getItem("ragvion_access_token")) return true;
+  } catch {}
+  return typeof document !== "undefined" && document.cookie.includes("ragvion_access_token=");
+}
+
+function extractConversationIdFromPath(path: string | null): string | null {
+  if (!path) return null;
+  const match = /^\/c\/([^/?#]+)/.exec(path);
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
 
 interface RagvionHomePageProps {
   initialGreeting: DynamicGreeting;
@@ -175,6 +241,12 @@ function mapPersistedMessages(messages: any[]): ChatThreadItem[] {
 
 export default function RagvionHomePage({ initialGreeting, initialGreetingSessionKey, initialConversationId = null }: RagvionHomePageProps) {
   const router = useRouter();
+  const pathname = usePathname();
+  const [routeConversationId, setRouteConversationId] = useState<string | null>(() =>
+    initialConversationId ?? extractConversationIdFromPath(pathname)
+  );
+  const routeConversationIdRef = useRef<string | null>(routeConversationId);
+  routeConversationIdRef.current = routeConversationId;
   const [bootstrapping, setBootstrapping] = useState(true);
   const [authStatus, setAuthStatus] = useState<AuthInitializationState>("loading");
   const [authError, setAuthError] = useState<string | null>(null);
@@ -229,15 +301,27 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [guestUploading, setGuestUploading] = useState(false);
   const guestFileInputRef = useRef<HTMLInputElement>(null);
 
-  // Single Unified Chat / Ask State
+  // Single Unified Chat / Ask State (Metadata separated from LRU message histories)
   const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [searchSessions, setSearchSessions] = useState<ChatSession[] | null>(null);
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
-  const [activeSessionId, setActiveSessionId] = useState<string>("");
+  const [messagesById, setMessagesById] = useState<Record<string, ChatThreadItem[]>>({});
+  const messagesByIdRef = useRef<Record<string, ChatThreadItem[]>>({});
+  messagesByIdRef.current = messagesById;
+  const [hasOlderById, setHasOlderById] = useState<Record<string, boolean>>({});
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => routeConversationId || "");
+  const activeSessionIdRef = useRef<string>(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+  const isGuestRef = useRef<boolean>(false);
+  isGuestRef.current = authStatus === "unauthenticated";
+  const getGuestSessionIdRef = useRef<() => string>(() => "");
+  getGuestSessionIdRef.current = getGuestSessionId;
+  const handleUploadFilesRef = useRef<(files: FileList) => Promise<void>>(async () => {});
   const [conversationLoadingId, setConversationLoadingId] = useState<string | null>(null);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const conversationRouteLoadRef = useRef(0);
-  const conversationLoadAbortRef = useRef<AbortController | null>(null);
+  const activeRouteFetchConvRef = useRef<string | null>(null);
   const loadedConversationIdsRef = useRef(new Set<string>());
   const [greetingSessionKey, setGreetingSessionKey] = useState(initialGreetingSessionKey);
   const [sessionSearch, setSessionSearch] = useState<string>("");
@@ -251,6 +335,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [topK, setTopK] = useState(4);
   const [isLoading, setIsLoading] = useState(false);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
+  const [streamingText, setStreamingText] = useState<string>("");
+  const streamingTextRef = useRef<string>("");
   const streamingConvIdRef = useRef<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const submittingRef = useRef<boolean>(false);
@@ -269,13 +355,162 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [benchmarkLoading, setBenchmarkLoading] = useState(false);
   const autoBenchStartedRef = useRef<boolean>(false);
 
-  const selectedFiles = documents.filter((d) => d.selected && d.status === "completed");
-  const activeSession: ChatSession = sessions.find((s) => s.id === activeSessionId) || {
-    id: activeSessionId || "draft",
-    title: "New Conversation",
-    messages: [],
-    updatedAt: "",
-  };
+  const selectedFiles = useMemo(
+    () => documents.filter((d) => d.selected && d.status === "completed"),
+    [documents]
+  );
+  const activeSessionMetadata = sessions.find((s) => s.id === activeSessionId);
+  const activeMessages = activeSessionId ? (messagesById[activeSessionId] ?? EMPTY_THREAD) : EMPTY_THREAD;
+  const activeSession: ChatSession = useMemo(
+    () => ({
+      ...(activeSessionMetadata || {
+        id: activeSessionId || "draft",
+        title: "New Conversation",
+        updatedAt: "",
+      }),
+      messages: activeMessages,
+    }),
+    [activeSessionMetadata, activeSessionId, activeMessages]
+  );
+
+  const sessionEvaluationsMemo = useMemo(
+    () =>
+      sessions.flatMap((s) => {
+        const threadMsgs = messagesById[s.id] || EMPTY_THREAD;
+        return threadMsgs.flatMap((m, idx) => {
+          if (m.role !== "assistant" || !m.responseMeta) return [];
+          const prevUser = threadMsgs[idx - 1];
+          return [
+            {
+              id: m.id,
+              query: prevUser?.content || s.title || "Query",
+              strategy: m.responseMeta.strategy_used,
+              mode: m.responseMeta.conversation_mode || "rag",
+              groundingScore: m.responseMeta.guardrails?.grounding_score ?? null,
+              isGrounded: m.responseMeta.guardrails?.is_grounded ?? null,
+              risk: m.responseMeta.guardrails?.hallucination_risk || "low",
+              citationsCount: m.responseMeta.citations?.length || 0,
+              latencyMs: m.responseMeta.execution_time_ms || 0,
+            },
+          ];
+        });
+      }),
+    [sessions, messagesById]
+  );
+
+  const handleOpenDocumentsTab = useCallback(() => setActiveTab("documents"), []);
+  const handleClearSelectedContextMemo = useCallback(() => setSelectedContext(""), []);
+  const handleStopGenerationMemo = useCallback(() => abortControllerRef.current?.abort(), []);
+  const handleUploadLocalFilesMemo = useCallback(
+    (fl: FileList) => handleUploadFilesRef.current(fl),
+    []
+  );
+
+  const navigateConversationRoute = useCallback(
+    (convId: string | null, options?: { replace?: boolean }) => {
+      const normalized = convId || null;
+      setRouteConversationId(normalized);
+      routeConversationIdRef.current = normalized;
+      if (typeof window === "undefined") return;
+      const targetPath = normalized ? `/c/${encodeURIComponent(normalized)}` : "/";
+      const currentFull = `${window.location.pathname}${window.location.search}`;
+      if (currentFull !== targetPath) {
+        if (options?.replace) {
+          window.history.replaceState(null, "", targetPath);
+        } else {
+          window.history.pushState(null, "", targetPath);
+        }
+      }
+    },
+    []
+  );
+
+  const updateThreadMessages = useCallback(
+    (
+      convId: string,
+      updater: (prev: ChatThreadItem[]) => ChatThreadItem[],
+      options?: { hasMoreOlder?: boolean; knownMessageCount?: number; details?: any | null }
+    ) => {
+      const scopeUser = authUserIdRef.current || "guest";
+      const base =
+        messagesByIdRef.current[convId] ||
+        conversationCache.getThread(scopeUser, convId)?.messages ||
+        EMPTY_THREAD;
+      const next = updater(base);
+      messagesByIdRef.current = { ...messagesByIdRef.current, [convId]: next };
+      conversationCache.updateMessages(scopeUser, convId, () => next, options);
+      setMessagesById((prev) => ({ ...prev, [convId]: next }));
+      if (options?.hasMoreOlder !== undefined) {
+        setHasOlderById((prev) => ({ ...prev, [convId]: options.hasMoreOlder! }));
+      }
+    },
+    []
+  );
+
+  const handleFeedbackMemo = useCallback(
+    async ({
+      messageId,
+      responseId,
+      score,
+      question,
+      answer,
+      reason,
+      comment,
+    }: {
+      messageId: string;
+      responseId: string;
+      score: number;
+      question: string;
+      answer: string;
+      reason?: string;
+      comment?: string;
+    }) => {
+      if (!responseId) {
+        throw new Error("The response reference is missing. Please refresh this chat and try again.");
+      }
+      const targetId = activeSessionIdRef.current;
+      const previousScore = (messagesByIdRef.current[targetId] || EMPTY_THREAD).find(
+        (message) => message.id === messageId
+      )?.feedbackScore;
+      updateThreadMessages(targetId, (current) =>
+        current.map((m) => (m.id === messageId ? { ...m, feedbackScore: score } : m))
+      );
+      try {
+        if (isGuestRef.current) {
+          await submitGuestResponseFeedback({
+            guestSessionId: getGuestSessionIdRef.current(),
+            responseId,
+            question,
+            answer,
+            score,
+            reason,
+            comment,
+          });
+        } else {
+          await submitResponseFeedback({ responseId, score, reason, comment });
+        }
+      } catch (error) {
+        updateThreadMessages(targetId, (current) =>
+          current.map((m) => (m.id === messageId ? { ...m, feedbackScore: previousScore } : m))
+        );
+        throw error;
+      }
+    },
+    [updateThreadMessages]
+  );
+
+  const getSavedScrollState = useCallback((conversationId: string) => {
+    const scopeUser = authUserIdRef.current || "guest";
+    return conversationCache.getScrollState(scopeUser, conversationId);
+  }, []);
+
+  const handleSaveScrollState = useCallback(
+    (conversationId: string, scrollTop: number | null, isAtBottom: boolean) => {
+      const scopeUser = authUserIdRef.current || "guest";
+      conversationCache.setScrollState(scopeUser, conversationId, { scrollTop, isAtBottom });
+    },
+    []
+  );
 
   useEffect(() => {
     if (activeTab === "ask" && activeSession.messages.length === 0) {
@@ -311,6 +546,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
 
   const clearExpiredAccountState = () => {
     workspaceLoadSequenceRef.current += 1;
+    conversationCache.clearAll();
+    writeBootstrapSnapshot(null);
     authUserIdRef.current = "";
     activeWorkspaceIdRef.current = "";
     setAccount(null);
@@ -321,49 +558,100 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setDocuments([]);
     setDocumentsLoading(false);
     setSessions([]);
+    setSearchSessions(null);
+    setMessagesById({});
+    messagesByIdRef.current = {};
+    setHasOlderById({});
     loadedConversationIdsRef.current.clear();
     setConversationsLoading(false);
     setActiveSessionId("");
   };
 
-  const loadWorkspaceData = useCallback(async (wsId: string, userId: string = authUserIdRef.current) => {
-    const requestId = ++workspaceLoadSequenceRef.current;
-    const isCurrent = () => requestId === workspaceLoadSequenceRef.current && userId === authUserIdRef.current && wsId === activeWorkspaceIdRef.current;
-    if (!wsId || !userId) return;
-    setDocuments([]);
-    setSessions([]);
-    loadedConversationIdsRef.current.clear();
-    setActiveSessionId("");
-    setDocumentsLoading(true);
-    setConversationsLoading(true);
-    const mapRows = (rows: any[], archived: boolean): ChatSession[] => rows.map((c) => ({
-      id: c.id, workspaceId: c.workspace_id, title: c.title, messages: [], updatedAt: c.updated_at,
-      messageCount: c.message_count, isPinned: Boolean(c.is_pinned), isUnread: Boolean(c.is_unread),
-      isArchived: archived || Boolean(c.is_archived), pinnedAt: c.pinned_at || null,
-    }));
-    const docsRequest = listDocuments(wsId).then((docs) => {
-      if (isCurrent()) setDocuments(restoreDocumentSelection(docs, userId, wsId));
-    }).catch((error) => {
-      if (!isCurrent()) return;
-      if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
-      else setGlobalError(error instanceof Error ? error.message : "Couldn’t load workspace documents.");
-    }).finally(() => { if (isCurrent()) setDocumentsLoading(false); });
-    const recentRequest = listConversations(wsId).then((rows) => {
-      if (isCurrent()) setSessions((current) => [...current.filter((s) => s.isArchived), ...mapRows(rows, false)]);
-    }).catch((error) => {
-      if (!isCurrent()) return;
-      if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
-      else setGlobalError(error instanceof Error ? error.message : "Couldn’t load recent conversations.");
-    }).finally(() => { if (isCurrent()) setConversationsLoading(false); });
-    const archivedRequest = listConversations(wsId, undefined, true).then((rows) => {
-      if (isCurrent()) setSessions((current) => [...current.filter((s) => !s.isArchived), ...mapRows(rows, true)]);
-    }).catch((error) => {
-      if (!isCurrent()) return;
-      if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
-      else setGlobalError(error instanceof Error ? error.message : "Couldn’t load archived conversations.");
-    });
-    await Promise.all([docsRequest, recentRequest, archivedRequest]);
-  }, []);
+  const loadWorkspaceData = useCallback(
+    async (
+      wsId: string,
+      userId: string = authUserIdRef.current,
+      options?: { preserveActiveSelection?: boolean; keepExistingUntilLoaded?: boolean }
+    ) => {
+      const requestId = ++workspaceLoadSequenceRef.current;
+      const isCurrent = () =>
+        requestId === workspaceLoadSequenceRef.current &&
+        userId === authUserIdRef.current &&
+        wsId === activeWorkspaceIdRef.current;
+      if (!wsId || !userId) return;
+      if (!options?.keepExistingUntilLoaded) {
+        setDocuments([]);
+        setSessions([]);
+        setDocumentsLoading(true);
+        setConversationsLoading(true);
+      }
+      setSearchSessions(null);
+      if (!options?.preserveActiveSelection) {
+        loadedConversationIdsRef.current.clear();
+        setActiveSessionId("");
+      }
+      const mapRows = (rows: any[], archived: boolean): ChatSession[] =>
+        rows.map((c) => ({
+          id: c.id,
+          workspaceId: c.workspace_id,
+          title: c.title,
+          messages: EMPTY_THREAD,
+          updatedAt: c.updated_at,
+          messageCount: c.message_count,
+          isPinned: Boolean(c.is_pinned),
+          isUnread: Boolean(c.is_unread),
+          isArchived: archived || Boolean(c.is_archived),
+          pinnedAt: c.pinned_at || null,
+        }));
+      const docsRequest = listDocuments(wsId)
+        .then((docs) => {
+          if (isCurrent()) setDocuments(restoreDocumentSelection(docs, userId, wsId));
+        })
+        .catch((error) => {
+          if (!isCurrent()) return;
+          if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
+          else setGlobalError(error instanceof Error ? error.message : "Couldn’t load workspace documents.");
+        })
+        .finally(() => {
+          if (isCurrent()) setDocumentsLoading(false);
+        });
+      const recentRequest = listConversations(wsId)
+        .then((rows) => {
+          if (isCurrent()) {
+            setSessions((current) => {
+              const next = [...current.filter((s) => s.isArchived), ...mapRows(rows, false)];
+              writeBootstrapSnapshot({
+                userId,
+                workspaceId: wsId,
+                workspaces: [],
+                sessions: next,
+                cachedAt: Date.now(),
+              });
+              return next;
+            });
+          }
+        })
+        .catch((error) => {
+          if (!isCurrent()) return;
+          if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
+          else setGlobalError(error instanceof Error ? error.message : "Couldn’t load recent conversations.");
+        })
+        .finally(() => {
+          if (isCurrent()) setConversationsLoading(false);
+        });
+      const archivedRequest = listConversations(wsId, undefined, true)
+        .then((rows) => {
+          if (isCurrent()) setSessions((current) => [...current.filter((s) => !s.isArchived), ...mapRows(rows, true)]);
+        })
+        .catch((error) => {
+          if (!isCurrent()) return;
+          if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
+          else setGlobalError(error instanceof Error ? error.message : "Couldn’t load archived conversations.");
+        });
+      await Promise.all([docsRequest, recentRequest, archivedRequest]);
+    },
+    []
+  );
 
   const setLoadedDocuments = (docs: ManagedDocument[], workspaceId = activeWorkspaceIdRef.current) => {
     if (workspaceId !== activeWorkspaceIdRef.current) return;
@@ -416,9 +704,30 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }
 
     async function bootstrap() {
+      const bootStarted = typeof performance !== "undefined" ? performance.now() : 0;
+      const snapshot = hasClientAuthHint() ? readBootstrapSnapshot() : null;
+      if (snapshot && mounted) {
+        if (snapshot.sessions.length > 0) {
+          setSessions(snapshot.sessions);
+        }
+        if (snapshot.workspaceId) {
+          activeWorkspaceIdRef.current = snapshot.workspaceId;
+          setActiveWorkspaceId(snapshot.workspaceId);
+        }
+      }
+
       void checkBackendHealth().then((healthy) => {
         if (mounted) setBackendOnline(healthy);
       }).catch(() => { if (mounted) setBackendOnline(false); });
+
+      const authHintPresent = hasClientAuthHint();
+      const parallelWorkspacesPromise = authHintPresent
+        ? listWorkspaces().catch(() => null)
+        : Promise.resolve(null);
+      const parallelDrivePromise = authHintPresent
+        ? getDriveStatus().catch(() => null)
+        : Promise.resolve(null);
+
       try {
         const profile = await fetchBootstrapProfileOnce();
         if (!mounted) return;
@@ -435,28 +744,55 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         setDriveFolderId(profile.google_drive.folder_id || "root");
 
         setBootstrapping(false);
+        if (typeof performance !== "undefined") {
+          recordPerfMetric("app_init", performance.now() - bootStarted, {
+            signed_in: profile.signed_in,
+            had_snapshot: Boolean(snapshot && snapshot.userId === profile.user_id),
+          });
+        }
+
         if (profile.signed_in) {
-          setDocumentsLoading(true);
-          setConversationsLoading(true);
-          void getDriveStatus().then((dStatus) => {
+          const sameSnapshotUser = snapshot?.userId === profile.user_id;
+          if (!sameSnapshotUser) {
+            setSessions([]);
+            setDocumentsLoading(true);
+            setConversationsLoading(true);
+          }
+          void parallelDrivePromise.then((dStatus) => {
             if (!mounted || authUserIdRef.current !== profile.user_id || !dStatus) return;
             setDriveStatus(dStatus);
             setDriveFolderId(dStatus.default_folder_id || "root");
-          }).catch(() => {});
-          const wsList = await listWorkspaces();
+          });
+          const wsList = (await parallelWorkspacesPromise) || (await listWorkspaces());
           if (!mounted || authUserIdRef.current !== profile.user_id) return;
           setWorkspaces(wsList);
           const firstWs = wsList[0]?.id || "";
           activeWorkspaceIdRef.current = firstWs;
           setActiveWorkspaceId(firstWs);
-          if (firstWs) void loadWorkspaceData(firstWs, profile.user_id);
-          else {
+          if (firstWs) {
+            await loadWorkspaceData(firstWs, profile.user_id, {
+              preserveActiveSelection: true,
+              keepExistingUntilLoaded: Boolean(
+                sameSnapshotUser && snapshot?.workspaceId === firstWs && snapshot.sessions.length > 0
+              ),
+            });
+            if (typeof performance !== "undefined") {
+              recordPerfMetric("sidebar_ready", performance.now() - bootStarted, {
+                warm_snapshot: Boolean(sameSnapshotUser),
+              });
+            }
+          } else {
             setDocumentsLoading(false);
             setConversationsLoading(false);
           }
+        } else if (snapshot) {
+          writeBootstrapSnapshot(null);
+          setSessions([]);
         }
       } catch (error) {
         if (mounted) {
+          writeBootstrapSnapshot(null);
+          setSessions([]);
           setAccount(null);
           authUserIdRef.current = "";
           setAuthStatus(error instanceof ApiError && error.status === 401 ? "unauthenticated" : "error");
@@ -474,6 +810,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
 
   const retryAuthInitialization = async () => {
     workspaceLoadSequenceRef.current += 1;
+    conversationCache.clearAll();
+    writeBootstrapSnapshot(null);
     authUserIdRef.current = "";
     activeWorkspaceIdRef.current = "";
     setAccount(null);
@@ -481,8 +819,12 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setActiveWorkspaceId("");
     setDocuments([]);
     setSessions([]);
+    setSearchSessions(null);
+    setMessagesById({});
+    messagesByIdRef.current = {};
+    setHasOlderById({});
     loadedConversationIdsRef.current.clear();
-    setActiveSessionId("");
+    setActiveSessionId(routeConversationIdRef.current || "");
     setAuthStatus("loading");
     setAuthError(null);
     setBootstrapping(true);
@@ -504,7 +846,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       const firstWs = wsList[0]?.id || "";
       activeWorkspaceIdRef.current = firstWs;
       setActiveWorkspaceId(firstWs);
-      if (firstWs) void loadWorkspaceData(firstWs, profile.user_id);
+      if (firstWs) void loadWorkspaceData(firstWs, profile.user_id, { preserveActiveSelection: true });
       else {
         setDocumentsLoading(false);
         setConversationsLoading(false);
@@ -714,7 +1056,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     if (!isAuthenticated) return;
     activeWorkspaceIdRef.current = wsId;
     setActiveWorkspaceId(wsId);
-    await loadWorkspaceData(wsId, account?.user_id);
+    if (routeConversationIdRef.current) {
+      navigateConversationRoute(null, { replace: true });
+    }
+    await loadWorkspaceData(wsId, account?.user_id, { preserveActiveSelection: false });
   };
 
   const handleCreateWorkspace = async (name: string) => {
@@ -816,6 +1161,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       throw firstError;
     }
   };
+  handleUploadFilesRef.current = (fl: FileList) => handleUploadFiles(fl);
 
   const handleDeleteDocument = async (docId: string) => {
     if (isGuest) {
@@ -836,52 +1182,136 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     if (!isGuest) return;
     const gid = getGuestSessionId();
     await guestClearSession(gid);
+    conversationCache.clearUser("guest");
     setSessions([]);
+    setSearchSessions(null);
+    setMessagesById({});
+    messagesByIdRef.current = {};
+    setHasOlderById({});
     setActiveSessionId("");
     setDocuments([]);
     guestSessionRef.current = "";
   };
 
-  const handleSelectSession = async (convId: string) => {
-    setSelectedContext("");
-    setActiveSessionId(convId);
-    setActiveTab("ask");
-    if (!isGuest && initialConversationId !== convId) router.push(`/c/${encodeURIComponent(convId)}`);
-    if (sessions.find((session) => session.id === convId)?.isUnread) {
-      setSessions((prev) => prev.map((session) => session.id === convId ? { ...session, isUnread: false } : session));
-      void updateConversationState(convId, { is_unread: false }).catch(() => {});
-    }
-  };
+  const handlePrefetchSession = useCallback(
+    (convId: string) => {
+      if (isGuest || !isAuthenticated || !convId || convId.startsWith("temp-") || convId.startsWith("pending-")) {
+        return;
+      }
+      const scopeUser = authUserIdRef.current;
+      if (!scopeUser || streamingConvIdRef.current === convId) return;
+      const meta = sessionsRef.current.find((s) => s.id === convId);
+      const cached = conversationCache.getThread(scopeUser, convId);
+      if (conversationCache.isFresh(cached, meta?.messageCount)) {
+        return;
+      }
+      void conversationCache
+        .loadThread({
+          userId: scopeUser,
+          conversationId: convId,
+          needDetails: !meta,
+          expectedMessageCount: meta?.messageCount,
+          pageSize: INITIAL_MESSAGE_PAGE_SIZE,
+          mapMessages: mapPersistedMessages,
+          isPrefetch: true,
+        })
+        .then((entry) => {
+          if (scopeUser !== authUserIdRef.current) return;
+          messagesByIdRef.current = { ...messagesByIdRef.current, [convId]: entry.messages };
+          setMessagesById((prev) =>
+            prev[convId] === entry.messages ? prev : { ...prev, [convId]: entry.messages }
+          );
+          setHasOlderById((prev) =>
+            prev[convId] === entry.hasMoreOlder ? prev : { ...prev, [convId]: entry.hasMoreOlder }
+          );
+          loadedConversationIdsRef.current.add(convId);
+        })
+        .catch(() => {});
+    },
+    [isGuest, isAuthenticated]
+  );
+
+  const handleSelectSession = useCallback(
+    async (convId: string) => {
+      const tSwitch = typeof performance !== "undefined" ? performance.now() : 0;
+      setSelectedContext("");
+      setActiveSessionId(convId);
+      setActiveTab("ask");
+      const scopeUser = authUserIdRef.current || "guest";
+      const meta = sessionsRef.current.find((session) => session.id === convId);
+      if (!isGuest) {
+        const cached = conversationCache.getThread(scopeUser, convId);
+        if (cached) {
+          if (messagesByIdRef.current[convId] !== cached.messages) {
+            messagesByIdRef.current = { ...messagesByIdRef.current, [convId]: cached.messages };
+            setMessagesById((prev) => ({ ...prev, [convId]: cached.messages }));
+            setHasOlderById((prev) => ({ ...prev, [convId]: cached.hasMoreOlder }));
+          }
+          setConversationLoadingId(null);
+          if (typeof performance !== "undefined") {
+            recordPerfMetric("conv_switch", performance.now() - tSwitch, { cached: true });
+          }
+        } else if (!messagesByIdRef.current[convId] && streamingConvIdRef.current !== convId) {
+          setConversationLoadingId(convId);
+        } else {
+          setConversationLoadingId(null);
+        }
+        if (routeConversationIdRef.current !== convId) {
+          navigateConversationRoute(convId);
+        }
+      } else {
+        setConversationLoadingId(null);
+      }
+      if (meta?.isUnread) {
+        setSessions((prev) => prev.map((session) => session.id === convId ? { ...session, isUnread: false } : session));
+        void updateConversationState(convId, { is_unread: false }).catch(() => {});
+      }
+    },
+    [isGuest, navigateConversationRoute]
+  );
 
   // New Chat cleanly returns Ask to the original hero landing state
-  const handleNewSession = () => {
+  const handleNewSession = useCallback(() => {
     setSelectedContext("");
     setActiveSessionId("");
+    setConversationLoadingId(null);
     setQuery("");
     setGreetingSessionKey(`draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
     setActiveTab("ask");
-    if (initialConversationId) router.push("/");
-  };
+    if (routeConversationIdRef.current) {
+      navigateConversationRoute(null);
+    }
+  }, [navigateConversationRoute]);
 
   const handleLoadOlderMessages = async () => {
     const conversationId = activeSessionId;
-    const session = sessionsRef.current.find((item) => item.id === conversationId);
-    if (!conversationId || !session || session.messages.length >= (session.messageCount || 0) || loadingOlderMessages) return;
+    const sessionMeta = sessionsRef.current.find((item) => item.id === conversationId);
+    const currentMessages = messagesByIdRef.current[conversationId] || EMPTY_THREAD;
+    const scopeUser = authUserIdRef.current || "guest";
+    const cached = conversationCache.getThread(scopeUser, conversationId);
+    const hasMore =
+      hasOlderById[conversationId] ??
+      cached?.hasMoreOlder ??
+      Boolean(sessionMeta?.messageCount && sessionMeta.messageCount > currentMessages.length);
+    if (!conversationId || !hasMore || loadingOlderMessages || currentMessages.length === 0) return;
+
     setLoadingOlderMessages(true);
     try {
+      const beforeId = cached?.oldestMessageId || currentMessages[0]?.id;
       const olderMessages = await getConversationMessages(conversationId, {
-        limit: 100,
-        beforeMessageId: session.messages[0]?.id,
+        limit: OLDER_MESSAGE_PAGE_SIZE,
+        beforeMessageId: beforeId,
       });
       const older = mapPersistedMessages(olderMessages);
-      setSessions((current) => current.map((item) => {
-        if (item.id !== conversationId) return item;
-        const unique = new Map([...older, ...item.messages].map((message) => [message.id, message]));
-        return {
-          ...item,
-          messages: [...unique.values()],
-        };
-      }));
+      const moreAvailable = olderMessages.length >= OLDER_MESSAGE_PAGE_SIZE;
+      updateThreadMessages(
+        conversationId,
+        (prev) => {
+          const unique = new Map([...older, ...prev].map((message) => [message.id, message]));
+          return [...unique.values()];
+        },
+        { hasMoreOlder: moreAvailable }
+      );
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
       else setGlobalError(error instanceof Error ? error.message : "Couldn’t load earlier messages.");
@@ -890,13 +1320,41 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }
   };
 
+  // Sync external Next.js pathname transitions (e.g. /eval or /auth/callback -> /)
+  useEffect(() => {
+    const extracted = extractConversationIdFromPath(pathname);
+    setRouteConversationId((prev) => (prev === extracted ? prev : extracted));
+  }, [pathname]);
+
+  // Sync browser Back / Forward history changes instantaneously without reloading
+  useEffect(() => {
+    const onPopState = () => {
+      const nextConvId = extractConversationIdFromPath(window.location.pathname);
+      setRouteConversationId(nextConvId);
+      const sp = new URLSearchParams(window.location.search);
+      const reqTab = sp.get("tab");
+      if (reqTab === "vault") {
+        setActiveTab("documents");
+      } else if (reqTab && ["ask", "documents", "eval", "settings"].includes(reqTab)) {
+        setActiveTab(reqTab as ActiveTab);
+      } else {
+        setActiveTab("ask");
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
   useEffect(() => {
     const routeRequest = ++conversationRouteLoadRef.current;
     const isCurrentRouteRequest = () => routeRequest === conversationRouteLoadRef.current;
+    const targetConvId = routeConversationId;
 
-    if (!initialConversationId) {
-      conversationLoadAbortRef.current?.abort();
-      conversationLoadAbortRef.current = null;
+    if (!targetConvId) {
+      if (activeRouteFetchConvRef.current && authUserIdRef.current) {
+        conversationCache.cancelLoad(authUserIdRef.current, activeRouteFetchConvRef.current);
+        activeRouteFetchConvRef.current = null;
+      }
       setConversationLoadingId(null);
       setActiveSessionId("");
       setActiveTab("ask");
@@ -904,41 +1362,68 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }
     if (bootstrapping || authStatus === "loading") return;
     if (!isAuthenticated) {
-      router.replace(`/auth?mode=login&next=${encodeURIComponent(`/c/${initialConversationId}`)}`);
-      return;
-    }
-    if (conversationsLoading) {
-      setConversationLoadingId(initialConversationId);
-      return;
-    }
-
-    setActiveTab("ask");
-    setSelectedContext("");
-    setActiveSessionId(initialConversationId);
-    if (streamingConvIdRef.current === initialConversationId || loadedConversationIdsRef.current.has(initialConversationId)) {
-      setConversationLoadingId(null);
+      router.replace(`/auth?mode=login&next=${encodeURIComponent(`/c/${targetConvId}`)}`);
       return;
     }
 
     const requestedUserId = authUserIdRef.current;
-    const controller = new AbortController();
-    conversationLoadAbortRef.current?.abort();
-    conversationLoadAbortRef.current = controller;
-    setConversationLoadingId(initialConversationId);
+    if (activeRouteFetchConvRef.current && activeRouteFetchConvRef.current !== targetConvId) {
+      conversationCache.cancelLoad(requestedUserId, activeRouteFetchConvRef.current);
+      activeRouteFetchConvRef.current = null;
+    }
+
+    setActiveTab("ask");
+    setSelectedContext("");
+    setActiveSessionId(targetConvId);
+
+    if (streamingConvIdRef.current === targetConvId) {
+      setConversationLoadingId(null);
+      return;
+    }
+
+    const convMeta = sessionsRef.current.find((session) => session.id === targetConvId);
+    const cached = conversationCache.getThread(requestedUserId, targetConvId);
+    if (cached) {
+      if (messagesByIdRef.current[targetConvId] !== cached.messages) {
+        messagesByIdRef.current = { ...messagesByIdRef.current, [targetConvId]: cached.messages };
+        setMessagesById((prev) => ({ ...prev, [targetConvId]: cached.messages }));
+        setHasOlderById((prev) => ({ ...prev, [targetConvId]: cached.hasMoreOlder }));
+      }
+      loadedConversationIdsRef.current.add(targetConvId);
+      setConversationLoadingId(null);
+      if (conversationCache.isFresh(cached, convMeta?.messageCount)) {
+        return;
+      }
+    } else if (messagesByIdRef.current[targetConvId] && loadedConversationIdsRef.current.has(targetConvId)) {
+      setConversationLoadingId(null);
+      return;
+    } else {
+      setConversationLoadingId(targetConvId);
+    }
+
+    activeRouteFetchConvRef.current = targetConvId;
+    const showLoader = !cached;
+
     void (async () => {
       try {
-        let conversation = sessionsRef.current.find((session) => session.id === initialConversationId);
-        const [details, messages] = await Promise.all([
-          conversation ? Promise.resolve(null) : getConversation(initialConversationId, controller.signal),
-          getConversationMessages(initialConversationId, { limit: 100, signal: controller.signal }),
-        ]);
+        const entry = await conversationCache.loadThread({
+          userId: requestedUserId,
+          conversationId: targetConvId,
+          needDetails: !convMeta,
+          expectedMessageCount: convMeta?.messageCount,
+          pageSize: INITIAL_MESSAGE_PAGE_SIZE,
+          mapMessages: mapPersistedMessages,
+          isPrefetch: false,
+        });
         if (!isCurrentRouteRequest() || requestedUserId !== authUserIdRef.current) return;
-        if (!conversation && details) {
-          conversation = {
+
+        if (!sessionsRef.current.some((session) => session.id === targetConvId) && entry.details) {
+          const details = entry.details;
+          const hydratedMeta: ChatSession = {
             id: details.id,
             workspaceId: details.workspace_id,
             title: details.title,
-            messages: [],
+            messages: EMPTY_THREAD,
             updatedAt: details.updated_at,
             messageCount: details.message_count,
             isPinned: Boolean(details.is_pinned),
@@ -946,37 +1431,45 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             isArchived: Boolean(details.is_archived),
             pinnedAt: details.pinned_at || null,
           };
-          setSessions((prev) => [conversation!, ...prev.filter((session) => session.id !== initialConversationId)]);
+          setSessions((prev) => [hydratedMeta, ...prev.filter((session) => session.id !== targetConvId)]);
         }
-        const hydratedMessages = mapPersistedMessages(messages);
-        setSessions((prev) => prev.map((session) => session.id === initialConversationId
-          ? { ...session, messages: hydratedMessages }
-          : session));
-        loadedConversationIdsRef.current.add(initialConversationId);
+
+        messagesByIdRef.current = { ...messagesByIdRef.current, [targetConvId]: entry.messages };
+        setMessagesById((prev) => ({ ...prev, [targetConvId]: entry.messages }));
+        setHasOlderById((prev) => ({ ...prev, [targetConvId]: entry.hasMoreOlder }));
+        loadedConversationIdsRef.current.add(targetConvId);
       } catch (error) {
         if (!isCurrentRouteRequest() || requestedUserId !== authUserIdRef.current) return;
-        if (controller.signal.aborted) return;
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        if ((error as any)?.name === "AbortError") return;
         if (error instanceof ApiError && error.status === 401) {
-          router.replace(`/auth?mode=login&next=${encodeURIComponent(`/c/${initialConversationId}`)}`);
+          router.replace(`/auth?mode=login&next=${encodeURIComponent(`/c/${targetConvId}`)}`);
           return;
         }
-        setGlobalError(error instanceof ApiError && error.status === 404
-          ? "That conversation is unavailable or you don’t have access to it."
-          : error instanceof Error ? error.message : "Couldn’t load this conversation.");
-        router.replace("/");
+        if (!cached) {
+          setGlobalError(
+            error instanceof ApiError && error.status === 404
+              ? "That conversation is unavailable or you don’t have access to it."
+              : error instanceof Error
+                ? error.message
+                : "Couldn’t load this conversation."
+          );
+          navigateConversationRoute(null, { replace: true });
+        }
       } finally {
-        if (isCurrentRouteRequest()) {
-          setConversationLoadingId(null);
-          if (conversationLoadAbortRef.current === controller) conversationLoadAbortRef.current = null;
+        if (activeRouteFetchConvRef.current === targetConvId) {
+          activeRouteFetchConvRef.current = null;
+        }
+        if (isCurrentRouteRequest() && showLoader) {
+          setConversationLoadingId((curr) => (curr === targetConvId ? null : curr));
         }
       }
     })();
 
     return () => {
-      controller.abort();
       if (routeRequest === conversationRouteLoadRef.current) conversationRouteLoadRef.current += 1;
     };
-  }, [initialConversationId, bootstrapping, authStatus, isAuthenticated, conversationsLoading, router]);
+  }, [routeConversationId, bootstrapping, authStatus, isAuthenticated, router, navigateConversationRoute]);
 
   const handleAskAboutSelection = (text: string) => {
     setSelectedContext(text);
@@ -1028,7 +1521,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       streamStage: "Understanding your request...",
       streamStageId: "request_received",
     };
-    const existingHistory = options.historyOverride ?? (sessions.find((s) => s.id === targetConvId)?.messages || [])
+    const currentThread = messagesByIdRef.current[targetConvId] || EMPTY_THREAD;
+    const existingHistory = options.historyOverride ?? currentThread
       .filter((m) => !m.errorMessage && m.content.trim())
       .slice(-8)
       .map((m) => ({ role: m.role, content: m.content }));
@@ -1042,32 +1536,52 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
           {
             id: pendingId,
             title: promptText.slice(0, 56),
-            messages: [userMsg, assistantPlaceholder],
+            messages: EMPTY_THREAD,
             updatedAt: messageCreatedAt,
+            messageCount: 2,
           },
           ...prev,
         ]);
+        updateThreadMessages(pendingId, () => [userMsg, assistantPlaceholder], {
+          hasMoreOlder: false,
+          knownMessageCount: 2,
+        });
         setActiveSessionId(targetConvId);
       } else {
+        updateThreadMessages(targetConvId, (current) =>
+          options.replaceMessageId
+            ? [
+                ...current
+                  .slice(0, current.findIndex((message) => message.id === options.replaceMessageId) + 1)
+                  .map((message) =>
+                    message.id === options.replaceMessageId ? { ...message, content: promptText } : message
+                  ),
+                assistantPlaceholder,
+              ]
+            : [...current, userMsg, assistantPlaceholder]
+        );
         setSessions((prev) =>
           prev.map((s) =>
             s.id === targetConvId
               ? {
                   ...s,
-                  title: options.replaceMessageId ? s.title : s.messages.length === 0 ? promptText.slice(0, 60) : s.title,
-                  messages: options.replaceMessageId
-                    ? [
-                        ...s.messages.slice(0, s.messages.findIndex((message) => message.id === options.replaceMessageId) + 1)
-                          .map((message) => message.id === options.replaceMessageId ? { ...message, content: promptText } : message),
-                        assistantPlaceholder,
-                      ]
-                    : [...s.messages, userMsg, assistantPlaceholder],
+                  title: options.replaceMessageId
+                    ? s.title
+                    : (messagesByIdRef.current[targetConvId]?.length || 0) <= 2 && s.title === "New Conversation"
+                      ? promptText.slice(0, 60)
+                      : s.title,
+                  updatedAt: messageCreatedAt,
+                  messageCount: options.replaceMessageId
+                    ? s.messageCount
+                    : (s.messageCount || 0) + 2,
                 }
               : s
           )
         );
       }
       streamingConvIdRef.current = targetConvId;
+      streamingTextRef.current = "";
+      setStreamingText("");
       setStreamingMessageId(assistantMsgId);
       if (!overridePrompt) setQuery("");
       if (contextText) setSelectedContext("");
@@ -1081,49 +1595,46 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
           activeWorkspaceId || undefined
         );
         targetConvId = created.id;
+        const scopeUser = authUserIdRef.current || "guest";
+        const transferred = messagesByIdRef.current[pendingId] || [userMsg, assistantPlaceholder];
+        conversationCache.invalidateThread(scopeUser, pendingId);
+        conversationCache.updateMessages(scopeUser, created.id, () => transferred, {
+          hasMoreOlder: false,
+          knownMessageCount: 2,
+        });
+        const nextMap = { ...messagesByIdRef.current };
+        delete nextMap[pendingId];
+        nextMap[created.id] = transferred;
+        messagesByIdRef.current = nextMap;
+        setMessagesById(nextMap);
+        setHasOlderById((prev) => ({ ...prev, [created.id]: false }));
+        loadedConversationIdsRef.current.add(created.id);
         setSessions((prev) => prev.map((s) => s.id === pendingId
-          ? { ...s, id: created.id, workspaceId: created.workspace_id, title: created.title, updatedAt: created.updated_at }
+          ? { ...s, id: created.id, workspaceId: created.workspace_id, title: created.title, updatedAt: created.updated_at, messageCount: 2 }
           : s));
         setActiveSessionId(created.id);
         streamingConvIdRef.current = created.id;
-        router.push(`/c/${encodeURIComponent(created.id)}`);
+        navigateConversationRoute(created.id, { replace: true });
       }
 
       const onlyOneDoc = selectedFiles.length === 1 ? selectedFiles[0].id : undefined;
 
       const updateAssistantStage = (stageMsg: string, stageId: string) => {
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === targetConvId
-              ? {
-                  ...s,
-                  messages: s.messages.map((m) =>
-                    m.id === assistantMsgId
-                      ? { ...m, streamStage: stageMsg, streamStageId: stageId }
-                      : m
-                  ),
-                }
-              : s
+        updateThreadMessages(targetConvId, (current) =>
+          current.map((m) =>
+            m.id === assistantMsgId ? { ...m, streamStage: stageMsg, streamStageId: stageId } : m
           )
         );
       };
 
       const updateAssistantContent = (visibleText: string) => {
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === targetConvId
-              ? {
-                  ...s,
-                  messages: s.messages.map((m) =>
-                    m.id === assistantMsgId ? { ...m, content: visibleText } : m
-                  ),
-                }
-              : s
-          )
-        );
+        streamingTextRef.current = visibleText;
+        setStreamingText(visibleText);
       };
 
       let activeStreamer: SmoothTextStreamer | null = null;
+      const streamStartedAt = typeof performance !== "undefined" ? performance.now() : 0;
+      let firstTokenRecorded = false;
 
       try {
         if (isGuest) {
@@ -1150,7 +1661,13 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             },
             {
               onStatus: (st) => updateAssistantStage(st.message, st.stage),
-              onToken: (delta) => streamer.push(delta),
+              onToken: (delta) => {
+                if (!firstTokenRecorded && typeof performance !== "undefined") {
+                  firstTokenRecorded = true;
+                  recordPerfMetric("chat_ttft", performance.now() - streamStartedAt, { guest: true });
+                }
+                streamer.push(delta);
+              },
               onSources: (payload) => {
                 latestSources = payload.sources || [];
                 latestCitations = payload.citations || [];
@@ -1228,38 +1745,31 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 },
               },
             ]);
-            setSessions((prev) =>
-              prev.map((s) =>
-                s.id === targetConvId
+            updateThreadMessages(targetConvId, (current) =>
+              current.map((m) =>
+                m.id === assistantMsgId
                   ? {
-                      ...s,
-                      messages: s.messages.map((m) =>
-                        m.id === assistantMsgId
-                          ? {
-                              ...m,
-                              content: fullAnswer,
-                              responseMeta: {
-                                answer: fullAnswer,
-                                conversation_id: targetConvId,
-                                sources: latestSources,
-                                citations: meta.citations || latestCitations,
-                                guardrails: meta.guardrails || null,
-                                model: meta.model || "groq",
-                                conversation_mode: meta.conversation_mode || "rag",
-                                source_types: meta.source_types || [],
-                                retrieval_count: latestSources.length,
-                                strategy_used: meta.strategy || strategy,
-                                query_mode_used: meta.query_mode || queryMode,
-                                sub_queries: [],
-                                execution_trace: meta.execution_trace || ["mode:ephemeral_guest"],
-                                suggested_follow_ups: [],
-                                execution_time_ms: meta.latency_ms || 0,
-                              },
-                            }
-                          : m
-                      ),
+                      ...m,
+                      content: fullAnswer,
+                      responseMeta: {
+                        answer: fullAnswer,
+                        conversation_id: targetConvId,
+                        sources: latestSources,
+                        citations: meta.citations || latestCitations,
+                        guardrails: meta.guardrails || null,
+                        model: meta.model || "groq",
+                        conversation_mode: meta.conversation_mode || "rag",
+                        source_types: meta.source_types || [],
+                        retrieval_count: latestSources.length,
+                        strategy_used: meta.strategy || strategy,
+                        query_mode_used: meta.query_mode || queryMode,
+                        sub_queries: [],
+                        execution_trace: meta.execution_trace || ["mode:ephemeral_guest"],
+                        suggested_follow_ups: [],
+                        execution_time_ms: meta.latency_ms || 0,
+                      },
                     }
-                  : s
+                  : m
               )
             );
           }
@@ -1291,7 +1801,13 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               },
               {
                 onStatus: (st) => updateAssistantStage(st.message, st.stage),
-                onToken: (delta) => streamer.push(delta),
+                onToken: (delta) => {
+                  if (!firstTokenRecorded && typeof performance !== "undefined") {
+                    firstTokenRecorded = true;
+                    recordPerfMetric("chat_ttft", performance.now() - streamStartedAt, { guest: false });
+                  }
+                  streamer.push(delta);
+                },
                 onSources: (payload) => {
                   latestSources = payload.sources || [];
                   latestCitations = payload.citations || [];
@@ -1314,52 +1830,51 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             if (!controller.signal.aborted && pendingAuthMeta) {
               const meta = pendingAuthMeta;
               const fullAnswer = streamer.getFullText();
-              setSessions((prev) =>
-                prev.map((s) =>
-                  s.id === targetConvId
+              updateThreadMessages(targetConvId, (current) =>
+                current.map((m) =>
+                  m.id === assistantMsgId
                     ? {
-                        ...s,
-                        messages: s.messages.map((m) =>
-                          m.id === assistantMsgId
-                            ? {
-                                ...m,
-                                content: fullAnswer,
-                                responseMeta: {
-                                  answer: fullAnswer,
-                                  conversation_id: targetConvId,
-                                  sources: latestSources,
-                                  citations: meta.citations || latestCitations,
-                                  guardrails: meta.guardrails || null,
-                                  model: meta.model || "groq",
-                                  conversation_mode: meta.conversation_mode || "rag",
-                                  source_types: meta.source_types || [],
-                                  retrieval_count: latestSources.length,
-                                  strategy_used: meta.strategy || strategy,
-                                  query_mode_used: meta.query_mode || queryMode,
-                                  rewritten_query: meta.rewritten_query,
-                                  sub_queries: meta.sub_queries || [],
-                                  execution_trace: meta.execution_trace || [],
-                                  suggested_follow_ups: meta.suggested_follow_ups || [],
-                                  execution_time_ms: meta.latency_ms || 0,
-                                  trace_id: meta.trace_id,
-                                  experiment_id: meta.experiment_id,
-                                  variant_name: meta.variant_name,
-                                },
-                              }
-                            : m
-                        ),
+                        ...m,
+                        content: fullAnswer,
+                        responseMeta: {
+                          answer: fullAnswer,
+                          conversation_id: targetConvId,
+                          sources: latestSources,
+                          citations: meta.citations || latestCitations,
+                          guardrails: meta.guardrails || null,
+                          model: meta.model || "groq",
+                          conversation_mode: meta.conversation_mode || "rag",
+                          source_types: meta.source_types || [],
+                          retrieval_count: latestSources.length,
+                          strategy_used: meta.strategy || strategy,
+                          query_mode_used: meta.query_mode || queryMode,
+                          rewritten_query: meta.rewritten_query,
+                          sub_queries: meta.sub_queries || [],
+                          execution_trace: meta.execution_trace || [],
+                          suggested_follow_ups: meta.suggested_follow_ups || [],
+                          execution_time_ms: meta.latency_ms || 0,
+                          trace_id: meta.trace_id,
+                          experiment_id: meta.experiment_id,
+                          variant_name: meta.variant_name,
+                        },
                       }
-                    : s
+                    : m
                 )
               );
               loadedConversationIdsRef.current.add(targetConvId);
+              if (typeof performance !== "undefined") {
+                recordPerfMetric("chat_total", performance.now() - streamStartedAt, {
+                  mode: meta.conversation_mode || "rag",
+                  strategy: meta.strategy || strategy,
+                });
+              }
             }
           } else {
             const resp = await sendChatCompletion({
               message: promptText,
               selectedContext: contextText,
               conversationId: targetConvId,
-              workspaceId: sessions.find((s) => s.id === targetConvId)?.workspaceId || activeWorkspaceId || undefined,
+              workspaceId: sessionsRef.current.find((s) => s.id === targetConvId)?.workspaceId || activeWorkspaceId || undefined,
               history: existingHistory,
               replaceMessageId: options.replaceMessageId,
               strategy,
@@ -1368,16 +1883,9 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               documentId: onlyOneDoc,
               signal: controller.signal,
             });
-            setSessions((prev) =>
-              prev.map((s) =>
-                s.id === targetConvId
-                  ? {
-                      ...s,
-                      messages: s.messages.map((m) =>
-                        m.id === assistantMsgId ? { ...m, content: resp.answer, responseMeta: resp } : m
-                      ),
-                    }
-                  : s
+            updateThreadMessages(targetConvId, (current) =>
+              current.map((m) =>
+                m.id === assistantMsgId ? { ...m, content: resp.answer, responseMeta: resp } : m
               )
             );
             loadedConversationIdsRef.current.add(targetConvId);
@@ -1397,30 +1905,28 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       if (!targetConvId || targetConvId === "draft") {
         setGlobalError(errText);
       } else {
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === targetConvId
-              ? {
-                  ...s,
-                  messages: s.messages.map((m) =>
-                    m.id === assistantMsgId && (!cancelled || !m.content)
-                      ? {
-                          ...m,
-                          errorMessage: cancelled
-                            ? "Generation cancelled by user."
-                            : errText,
-                        }
-                      : m
-                  ),
-                }
-              : s
-          )
+        const partialContent = streamingTextRef.current;
+        updateThreadMessages(targetConvId, (current) =>
+          current.map((m) => {
+            if (m.id !== assistantMsgId) return m;
+            const preserved = m.content || partialContent;
+            if (cancelled && preserved) {
+              return { ...m, content: preserved };
+            }
+            return {
+              ...m,
+              content: preserved,
+              errorMessage: cancelled ? "Generation cancelled by user." : errText,
+            };
+          })
         );
       }
     } finally {
       submittingRef.current = false;
       abortControllerRef.current = null;
       streamingConvIdRef.current = null;
+      streamingTextRef.current = "";
+      setStreamingText("");
       setStreamingMessageId(null);
       setIsLoading(false);
     }
@@ -1428,15 +1934,15 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
 
   const handleEditMessage = async (messageId: string, content: string) => {
     if (isLoading || submittingRef.current) throw new Error("Wait for the current response to finish before editing.");
-    const session = sessions.find((item) => item.id === activeSessionId);
-    if (!session || !activeSessionId) throw new Error("Open a conversation before editing a message.");
-    const messageIndex = session.messages.findIndex((message) => message.id === messageId && message.role === "user");
+    const currentMessages = activeSessionId ? (messagesByIdRef.current[activeSessionId] || EMPTY_THREAD) : EMPTY_THREAD;
+    if (!activeSessionId || currentMessages.length === 0) throw new Error("Open a conversation before editing a message.");
+    const messageIndex = currentMessages.findIndex((message) => message.id === messageId && message.role === "user");
     if (messageIndex < 0) throw new Error("This message is no longer available.");
-    const history = session.messages.slice(0, messageIndex)
+    const history = currentMessages.slice(0, messageIndex)
       .filter((message) => !message.errorMessage && message.content.trim())
       .slice(-8)
       .map((message) => ({ role: message.role, content: message.content }));
-    const selectedContextForMessage = session.messages[messageIndex].selectedContext;
+    const selectedContextForMessage = currentMessages[messageIndex].selectedContext;
     submittingRef.current = true;
     try {
       if (!isGuest) await editConversationMessage(activeSessionId, messageId, content);
@@ -1524,34 +2030,37 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       if (searchDebounceRef.current) {
         clearTimeout(searchDebounceRef.current);
       }
-      if (authStatus === "loading" || authStatus === "error") {
+      if (!q.trim()) {
+        searchSeqRef.current += 1;
+        setSearchSessions(null);
         setIsSearchingSessions(false);
         return;
       }
-      if (isGuest) {
+      if (authStatus === "loading" || authStatus === "error" || isGuest) {
+        setSearchSessions(null);
         setIsSearchingSessions(false);
         return;
       }
 
       const seq = ++searchSeqRef.current;
-      const delay = q.trim() ? 160 : 0;
-      setIsSearchingSessions(Boolean(q.trim()));
+      setIsSearchingSessions(true);
 
       searchDebounceRef.current = setTimeout(async () => {
         try {
-          const convs = await listConversations(activeWorkspaceId || undefined, q.trim() || undefined);
+          const convs = await listConversations(activeWorkspaceId || undefined, q.trim());
           if (seq !== searchSeqRef.current) return;
-          setSessions((prev) =>
+          setSearchSessions(
             convs.map((c: any) => ({
               id: c.id,
               workspaceId: c.workspace_id,
               title: c.title,
-              messages: prev.find((p) => p.id === c.id)?.messages || [],
+              messages: EMPTY_THREAD,
               updatedAt: c.updated_at,
+              messageCount: c.message_count,
               isPinned: Boolean(c.is_pinned),
               isUnread: Boolean(c.is_unread),
               isArchived: Boolean(c.is_archived),
-      pinnedAt: c.pinned_at || null,
+              pinnedAt: c.pinned_at || null,
             }))
           );
         } catch {
@@ -1561,7 +2070,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             setIsSearchingSessions(false);
           }
         }
-      }, delay);
+      }, 160);
     },
     [authStatus, isGuest, activeWorkspaceId]
   );
@@ -1594,6 +2103,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     workspaceLoadSequenceRef.current += 1;
     authUserIdRef.current = "";
     activeWorkspaceIdRef.current = "";
+    conversationCache.clearAll();
+    writeBootstrapSnapshot(null);
     setAccount(null);
     setAuthStatus("unauthenticated");
     setAuthError(null);
@@ -1602,9 +2113,14 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setDocuments([]);
     setDocumentsLoading(false);
     setSessions([]);
+    setSearchSessions(null);
+    setMessagesById({});
+    messagesByIdRef.current = {};
+    setHasOlderById({});
     loadedConversationIdsRef.current.clear();
     setConversationsLoading(false);
     setActiveSessionId("");
+    if (routeConversationIdRef.current) navigateConversationRoute(null, { replace: true });
     setActiveTab("ask");
   };
 
@@ -1612,6 +2128,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     if (!isAuthenticated) return;
     await deleteUserAccount();
     workspaceLoadSequenceRef.current += 1;
+    conversationCache.clearAll();
+    writeBootstrapSnapshot(null);
     authUserIdRef.current = "";
     activeWorkspaceIdRef.current = "";
     setAccount(null);
@@ -1621,6 +2139,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setDocuments([]);
     setDocumentsLoading(false);
     setSessions([]);
+    setSearchSessions(null);
+    setMessagesById({});
+    messagesByIdRef.current = {};
+    setHasOlderById({});
     loadedConversationIdsRef.current.clear();
     setConversationsLoading(false);
     router.replace("/auth?mode=login");
@@ -1647,6 +2169,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         activeSessionId={activeSessionId}
         isLanding={activeSession.messages.length === 0 && conversationLoadingId !== activeSessionId}
         onSelectSession={handleSelectSession}
+        onPrefetchSession={handlePrefetchSession}
         onRenameSession={async (id, title) => {
           await renameConversation(id, title);
           setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title } : s)));
@@ -1654,11 +2177,16 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         onUpdateSessionState={handleUpdateConversationState}
         onDeleteSession={async (id) => {
           await deleteConversation(id);
+          conversationCache.invalidateThread(authUserIdRef.current || "guest", id);
+          const nextMessages = { ...messagesByIdRef.current };
+          delete nextMessages[id];
+          messagesByIdRef.current = nextMessages;
+          setMessagesById(nextMessages);
           setSessions((prev) => prev.filter((s) => s.id !== id));
           loadedConversationIdsRef.current.delete(id);
           if (activeSessionId === id) {
             setActiveSessionId("");
-            router.replace("/");
+            if (routeConversationIdRef.current === id) navigateConversationRoute(null, { replace: true });
           }
         }}
         onClearGuestSession={handleClearGuestSession}
@@ -1698,9 +2226,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               >
                 {activeSession.title || "Conversation"}
               </span>
-            ) : (
-              <RagvionLogo showWordmark size="sm" className="scale-[0.9]" />
-            )}
+            ) : null}
           </div>
           <button
             type="button"
@@ -1753,9 +2279,14 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             isGuest={isGuest}
             activeSession={activeSession}
             isConversationLoading={conversationLoadingId === activeSessionId}
-            hasOlderMessages={Boolean(activeSession.messageCount && activeSession.messageCount > activeSession.messages.length)}
+            hasOlderMessages={Boolean(
+              hasOlderById[activeSessionId] ??
+              (activeSession.messageCount && activeSession.messageCount > activeSession.messages.length)
+            )}
             loadingOlderMessages={loadingOlderMessages}
             onLoadOlderMessages={handleLoadOlderMessages}
+            getSavedScrollState={getSavedScrollState}
+            onSaveScrollState={handleSaveScrollState}
             greetingSessionKey={greetingSessionKey}
             initialGreeting={initialGreeting}
             documents={documents}
@@ -1765,51 +2296,19 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             onChangeQuery={setQuery}
             onSubmitQuery={handleSubmitQuery}
             selectedContext={selectedContext}
-            onClearSelectedContext={() => setSelectedContext("")}
+            onClearSelectedContext={handleClearSelectedContextMemo}
             onAskAboutSelection={handleAskAboutSelection}
-            onStopGeneration={() => abortControllerRef.current?.abort()}
+            onStopGeneration={handleStopGenerationMemo}
             onRetryPrompt={(prompt, userMessageId) =>
               userMessageId ? handleEditMessage(userMessageId, prompt) : handleSubmitQuery(prompt)
             }
             onEditMessage={handleEditMessage}
             isLoading={isLoading}
             streamingMessageId={streamingMessageId}
-            onFeedback={async ({ messageId, responseId, score, question, answer, reason, comment }) => {
-              if (!responseId) throw new Error("The response reference is missing. Please refresh this chat and try again.");
-              const previousScore = sessions
-                .find((session) => session.id === activeSessionId)
-                ?.messages.find((message) => message.id === messageId)?.feedbackScore;
-              setSessions((prev) =>
-                prev.map((s) =>
-                  s.id === activeSessionId
-                    ? {
-                        ...s,
-                        messages: s.messages.map((m) =>
-                          m.id === messageId ? { ...m, feedbackScore: score } : m
-                        ),
-                      }
-                    : s
-                )
-              );
-              try {
-                if (isGuest) {
-                  await submitGuestResponseFeedback({
-                    guestSessionId: getGuestSessionId(), responseId, question, answer, score, reason, comment,
-                  });
-                } else {
-                  await submitResponseFeedback({ responseId, score, reason, comment });
-                }
-              } catch (error) {
-                setSessions((prev) =>
-                  prev.map((s) => s.id === activeSessionId
-                    ? { ...s, messages: s.messages.map((m) => m.id === messageId ? { ...m, feedbackScore: previousScore } : m) }
-                    : s)
-                );
-                throw error;
-              }
-            }}
-            onOpenDocuments={() => setActiveTab("documents")}
-            onUploadLocalFiles={(fl) => handleUploadFiles(fl)}
+            streamingText={streamingText}
+            onFeedback={handleFeedbackMemo}
+            onOpenDocuments={handleOpenDocumentsTab}
+            onUploadLocalFiles={handleUploadLocalFilesMemo}
             strategy={strategy}
             onChangeStrategy={setStrategy}
             queryMode={queryMode}
@@ -2074,25 +2573,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               goldenSamples={goldenSamples}
               runs={runs}
               evaluationHistoryStats={evaluationHistoryStats}
-              sessionEvaluations={sessions.flatMap((s) =>
-                s.messages.flatMap((m, idx) => {
-                  if (m.role !== "assistant" || !m.responseMeta) return [];
-                  const prevUser = s.messages[idx - 1];
-                  return [
-                    {
-                      id: m.id,
-                      query: prevUser?.content || s.title || "Query",
-                      strategy: m.responseMeta.strategy_used,
-                      mode: m.responseMeta.conversation_mode || "rag",
-                      groundingScore: m.responseMeta.guardrails?.grounding_score ?? null,
-                      isGrounded: m.responseMeta.guardrails?.is_grounded ?? null,
-                      risk: m.responseMeta.guardrails?.hallucination_risk || "low",
-                      citationsCount: m.responseMeta.citations?.length || 0,
-                      latencyMs: m.responseMeta.execution_time_ms || 0,
-                    },
-                  ];
-                })
-              )}
+              sessionEvaluations={sessionEvaluationsMemo}
               benchmarkReport={benchmarkReport}
               benchmarkProgress={benchmarkProgress}
               onRunBenchmark={async (dsId) => {
@@ -2233,7 +2714,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       <SearchConversationsModal
         isOpen={searchModalOpen}
         onClose={handleCloseSearchModal}
-        sessions={sessions}
+        sessions={searchSessions ?? sessions}
         activeSessionId={activeSessionId}
         searchQuery={sessionSearch}
         isSearching={isSearchingSessions}
