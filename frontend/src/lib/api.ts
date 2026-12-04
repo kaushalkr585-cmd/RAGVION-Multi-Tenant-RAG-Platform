@@ -495,8 +495,8 @@ export async function createConversation(title: string, workspaceId?: string): P
   return parseJsonOrThrow(res, "Failed to create conversation");
 }
 
-export async function getConversation(conversationId: string): Promise<any> {
-  const res = await apiFetch(`/chat/conversations/${encodeURIComponent(conversationId)}`);
+export async function getConversation(conversationId: string, signal?: AbortSignal): Promise<any> {
+  const res = await apiFetch(`/chat/conversations/${encodeURIComponent(conversationId)}`, { signal });
   return parseJsonOrThrow(res, "Failed to load conversation");
 }
 
@@ -544,8 +544,19 @@ export async function editConversationMessage(
   return parseJsonOrThrow(res, "Failed to edit message");
 }
 
-export async function getConversationMessages(conversationId: string): Promise<any[]> {
-  const res = await apiFetch(`/chat/conversations/${encodeURIComponent(conversationId)}/messages`);
+export async function getConversationMessages(
+  conversationId: string,
+  options: { limit?: number; offset?: number; beforeMessageId?: string; signal?: AbortSignal } = {}
+): Promise<any[]> {
+  const params = new URLSearchParams({
+    limit: String(options.limit ?? 100),
+    offset: String(options.offset ?? 0),
+  });
+  if (options.beforeMessageId) params.set("before_message_id", options.beforeMessageId);
+  const res = await apiFetch(
+    `/chat/conversations/${encodeURIComponent(conversationId)}/messages?${params.toString()}`,
+    { signal: options.signal }
+  );
   return parseJsonOrThrow(res, "Failed to load messages");
 }
 

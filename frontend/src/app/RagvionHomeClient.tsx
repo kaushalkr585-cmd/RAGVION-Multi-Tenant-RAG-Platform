@@ -146,6 +146,33 @@ function persistDocumentSelection(docs: ManagedDocument[], userId: string, works
   } catch { /* Keep selection in memory when storage is unavailable. */ }
 }
 
+function mapPersistedMessages(messages: any[]): ChatThreadItem[] {
+  return messages.map((message: any) => ({
+    id: message.id,
+    role: message.role,
+    content: message.content,
+    createdAt: message.created_at,
+    responseMeta: message.role === "assistant" ? {
+      answer: message.content,
+      conversation_id: message.conversation_id,
+      sources: message.sources || [],
+      citations: message.citations || [],
+      guardrails: message.guardrails || null,
+      model: "groq",
+      conversation_mode: message.conversation_mode || "rag",
+      source_types: message.source_types || [],
+      retrieval_count: (message.sources || []).length,
+      strategy_used: message.strategy_used || "hybrid",
+      query_mode_used: message.query_mode_used || "rewrite",
+      sub_queries: [],
+      execution_trace: message.execution_trace || [],
+      suggested_follow_ups: [],
+      execution_time_ms: message.latency_ms || 0,
+      trace_id: message.trace_id,
+    } : undefined,
+  }));
+}
+
 export default function RagvionHomePage({ initialGreeting, initialGreetingSessionKey, initialConversationId = null }: RagvionHomePageProps) {
   const router = useRouter();
   const [bootstrapping, setBootstrapping] = useState(true);
@@ -207,7 +234,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const [activeSessionId, setActiveSessionId] = useState<string>("");
+  const [conversationLoadingId, setConversationLoadingId] = useState<string | null>(null);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const conversationRouteLoadRef = useRef(0);
+  const conversationLoadAbortRef = useRef<AbortController | null>(null);
   const loadedConversationIdsRef = useRef(new Set<string>());
   const [greetingSessionKey, setGreetingSessionKey] = useState(initialGreetingSessionKey);
   const [sessionSearch, setSessionSearch] = useState<string>("");
@@ -833,33 +863,77 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     if (initialConversationId) router.push("/");
   };
 
+  const handleLoadOlderMessages = async () => {
+    const conversationId = activeSessionId;
+    const session = sessionsRef.current.find((item) => item.id === conversationId);
+    if (!conversationId || !session || session.messages.length >= (session.messageCount || 0) || loadingOlderMessages) return;
+    setLoadingOlderMessages(true);
+    try {
+      const olderMessages = await getConversationMessages(conversationId, {
+        limit: 100,
+        beforeMessageId: session.messages[0]?.id,
+      });
+      const older = mapPersistedMessages(olderMessages);
+      setSessions((current) => current.map((item) => {
+        if (item.id !== conversationId) return item;
+        const unique = new Map([...older, ...item.messages].map((message) => [message.id, message]));
+        return {
+          ...item,
+          messages: [...unique.values()],
+        };
+      }));
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
+      else setGlobalError(error instanceof Error ? error.message : "Couldn’t load earlier messages.");
+    } finally {
+      setLoadingOlderMessages(false);
+    }
+  };
+
   useEffect(() => {
     const routeRequest = ++conversationRouteLoadRef.current;
     const isCurrentRouteRequest = () => routeRequest === conversationRouteLoadRef.current;
 
     if (!initialConversationId) {
+      conversationLoadAbortRef.current?.abort();
+      conversationLoadAbortRef.current = null;
+      setConversationLoadingId(null);
       setActiveSessionId("");
       setActiveTab("ask");
       return;
     }
-    if (bootstrapping || authStatus === "loading" || (isAuthenticated && conversationsLoading)) return;
+    if (bootstrapping || authStatus === "loading") return;
     if (!isAuthenticated) {
       router.replace(`/auth?mode=login&next=${encodeURIComponent(`/c/${initialConversationId}`)}`);
+      return;
+    }
+    if (conversationsLoading) {
+      setConversationLoadingId(initialConversationId);
       return;
     }
 
     setActiveTab("ask");
     setSelectedContext("");
     setActiveSessionId(initialConversationId);
-    if (streamingConvIdRef.current === initialConversationId || loadedConversationIdsRef.current.has(initialConversationId)) return;
+    if (streamingConvIdRef.current === initialConversationId || loadedConversationIdsRef.current.has(initialConversationId)) {
+      setConversationLoadingId(null);
+      return;
+    }
 
     const requestedUserId = authUserIdRef.current;
+    const controller = new AbortController();
+    conversationLoadAbortRef.current?.abort();
+    conversationLoadAbortRef.current = controller;
+    setConversationLoadingId(initialConversationId);
     void (async () => {
       try {
         let conversation = sessionsRef.current.find((session) => session.id === initialConversationId);
-        if (!conversation) {
-          const details = await getConversation(initialConversationId);
-          if (!isCurrentRouteRequest() || requestedUserId !== authUserIdRef.current) return;
+        const [details, messages] = await Promise.all([
+          conversation ? Promise.resolve(null) : getConversation(initialConversationId, controller.signal),
+          getConversationMessages(initialConversationId, { limit: 100, signal: controller.signal }),
+        ]);
+        if (!isCurrentRouteRequest() || requestedUserId !== authUserIdRef.current) return;
+        if (!conversation && details) {
           conversation = {
             id: details.id,
             workspaceId: details.workspace_id,
@@ -874,39 +948,14 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
           };
           setSessions((prev) => [conversation!, ...prev.filter((session) => session.id !== initialConversationId)]);
         }
-
-        const messages = await getConversationMessages(initialConversationId);
-        if (!isCurrentRouteRequest() || requestedUserId !== authUserIdRef.current) return;
-        const hydratedMessages: ChatThreadItem[] = messages.map((message: any) => ({
-          id: message.id,
-          role: message.role,
-          content: message.content,
-          createdAt: message.created_at,
-          responseMeta: message.role === "assistant" ? {
-            answer: message.content,
-            conversation_id: message.conversation_id,
-            sources: message.sources || [],
-            citations: message.citations || [],
-            guardrails: message.guardrails || null,
-            model: "groq",
-            conversation_mode: message.conversation_mode || "rag",
-            source_types: message.source_types || [],
-            retrieval_count: (message.sources || []).length,
-            strategy_used: message.strategy_used || "hybrid",
-            query_mode_used: message.query_mode_used || "rewrite",
-            sub_queries: [],
-            execution_trace: message.execution_trace || [],
-            suggested_follow_ups: [],
-            execution_time_ms: message.latency_ms || 0,
-            trace_id: message.trace_id,
-          } : undefined,
-        }));
+        const hydratedMessages = mapPersistedMessages(messages);
         setSessions((prev) => prev.map((session) => session.id === initialConversationId
           ? { ...session, messages: hydratedMessages }
           : session));
         loadedConversationIdsRef.current.add(initialConversationId);
       } catch (error) {
         if (!isCurrentRouteRequest() || requestedUserId !== authUserIdRef.current) return;
+        if (controller.signal.aborted) return;
         if (error instanceof ApiError && error.status === 401) {
           router.replace(`/auth?mode=login&next=${encodeURIComponent(`/c/${initialConversationId}`)}`);
           return;
@@ -915,10 +964,16 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
           ? "That conversation is unavailable or you don’t have access to it."
           : error instanceof Error ? error.message : "Couldn’t load this conversation.");
         router.replace("/");
+      } finally {
+        if (isCurrentRouteRequest()) {
+          setConversationLoadingId(null);
+          if (conversationLoadAbortRef.current === controller) conversationLoadAbortRef.current = null;
+        }
       }
     })();
 
     return () => {
+      controller.abort();
       if (routeRequest === conversationRouteLoadRef.current) conversationRouteLoadRef.current += 1;
     };
   }, [initialConversationId, bootstrapping, authStatus, isAuthenticated, conversationsLoading, router]);
@@ -1297,6 +1352,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                     : s
                 )
               );
+              loadedConversationIdsRef.current.add(targetConvId);
             }
           } else {
             const resp = await sendChatCompletion({
@@ -1324,6 +1380,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                   : s
               )
             );
+            loadedConversationIdsRef.current.add(targetConvId);
           }
         }
       } finally {
@@ -1588,7 +1645,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         documentCount={selectedFiles.length}
         sessions={sessions}
         activeSessionId={activeSessionId}
-        isLanding={activeSession.messages.length === 0}
+        isLanding={activeSession.messages.length === 0 && conversationLoadingId !== activeSessionId}
         onSelectSession={handleSelectSession}
         onRenameSession={async (id, title) => {
           await renameConversation(id, title);
@@ -1695,6 +1752,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
           <UnifiedAskView
             isGuest={isGuest}
             activeSession={activeSession}
+            isConversationLoading={conversationLoadingId === activeSessionId}
+            hasOlderMessages={Boolean(activeSession.messageCount && activeSession.messageCount > activeSession.messages.length)}
+            loadingOlderMessages={loadingOlderMessages}
+            onLoadOlderMessages={handleLoadOlderMessages}
             greetingSessionKey={greetingSessionKey}
             initialGreeting={initialGreeting}
             documents={documents}

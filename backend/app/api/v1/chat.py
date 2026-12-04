@@ -10,7 +10,7 @@ from uuid import uuid4
 import anyio
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -271,7 +271,7 @@ def _persist_chat_exchange(
     response_model=List[ConversationOut],
     summary="List persisted conversations",
 )
-async def list_conversations(
+def list_conversations(
     workspace_id: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None),
     archived: bool = Query(default=False),
@@ -332,14 +332,20 @@ async def list_conversations(
         if convs
         else {}
     )
+    message_counts = (
+        dict(
+            db.query(MessageRecord.conversation_id, func.count(MessageRecord.id))
+            .filter(MessageRecord.conversation_id.in_([c.id for c in convs]))
+            .group_by(MessageRecord.conversation_id)
+            .all()
+        )
+        if convs
+        else {}
+    )
 
     result: List[ConversationOut] = []
     for c in convs:
-        msg_count = (
-            db.query(MessageRecord)
-            .filter(MessageRecord.conversation_id == c.id)
-            .count()
-        )
+        msg_count = message_counts.get(c.id, 0)
         result.append(
             ConversationOut(
                 id=c.id,
@@ -365,7 +371,7 @@ async def list_conversations(
     status_code=status.HTTP_201_CREATED,
     summary="Create new conversation",
 )
-async def create_conversation(
+def create_conversation(
     payload: ConversationCreateRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -392,7 +398,7 @@ async def create_conversation(
     response_model=ConversationOut,
     summary="Get an owned conversation",
 )
-async def get_conversation(
+def get_conversation(
     conversation_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -445,7 +451,7 @@ async def get_conversation(
     response_model=ConversationOut,
     summary="Rename conversation",
 )
-async def update_conversation(
+def update_conversation(
     conversation_id: str,
     payload: ConversationUpdateRequest,
     current_user: User = Depends(get_current_user),
@@ -486,7 +492,7 @@ async def update_conversation(
     status_code=status.HTTP_200_OK,
     summary="Delete conversation",
 )
-async def delete_conversation(
+def delete_conversation(
     conversation_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -513,7 +519,7 @@ async def delete_conversation(
     "/conversations/{conversation_id}/messages/{message_id}",
     summary="Edit a user message and discard its later turns",
 )
-async def edit_user_message(
+def edit_user_message(
     conversation_id: str,
     message_id: str,
     payload: EditMessageRequest,
@@ -564,7 +570,7 @@ async def edit_user_message(
     response_model=ConversationOut,
     summary="Update sidebar conversation state",
 )
-async def update_conversation_state(
+def update_conversation_state(
     conversation_id: str,
     payload: ConversationStateUpdateRequest,
     current_user: User = Depends(get_current_user),
@@ -634,10 +640,11 @@ async def update_conversation_state(
     response_model=List[MessageOut],
     summary="Load persisted messages",
 )
-async def get_conversation_messages(
+def get_conversation_messages(
     conversation_id: str,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    before_message_id: Optional[str] = Query(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> List[MessageOut]:
@@ -655,14 +662,34 @@ async def get_conversation_messages(
             status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found."
         )
 
-    rows = (
-        db.query(MessageRecord)
-        .filter(MessageRecord.conversation_id == conv.id)
-        .order_by(MessageRecord.created_at.asc(), MessageRecord.id.asc())
-        .offset(offset)
-        .limit(limit)
-        .all()
+    message_query = db.query(MessageRecord).filter(MessageRecord.conversation_id == conv.id)
+    if before_message_id:
+        cursor = (
+            db.query(MessageRecord.created_at, MessageRecord.id)
+            .filter(
+                MessageRecord.conversation_id == conv.id,
+                MessageRecord.id == before_message_id,
+            )
+            .first()
+        )
+        if not cursor:
+            raise HTTPException(status_code=404, detail="Message cursor not found.")
+        message_query = message_query.filter(
+            or_(
+                MessageRecord.created_at < cursor.created_at,
+                and_(
+                    MessageRecord.created_at == cursor.created_at,
+                    MessageRecord.id < cursor.id,
+                ),
+            )
+        )
+    message_query = message_query.order_by(
+        MessageRecord.created_at.desc(), MessageRecord.id.desc()
     )
+    if not before_message_id and offset:
+        message_query = message_query.offset(offset)
+    rows = message_query.limit(limit).all()
+    rows.reverse()
     return [
         MessageOut(
             id=r.id,
@@ -1292,9 +1319,12 @@ async def chat_stream(
                 metadata={"query_mode": effective_query_mode},
             ) as query_span:
                 if effective_query_mode == "rewrite":
-                    transformed_query = await workflow.transformer.rewrite_query(
-                        sanitized_query, history_for_generation
-                    )
+                    if route_decision.uses_conversation_context:
+                        transformed_query = await workflow.transformer.rewrite_query(
+                            sanitized_query, history_for_generation
+                        )
+                    else:
+                        trace.append("query_rewrite_skipped:self_contained_query")
                 elif effective_query_mode == "decompose":
                     sub_queries = await workflow.transformer.decompose_query(
                         sanitized_query

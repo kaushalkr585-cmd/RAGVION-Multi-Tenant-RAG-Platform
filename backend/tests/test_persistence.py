@@ -100,6 +100,14 @@ def test_conversation_and_message_persistence(client: TestClient) -> None:
     assert msgs[1]["role"] == "assistant"
     assert len(msgs[1]["sources"]) >= 1
     assert client.get(f"/api/v1/chat/conversations/{conv_id}").json()["message_count"] == 12
+    recent_page = client.get(f"/api/v1/chat/conversations/{conv_id}/messages?limit=4").json()
+    older_page = client.get(f"/api/v1/chat/conversations/{conv_id}/messages?limit=4&offset=4").json()
+    cursor_page = client.get(
+        f"/api/v1/chat/conversations/{conv_id}/messages?limit=4&before_message_id={recent_page[0]['id']}"
+    ).json()
+    assert [row["id"] for row in recent_page] == [row["id"] for row in msgs[-4:]]
+    assert [row["id"] for row in older_page] == [row["id"] for row in msgs[-8:-4]]
+    assert [row["id"] for row in cursor_page] == [row["id"] for row in msgs[-8:-4]]
 
     # Rename & list conversations
     ren = client.patch(f"/api/v1/chat/conversations/{conv_id}", json={"title": "Renamed Qdrant Thread"})

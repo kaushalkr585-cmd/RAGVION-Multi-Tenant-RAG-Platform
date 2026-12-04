@@ -32,6 +32,10 @@ import {
 interface UnifiedAskViewProps {
   isGuest: boolean;
   activeSession: ChatSession;
+  isConversationLoading?: boolean;
+  hasOlderMessages?: boolean;
+  loadingOlderMessages?: boolean;
+  onLoadOlderMessages?: () => Promise<void>;
   greetingSessionKey: string;
   initialGreeting: DynamicGreeting;
   documents: ManagedDocument[];
@@ -64,6 +68,10 @@ interface UnifiedAskViewProps {
 export function UnifiedAskView({
   isGuest,
   activeSession,
+  isConversationLoading = false,
+  hasOlderMessages = false,
+  loadingOlderMessages = false,
+  onLoadOlderMessages,
   greetingSessionKey,
   initialGreeting,
   documents,
@@ -118,7 +126,7 @@ export function UnifiedAskView({
   const prevMsgCountRef = useRef<number>(0);
 
   const selectedFiles = documents.filter((d) => d.selected && d.status === "completed");
-  const isLanding = activeSession.messages.length === 0;
+  const isLanding = activeSession.messages.length === 0 && !isConversationLoading;
 
   // Select one fresh greeting as soon as the page session key is ready. Do not
   // wait for account/workspace bootstrap, which can take several seconds.
@@ -185,6 +193,16 @@ export function UnifiedAskView({
       }
     }
     lastScrollTopRef.current = scrollTop;
+  };
+
+  const handleLoadOlderMessages = async () => {
+    const container = messagesContainerRef.current;
+    const previousHeight = container?.scrollHeight || 0;
+    const previousTop = container?.scrollTop || 0;
+    await onLoadOlderMessages?.();
+    requestAnimationFrame(() => {
+      if (container) container.scrollTop = previousTop + container.scrollHeight - previousHeight;
+    });
   };
 
   const jumpToPresent = () => {
@@ -467,6 +485,24 @@ export function UnifiedAskView({
                 className="h-full overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-8 pt-5 pb-14 md:pb-8"
               >
                 <div className="max-w-[760px] w-full min-w-0 mx-auto space-y-6">
+                {isConversationLoading && activeSession.messages.length === 0 && (
+                  <div className="min-h-48 flex items-center justify-center gap-2 text-sm text-muted" role="status">
+                    <span className="h-4 w-4 rounded-full border-2 border-current border-t-transparent animate-spin" />
+                    <span>Loading conversation…</span>
+                  </div>
+                )}
+                {hasOlderMessages && onLoadOlderMessages && (
+                  <div className="flex justify-center">
+                    <button
+                      type="button"
+                      onClick={() => void handleLoadOlderMessages()}
+                      disabled={loadingOlderMessages}
+                      className="px-3 py-1.5 rounded-lg text-xs text-secondary hover:text-ink hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                    >
+                      {loadingOlderMessages ? "Loading earlier messages…" : "Load earlier messages"}
+                    </button>
+                  </div>
+                )}
                 {activeSession.messages.map((msg, idx) => {
                   if (msg.role === "user") {
                     return (

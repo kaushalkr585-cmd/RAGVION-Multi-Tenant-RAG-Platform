@@ -58,7 +58,43 @@ interface SidebarProps {
   onSignOut: () => Promise<void>;
 }
 
-export function Sidebar({
+function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps): boolean {
+  if (
+    previous.authStatus !== next.authStatus ||
+    previous.authError !== next.authError ||
+    previous.conversationsLoading !== next.conversationsLoading ||
+    previous.collapsed !== next.collapsed ||
+    previous.mobileOpen !== next.mobileOpen ||
+    previous.activeTab !== next.activeTab ||
+    previous.documentCount !== next.documentCount ||
+    previous.activeSessionId !== next.activeSessionId ||
+    previous.isLanding !== next.isLanding ||
+    previous.isGuest !== next.isGuest ||
+    previous.userName !== next.userName ||
+    previous.userEmail !== next.userEmail ||
+    previous.avatarUrl !== next.avatarUrl ||
+    previous.sessions.length !== next.sessions.length
+  ) return false;
+
+  for (let i = 0; i < previous.sessions.length; i += 1) {
+    const left = previous.sessions[i];
+    const right = next.sessions[i];
+    if (
+      left.id !== right.id ||
+      left.workspaceId !== right.workspaceId ||
+      left.title !== right.title ||
+      left.updatedAt !== right.updatedAt ||
+      left.messageCount !== right.messageCount ||
+      left.isPinned !== right.isPinned ||
+      left.isUnread !== right.isUnread ||
+      left.isArchived !== right.isArchived ||
+      left.pinnedAt !== right.pinnedAt
+    ) return false;
+  }
+  return true;
+}
+
+export const Sidebar = React.memo(function Sidebar({
   authStatus,
   authError,
   onRetryAuth,
@@ -781,5 +817,5 @@ export function Sidebar({
       />
     </>
   );
-}
+}, areSidebarPropsEqual);
 

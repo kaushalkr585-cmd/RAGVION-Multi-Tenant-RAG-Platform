@@ -166,4 +166,10 @@ export const UserMessage = React.memo(function UserMessage({
       </div>
     </div>
   );
-});
+}, (previous, next) =>
+  previous.id === next.id &&
+  previous.content === next.content &&
+  previous.selectedContext === next.selectedContext &&
+  previous.createdAt === next.createdAt &&
+  previous.isLoading === next.isLoading
+);
