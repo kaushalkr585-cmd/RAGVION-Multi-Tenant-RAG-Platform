@@ -247,6 +247,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   );
   const routeConversationIdRef = useRef<string | null>(routeConversationId);
   routeConversationIdRef.current = routeConversationId;
+  const prevRouteConversationIdRef = useRef<string | null>(routeConversationId);
   const [bootstrapping, setBootstrapping] = useState(true);
   const [authStatus, setAuthStatus] = useState<AuthInitializationState>("loading");
   const [authError, setAuthError] = useState<string | null>(null);
@@ -1349,6 +1350,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     const routeRequest = ++conversationRouteLoadRef.current;
     const isCurrentRouteRequest = () => routeRequest === conversationRouteLoadRef.current;
     const targetConvId = routeConversationId;
+    const prevConvId = prevRouteConversationIdRef.current;
+    prevRouteConversationIdRef.current = targetConvId;
 
     if (!targetConvId) {
       if (activeRouteFetchConvRef.current && authUserIdRef.current) {
@@ -1357,7 +1360,9 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       }
       setConversationLoadingId(null);
       setActiveSessionId("");
-      setActiveTab("ask");
+      if (prevConvId !== null) {
+        setActiveTab("ask");
+      }
       return;
     }
     if (bootstrapping || authStatus === "loading") return;

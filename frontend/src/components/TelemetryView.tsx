@@ -996,7 +996,7 @@ export function TelemetryView({
                           onClick={() =>
                             setExpandedSpanId((prev) => (prev === sp.span_id ? null : sp.span_id))
                           }
-                          className={`w-full pl-4 pr-2.5 py-2.5 ${isChildSpan ? "sm:pl-9" : ""} text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer flex items-center gap-3 min-w-0`}
+                          className={`w-full pl-4 pr-1.5 py-2.5 ${isChildSpan ? "sm:pl-9" : ""} text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer flex items-center gap-3 min-w-0`}
                         >
                           {/* Expand Chevron & Stage Status Icon */}
                           <span className="shrink-0 text-muted flex items-center gap-1.5">
