@@ -925,7 +925,7 @@ export function TelemetryView({
       <div className="min-w-0">
         <section className={`${surfaceClass} min-w-0 overflow-hidden`}>
           <div className={subHeaderClass}>
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex items-baseline gap-2 min-w-0">
               <h2 className="text-[13.5px] font-semibold text-ink m-0">
                 {isGuest ? "Session Trace Waterfall" : "Persisted Trace Waterfall"}
               </h2>
@@ -960,11 +960,11 @@ export function TelemetryView({
             </div>
           ) : (
             <div className="min-w-0">
-              <div className="px-4 py-2 border-b border-black/[0.05] dark:border-white/[0.06] bg-black/[0.015] dark:bg-white/[0.02] flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-muted">
+              <div className="px-4 py-2 border-b border-black/[0.05] dark:border-white/[0.06] bg-black/[0.015] dark:bg-white/[0.02] flex flex-wrap items-center justify-between gap-3 font-mono text-[11px] text-muted">
                 <span className="truncate">Trace: {activeTrace.trace_id}</span>
-                <div className="flex items-center gap-4 shrink-0 tabular-nums">
-                  <span>Token estimate: ~{activeTrace.token_usage.total_tokens}</span>
-                  <span>{activeTrace.status || "completed"}</span>
+                <div className="flex items-center gap-3 shrink-0 tabular-nums">
+                  <span className="text-right">Token estimate: ~{activeTrace.token_usage.total_tokens}</span>
+                  <span className="w-[68px] text-right">{activeTrace.status || "completed"}</span>
                 </div>
               </div>
 
@@ -973,7 +973,7 @@ export function TelemetryView({
                   Completed in {formatDurationMs(activeTrace.total_duration_ms)} ({activeTrace.name}).
                 </div>
               ) : (
-                <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06] max-h-[420px] overflow-y-auto">
+                <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06] max-h-[420px] overflow-y-auto ragvion-scrollbar">
                   {[...activeTrace.spans]
                     .sort((a, b) => (Date.parse(a.start_time || "") || 0) - (Date.parse(b.start_time || "") || 0))
                     .map((sp) => {
@@ -996,7 +996,7 @@ export function TelemetryView({
                           onClick={() =>
                             setExpandedSpanId((prev) => (prev === sp.span_id ? null : sp.span_id))
                           }
-                          className={`w-full px-4 py-2.5 ${isChildSpan ? "sm:pl-8" : ""} text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer flex items-center gap-3 min-w-0`}
+                          className={`w-full pl-4 pr-2.5 py-2.5 ${isChildSpan ? "sm:pl-9" : ""} text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer flex items-center gap-3 min-w-0`}
                         >
                           {/* Expand Chevron & Stage Status Icon */}
                           <span className="shrink-0 text-muted flex items-center gap-1.5">
@@ -1055,7 +1055,7 @@ export function TelemetryView({
                         </button>
 
                         {isExpanded && (
-                          <div className="px-4 pb-3 pt-1 pl-11 bg-black/[0.015] dark:bg-white/[0.02] border-t border-black/[0.04] dark:border-white/[0.05] text-[11px] font-mono space-y-1.5 min-w-0">
+                          <div className="pr-4 pb-3 pt-1.5 pl-[62px] bg-black/[0.015] dark:bg-white/[0.02] border-t border-black/[0.04] dark:border-white/[0.05] text-[11px] font-mono space-y-1.5 min-w-0">
                             <div className="flex flex-wrap gap-x-5 gap-y-1 text-muted">
                               <span>
                                 Type: <span className="text-ink">{sp.span_type}</span>
