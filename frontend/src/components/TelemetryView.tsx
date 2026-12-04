@@ -978,7 +978,6 @@ export function TelemetryView({
                     .sort((a, b) => (Date.parse(a.start_time || "") || 0) - (Date.parse(b.start_time || "") || 0))
                     .map((sp) => {
                     const parsed = parseTraceSpan(sp);
-                    const isChildSpan = Boolean(sp.parent_span_id && sp.parent_span_id !== activeTrace.trace_id);
                     const total = activeTrace.total_duration_ms || 1;
                     const sharePct = Math.min(100, Math.max(0, (sp.duration_ms / total) * 100));
                     const durationRatio = Math.min(1, Math.max(0, sp.duration_ms / maxTraceSpanDuration));
@@ -996,7 +995,7 @@ export function TelemetryView({
                           onClick={() =>
                             setExpandedSpanId((prev) => (prev === sp.span_id ? null : sp.span_id))
                           }
-                          className={`w-full pl-4 pr-1.5 py-2.5 ${isChildSpan ? "sm:pl-9" : ""} text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer flex items-center gap-3 min-w-0`}
+                          className="w-full pl-4 pr-1.5 py-2.5 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer flex items-center gap-3 min-w-0"
                         >
                           {/* Expand Chevron & Stage Status Icon */}
                           <span className="shrink-0 text-muted flex items-center gap-1.5">
