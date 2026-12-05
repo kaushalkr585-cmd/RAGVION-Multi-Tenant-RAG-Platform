@@ -29,7 +29,3 @@ Thumbs.db
 backend/storage/
 backend/data/
 
-# Local docs & launcher scripts
-Elite_Agentic_AI_Roadmap_2026_2027.pdf
-Production_RAG_Phase_0_Architecture.pdf
-start_ragvion.bat
