@@ -2,46 +2,13 @@
 
 Ragvion is a multi-tenant Retrieval-Augmented Generation (RAG) application built with Next.js and FastAPI. It ingests PDF, Word, Markdown, plain-text, CSV, and Excel files into hybrid dense/sparse search indexes, routes incoming questions between document-grounded retrieval and general LLM responses, and ships with a background RAGAS benchmark runner and span-level trace inspector.
 
-## Screenshots
-
-### Ask Workspace & Grounded Citations
-
-Landing workspace with fanned attached document cards, prompt tuning controls (`Hybrid + Rerank · k=4`), and suggested document queries:
-
-![Ask Workspace and Prompt Composer](docs/screenshots/ask-workspace.png)
-
-Document-grounded response with clickable inline `[2]` / `[4]` citations, grouped source pills, and the side **Source Inspector** displaying snippet provenance (`cross_encoder`) and the **LangGraph DAG Trace**:
-
 ![Grounded Chat Response and Source Inspector](docs/screenshots/source-inspector-chat.jpg)
-
-### Knowledge Workspace & Google Drive Connector
-
-Workspace document list (`Default Knowledge Base`) showing chunk counts, readiness status, and workspace chunking strategy controls:
-
-![Knowledge Workspace Documents and Chunking Strategy](docs/screenshots/knowledge-workspace.png)
-
-Connected Google Drive source browser with `Sync Now`, folder pinning, search, and per-file `Import` actions:
-
-![Connected Google Drive Sources](docs/screenshots/google-drive-connector.png)
-
-### Evaluation & Observability
-
-Summary KPIs and **RAGAS Strategy Evaluation Matrix** comparing `hybrid`, `dense`, `hybrid_rerank`, and `bm25` across faithfulness, relevance, precision, recall, composite score, and latency:
-
-![Evaluation and Observability Strategy Matrix](docs/screenshots/ragas-evaluation-matrix.png)
-
-**Live Session Query Signals** recording runtime grounding scores, hallucination risk, citation counts, and latency per query:
-
-![Live Session Query Signals](docs/screenshots/live-query-signals.jpg)
-
-**Persisted Trace Waterfall** breaking down aligned retrieval and guardrail span timings alongside **Custom Evaluation Datasets** and the built-in **Golden Evaluation Dataset**:
-
-![Persisted Trace Waterfall and Evaluation Datasets](docs/screenshots/trace-waterfall-datasets.png)
+*Document-grounded response with inline `[2]` / `[4]` citations, grouped source pills, side **Source Inspector** (`cross_encoder`), and **LangGraph DAG Trace**.*
 
 ## Table of Contents
 
-- [Screenshots](#screenshots)
 - [Overview](#overview)
+- [Interface Gallery](#interface-gallery)
 - [Key Features](#key-features)
 - [How Ragvion Works](#how-ragvion-works)
 - [Architecture](#architecture)
@@ -66,6 +33,18 @@ Ragvion was built to handle those everyday failure modes inside one codebase:
 - **Hybrid lexical + semantic recall:** Dense embeddings miss exact identifiers and SKUs; BM25 misses synonyms. Ragvion runs both in parallel, fuses them via Reciprocal Rank Fusion (RRF), and reranks candidates with a cross-encoder.
 - **Measurable retrieval quality:** Instead of tuning chunk sizes or retrieval strategies blind, Ragvion persists per-stage latency spans and runs asynchronous multi-strategy RAGAS evaluations via a dedicated database-backed worker.
 - **Workspace & guest boundaries:** Authenticated users get workspace-scoped persistent storage (PostgreSQL or SQLite + Qdrant), while unauthenticated visitors can test uploads and chat in an ephemeral 30-minute guest sandbox.
+
+## Interface Gallery
+
+| Ask Workspace & Prompt Composer | Knowledge Workspace & Chunking |
+| :---: | :---: |
+| ![Ask Workspace and Prompt Composer](docs/screenshots/ask-workspace.png) | ![Knowledge Workspace Documents and Chunking Strategy](docs/screenshots/knowledge-workspace.png) |
+| Fanned attached document cards, `Hybrid + Rerank · k=4` composer controls, and suggested queries. | Workspace documents (`Default Knowledge Base`), chunk counts, readiness status, and chunking strategy cards. |
+
+| Connected Sources (Google Drive) | Live Session Query Signals |
+| :---: | :---: |
+| ![Connected Google Drive Sources](docs/screenshots/google-drive-connector.png) | ![Live Session Query Signals](docs/screenshots/live-query-signals.jpg) |
+| Per-user OAuth connection, `Sync Now`, folder pinning, search, and per-file `Import` actions. | Runtime grounding scores, hallucination risk (`low` / `medium`), citation counts, and per-query latency. |
 
 ## Key Features
 
@@ -493,12 +472,16 @@ overall_rag_score = 0.30 * faithfulness + 0.25 * answer_relevance + 0.25 * conte
 
 If a benchmark hits rate-limit 429s mid-run or a worker restarts unexpectedly, completed per-case metrics stay saved in `evaluation_runs.metrics_json`. Users can click **Resume failed cases** (`POST /api/v1/evaluation/runs/{run_id}/resume`) without re-running completed samples.
 
+![Evaluation and Observability Strategy Matrix](docs/screenshots/ragas-evaluation-matrix.png)
+
 ### Tracing, Waterfalls & Alerts (`backend/app/observability/`)
 
 - **Persisted execution waterfalls:** Every RAG request records hierarchical spans (`Input Validation`, `Query Routing`, `Query Processing`, `Retrieval` with nested `Query Embedding`, `Vector Search`, `BM25 Retrieval`, `Reciprocal Rank Fusion`, `Cross-Encoder Reranking` sub-spans, `Relevance Filtering`, `Context Assembly`, `LLM Generation And Streaming`, `Grounding Validation And Citation Extraction`, and `Response Delivery`).
 - **Dual-mode Langfuse export:** Traces persist locally to `trace_logs` in SQL even when `LANGFUSE_MOCK_MODE=true`. Setting live Langfuse keys dispatches traces in background daemon threads without blocking HTTP responses.
 - **PII redaction:** When `LANGFUSE_MASK_PII=true`, `PIIMasker` strips emails, `gsk_`/`sk-` keys, phone numbers, and 13–16 digit card numbers before trace persistence or export.
 - **Negative feedback alerts:** Thumbs-down ratings store structured reasons in `response_feedback` and enqueue background Resend email alerts (with idempotency keys and exponential retry) when `RESEND_API_KEY` and `OWNER_NOTIFICATION_EMAIL` are configured.
+
+![Persisted Trace Waterfall and Evaluation Datasets](docs/screenshots/trace-waterfall-datasets.png)
 
 ## Future Improvements
 
