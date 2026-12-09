@@ -131,7 +131,7 @@ flowchart LR
 │   ├── requirements.txt            # Pinned runtime dependencies
 │   ├── requirements-dev.txt        # Test, lint, and audit dependencies
 │   └── serve.py                    # Dual-stack IPv6/IPv4 Uvicorn dev launcher (watches app/ only)
-├── docs/                           # Architecture notes, milestone history, DEPLOYMENT.md
+├── docs/                           # Architecture notes, milestone history, DEPLOYMENT.md, screenshots/
 ├── frontend/
 │   ├── public/                     # pdf.worker.min.mjs and Google Drive asset
 │   ├── scripts/smooth-stream.test.mjs
@@ -466,12 +466,39 @@ If a benchmark hits rate-limit 429s mid-run or a worker restarts unexpectedly, c
 
 ## Screenshots
 
-No screenshots are committed to the repository yet. When adding captures, place PNG/WebP files under `docs/screenshots/` and replace the placeholders below:
+### Ask Workspace & Grounded Citations
 
-- **[Placeholder: Ask Workspace & Source Inspector]** — Active chat stream with inline `[Source N]` citations, provenance pill, and side Source Inspector showing retrieved snippets and LangGraph execution steps.
-- **[Placeholder: Interactive Multi-Format Document Preview]** — `DocumentPreviewModal` rendering uploaded PDF pages, DOCX sections, Markdown, and multi-sheet spreadsheets from the prompt composer's fanned attachment cards.
-- **[Placeholder: Evaluation & Trace Waterfall]** — `TelemetryView` displaying the RAGAS strategy comparison matrix, queued benchmark progress, and expandable per-stage latency spans.
-- **[Placeholder: Connected Sources (Google Drive)]** — `VaultView` showing OAuth status, folder breadcrumbs, Google Picker selection, and incremental sync counters.
+Landing workspace with fanned attached document cards, prompt tuning controls (`Hybrid + Rerank · k=4`), and suggested document queries:
+
+![Ask Workspace and Prompt Composer](docs/screenshots/ask-workspace.png)
+
+Document-grounded response with clickable inline `[2]` / `[4]` citations, grouped source pills, and the side **Source Inspector** displaying snippet provenance (`cross_encoder`) and the **LangGraph DAG Trace**:
+
+![Grounded Chat Response and Source Inspector](docs/screenshots/source-inspector-chat.jpg)
+
+### Knowledge Workspace & Google Drive Connector
+
+Workspace document list (`Default Knowledge Base`) showing chunk counts, readiness status, and workspace chunking strategy controls:
+
+![Knowledge Workspace Documents and Chunking Strategy](docs/screenshots/knowledge-workspace.png)
+
+Connected Google Drive source browser with `Sync Now`, folder pinning, search, and per-file `Import` actions:
+
+![Connected Google Drive Sources](docs/screenshots/google-drive-connector.png)
+
+### Evaluation & Observability
+
+Summary KPIs and **RAGAS Strategy Evaluation Matrix** comparing `hybrid`, `dense`, `hybrid_rerank`, and `bm25` across faithfulness, relevance, precision, recall, composite score, and latency:
+
+![Evaluation and Observability Strategy Matrix](docs/screenshots/ragas-evaluation-matrix.png)
+
+**Live Session Query Signals** recording runtime grounding scores, hallucination risk, citation counts, and latency per query:
+
+![Live Session Query Signals](docs/screenshots/live-query-signals.jpg)
+
+**Persisted Trace Waterfall** breaking down aligned retrieval and guardrail span timings alongside **Custom Evaluation Datasets** and the built-in **Golden Evaluation Dataset**:
+
+![Persisted Trace Waterfall and Evaluation Datasets](docs/screenshots/trace-waterfall-datasets.png)
 
 ## Future Improvements
 
