@@ -2,8 +2,45 @@
 
 Ragvion is a multi-tenant Retrieval-Augmented Generation (RAG) application built with Next.js and FastAPI. It ingests PDF, Word, Markdown, plain-text, CSV, and Excel files into hybrid dense/sparse search indexes, routes incoming questions between document-grounded retrieval and general LLM responses, and ships with a background RAGAS benchmark runner and span-level trace inspector.
 
+## Screenshots
+
+### Ask Workspace & Grounded Citations
+
+Landing workspace with fanned attached document cards, prompt tuning controls (`Hybrid + Rerank · k=4`), and suggested document queries:
+
+![Ask Workspace and Prompt Composer](docs/screenshots/ask-workspace.png)
+
+Document-grounded response with clickable inline `[2]` / `[4]` citations, grouped source pills, and the side **Source Inspector** displaying snippet provenance (`cross_encoder`) and the **LangGraph DAG Trace**:
+
+![Grounded Chat Response and Source Inspector](docs/screenshots/source-inspector-chat.jpg)
+
+### Knowledge Workspace & Google Drive Connector
+
+Workspace document list (`Default Knowledge Base`) showing chunk counts, readiness status, and workspace chunking strategy controls:
+
+![Knowledge Workspace Documents and Chunking Strategy](docs/screenshots/knowledge-workspace.png)
+
+Connected Google Drive source browser with `Sync Now`, folder pinning, search, and per-file `Import` actions:
+
+![Connected Google Drive Sources](docs/screenshots/google-drive-connector.png)
+
+### Evaluation & Observability
+
+Summary KPIs and **RAGAS Strategy Evaluation Matrix** comparing `hybrid`, `dense`, `hybrid_rerank`, and `bm25` across faithfulness, relevance, precision, recall, composite score, and latency:
+
+![Evaluation and Observability Strategy Matrix](docs/screenshots/ragas-evaluation-matrix.png)
+
+**Live Session Query Signals** recording runtime grounding scores, hallucination risk, citation counts, and latency per query:
+
+![Live Session Query Signals](docs/screenshots/live-query-signals.jpg)
+
+**Persisted Trace Waterfall** breaking down aligned retrieval and guardrail span timings alongside **Custom Evaluation Datasets** and the built-in **Golden Evaluation Dataset**:
+
+![Persisted Trace Waterfall and Evaluation Datasets](docs/screenshots/trace-waterfall-datasets.png)
+
 ## Table of Contents
 
+- [Screenshots](#screenshots)
 - [Overview](#overview)
 - [Key Features](#key-features)
 - [How Ragvion Works](#how-ragvion-works)
@@ -16,7 +53,6 @@ Ragvion is a multi-tenant Retrieval-Augmented Generation (RAG) application built
 - [RAG Pipeline Internals](#rag-pipeline-internals)
 - [API Overview](#api-overview)
 - [Evaluation and Observability](#evaluation-and-observability)
-- [Screenshots](#screenshots)
 - [Future Improvements](#future-improvements)
 - [Contributing](#contributing)
 
@@ -463,42 +499,6 @@ If a benchmark hits rate-limit 429s mid-run or a worker restarts unexpectedly, c
 - **Dual-mode Langfuse export:** Traces persist locally to `trace_logs` in SQL even when `LANGFUSE_MOCK_MODE=true`. Setting live Langfuse keys dispatches traces in background daemon threads without blocking HTTP responses.
 - **PII redaction:** When `LANGFUSE_MASK_PII=true`, `PIIMasker` strips emails, `gsk_`/`sk-` keys, phone numbers, and 13–16 digit card numbers before trace persistence or export.
 - **Negative feedback alerts:** Thumbs-down ratings store structured reasons in `response_feedback` and enqueue background Resend email alerts (with idempotency keys and exponential retry) when `RESEND_API_KEY` and `OWNER_NOTIFICATION_EMAIL` are configured.
-
-## Screenshots
-
-### Ask Workspace & Grounded Citations
-
-Landing workspace with fanned attached document cards, prompt tuning controls (`Hybrid + Rerank · k=4`), and suggested document queries:
-
-![Ask Workspace and Prompt Composer](docs/screenshots/ask-workspace.png)
-
-Document-grounded response with clickable inline `[2]` / `[4]` citations, grouped source pills, and the side **Source Inspector** displaying snippet provenance (`cross_encoder`) and the **LangGraph DAG Trace**:
-
-![Grounded Chat Response and Source Inspector](docs/screenshots/source-inspector-chat.jpg)
-
-### Knowledge Workspace & Google Drive Connector
-
-Workspace document list (`Default Knowledge Base`) showing chunk counts, readiness status, and workspace chunking strategy controls:
-
-![Knowledge Workspace Documents and Chunking Strategy](docs/screenshots/knowledge-workspace.png)
-
-Connected Google Drive source browser with `Sync Now`, folder pinning, search, and per-file `Import` actions:
-
-![Connected Google Drive Sources](docs/screenshots/google-drive-connector.png)
-
-### Evaluation & Observability
-
-Summary KPIs and **RAGAS Strategy Evaluation Matrix** comparing `hybrid`, `dense`, `hybrid_rerank`, and `bm25` across faithfulness, relevance, precision, recall, composite score, and latency:
-
-![Evaluation and Observability Strategy Matrix](docs/screenshots/ragas-evaluation-matrix.png)
-
-**Live Session Query Signals** recording runtime grounding scores, hallucination risk, citation counts, and latency per query:
-
-![Live Session Query Signals](docs/screenshots/live-query-signals.jpg)
-
-**Persisted Trace Waterfall** breaking down aligned retrieval and guardrail span timings alongside **Custom Evaluation Datasets** and the built-in **Golden Evaluation Dataset**:
-
-![Persisted Trace Waterfall and Evaluation Datasets](docs/screenshots/trace-waterfall-datasets.png)
 
 ## Future Improvements
 
