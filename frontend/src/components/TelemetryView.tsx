@@ -666,18 +666,18 @@ export function TelemetryView({
               </div>
             </div>
 
-            <div className="h-2 rounded-full bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
+            <div className="h-2 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
               <div
-                className={`h-full transition-[width] duration-300 ${
+                className={`h-full rounded-full transition-[width] duration-300 ${
                   isCancelled
-                    ? "bg-amber-400/80"
+                    ? "bg-amber-400"
                     : isFailed
-                    ? "bg-red-400/80"
+                    ? "bg-red-500"
                     : isCompleted
-                    ? "bg-emerald-500/80"
-                    : "bg-ink/80"
+                    ? "bg-emerald-500"
+                    : "bg-ink"
                 }`}
-                style={{ width: `${progressPct}%` }}
+                style={{ width: `${isActive && progressPct === 0 ? 2 : progressPct}%` }}
               />
             </div>
 
@@ -715,16 +715,16 @@ export function TelemetryView({
                           {doneCount}/{sp.total} · {stLabel}
                         </span>
                       </div>
-                      <div className="mt-1.5 h-1 rounded-full bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
+                      <div className="mt-1.5 h-1 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
                         <div
-                          className={`h-full transition-[width] duration-300 ${
+                          className={`h-full rounded-full transition-[width] duration-300 ${
                             st === "cancelled"
-                              ? "bg-amber-400/75"
+                              ? "bg-amber-400"
                               : st === "failed"
-                              ? "bg-red-400/75"
+                              ? "bg-red-500"
                               : st === "completed"
-                              ? "bg-emerald-500/75"
-                              : "bg-ink/70"
+                              ? "bg-emerald-500"
+                              : "bg-ink"
                           }`}
                           style={{ width: `${Math.min(100, pct)}%` }}
                         />

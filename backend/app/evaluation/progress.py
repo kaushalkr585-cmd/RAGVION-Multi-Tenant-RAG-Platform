@@ -196,6 +196,8 @@ def compute_progress_snapshot(
             resolved_stage = "Failed"
         elif run_status == "queued":
             resolved_stage = "Queued"
+        elif terminal_cases > 0:
+            resolved_stage = "Scheduling next case..."
         else:
             resolved_stage = "Initializing"
 
