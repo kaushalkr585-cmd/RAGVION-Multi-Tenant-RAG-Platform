@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -10,19 +11,20 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api.v1.evaluation import _execute_evaluation_run
+from app.api.v1.evaluation import _execute_evaluation_run, claim_evaluation_case
 from app.db.database import SessionLocal
-from app.db.models import EvaluationRunRecord
+from app.db.models import EvaluationCaseRecord, EvaluationRunRecord
 import app.evaluation.evaluator as evaluator_module
 from app.evaluation.evaluator import RAGEvaluator
 from app.evaluation.progress import (
     VALID_RUN_TRANSITIONS,
+    can_transition_case,
     can_transition_run,
     compute_progress_snapshot,
     compute_run_timings,
     run_control,
 )
-from app.schemas.evaluation import MetricScore
+from app.schemas.evaluation import BenchmarkRunRequest, GoldenSample, MetricScore
 from app.worker import claim_next_run, recover_stale_runs
 from tests.helpers import register_and_login
 
@@ -401,3 +403,199 @@ def test_stale_worker_recovery_preserves_paused_and_settles_pausing(client: Test
         assert p_row is not None and p_row.status == "paused"
         assert pg_row is not None and pg_row.status == "paused"
         assert pg_row.metrics_json["case_statuses"]["dense:eval-rag-002"]["status"] == "pending"
+
+
+def test_2_of_80_displays_2_5_percent_and_rolling_eta_and_stall_detection() -> None:
+    """Verify 2/80 == 2.5%, insufficient ETA at 1/80, rolling ETA at >=2/80, and stall detection."""
+    strategies = ["dense", "bm25", "hybrid", "hybrid_rerank"]
+    sample_ids = [f"s-{i:02d}" for i in range(20)]
+    t0 = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+
+    # 1. 1 completed + 2 running -> insufficient ETA, 1.2% (not counting running)
+    statuses_1 = {
+        "dense:s-00": {
+            "status": "completed",
+            "completed_at": (t0 + timedelta(seconds=10)).isoformat(),
+            "completed_active_ms": 10_000.0,
+            "execution_duration_ms": 10_000.0,
+        },
+        "dense:s-01": {"status": "running", "stage": "Generating"},
+        "dense:s-02": {"status": "running", "stage": "Generating"},
+    }
+    snap_1 = compute_progress_snapshot(
+        run_id="run-eta-1",
+        run_status="running",
+        strategies=strategies,
+        sample_ids=sample_ids,
+        case_statuses=statuses_1,
+        persisted_result_keys={"dense:s-00"},
+        started_at=t0,
+        active_started_at=t0,
+        now=t0 + timedelta(seconds=15),
+    )
+    assert snap_1["completed_cases"] == 1
+    assert snap_1["running_cases"] == 2
+    assert snap_1["progress_percentage"] == 1.2
+    assert snap_1["eta_status"] == "insufficient_data"
+    assert snap_1["estimated_remaining_seconds"] is None
+
+    # 2. 2 completed + 2 running + 76 pending -> exact 2.5%, rolling ETA computed
+    statuses_2 = {
+        "dense:s-00": {
+            "status": "completed",
+            "completed_at": (t0 + timedelta(seconds=20)).isoformat(),
+            "completed_active_ms": 20_000.0,
+            "execution_duration_ms": 20_000.0,
+        },
+        "dense:s-01": {
+            "status": "completed",
+            "completed_at": (t0 + timedelta(seconds=54)).isoformat(),
+            "completed_active_ms": 54_000.0,
+            "execution_duration_ms": 34_000.0,
+        },
+        "dense:s-02": {"status": "running", "stage": "Generating"},
+        "dense:s-03": {"status": "running", "stage": "Generating"},
+    }
+    snap_2 = compute_progress_snapshot(
+        run_id="run-eta-2",
+        run_status="running",
+        strategies=strategies,
+        sample_ids=sample_ids,
+        case_statuses=statuses_2,
+        persisted_result_keys={"dense:s-00", "dense:s-01"},
+        started_at=t0,
+        active_started_at=t0,
+        now=t0 + timedelta(seconds=54),
+    )
+    assert snap_2["completed_cases"] == 2
+    assert snap_2["running_cases"] == 2
+    assert snap_2["pending_cases"] == 76
+    assert snap_2["progress_percentage"] == 2.5
+    assert snap_2["strategy_progress"]["dense"]["progress_percentage"] == 10.0
+    assert snap_2["strategy_progress"]["dense"]["running"] == 2
+    assert snap_2["eta_status"] == "ready"
+    assert snap_2["estimated_remaining_seconds"] is not None
+    assert snap_2["estimated_remaining_seconds"] > 0
+
+    # 3. Stalled execution (no completion past stall_threshold) -> ETA unavailable
+    snap_stalled = compute_progress_snapshot(
+        run_id="run-eta-stalled",
+        run_status="running",
+        strategies=strategies,
+        sample_ids=sample_ids,
+        case_statuses=statuses_2,
+        persisted_result_keys={"dense:s-00", "dense:s-01"},
+        started_at=t0,
+        active_started_at=t0,
+        stall_threshold_seconds=120.0,
+        now=t0 + timedelta(seconds=300),
+    )
+    assert snap_stalled["is_stalled"] is True
+    assert snap_stalled["eta_status"] == "stalled"
+    assert snap_stalled["estimated_remaining_seconds"] is None
+
+
+def test_atomic_case_claim_prevents_concurrent_duplicate_workers(client: TestClient) -> None:
+    """Two concurrent workers attempting to claim the same case must allow strictly one winner."""
+    assert can_transition_run("created", "queued") is True
+    assert can_transition_case("pending", "running") is True
+    assert can_transition_case("completed", "running") is False
+    assert can_transition_case("cancelled", "pending") is False
+
+    base = TestClient(client.app)
+    _, headers = register_and_login(base, name="Atomic Claim Owner")
+    ws_id = base.post("/api/v1/workspaces", json={"name": "Atomic Claim WS"}, headers=headers).json()["id"]
+
+    start_resp = base.post(
+        f"/api/v1/evaluation/benchmark?workspace_id={ws_id}",
+        json={"strategies": ["dense"], "top_k": 2, "sample_ids": ["eval-rag-001", "eval-rag-002"]},
+        headers=headers,
+    )
+    assert start_resp.status_code == 202
+    run_id = start_resp.json()["benchmark_id"]
+
+    # Relational EvaluationCaseRecord rows were created cleanly at run creation
+    with SessionLocal() as db:
+        rows = (
+            db.query(EvaluationCaseRecord)
+            .filter(EvaluationCaseRecord.evaluation_run_id == run_id)
+            .all()
+        )
+        assert len(rows) == 2
+        assert all(r.status == "pending" for r in rows)
+
+    claimed = claim_next_run("worker-a")
+    assert claimed is not None and claimed[0] == run_id
+
+    # Mark run running then race two workers claiming the same case concurrently
+    with SessionLocal() as db:
+        run_row = db.get(EvaluationRunRecord, run_id)
+        assert run_row is not None and run_row.status == "running"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut1 = pool.submit(claim_evaluation_case, run_id, "dense", "eval-rag-001", "worker-a")
+        fut2 = pool.submit(claim_evaluation_case, run_id, "dense", "eval-rag-001", "worker-b")
+        results = [fut1.result(), fut2.result()]
+
+    assert results.count(True) == 1
+    assert results.count(False) == 1
+
+    with SessionLocal() as db:
+        case_row = db.get(EvaluationCaseRecord, f"{run_id}:dense:eval-rag-001")
+        assert case_row is not None
+        assert case_row.status == "running"
+        assert case_row.attempt_count == 1
+
+
+@pytest.mark.asyncio
+async def test_bounded_retries_and_exception_never_leave_case_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exceptions retry up to max_retries then settle cleanly as FAILED (never left RUNNING)."""
+    monkeypatch.setattr(
+        evaluator_module,
+        "get_settings",
+        lambda: SimpleNamespace(
+            EVALUATION_MAX_CONCURRENCY=1,
+            EVALUATION_CASE_TIMEOUT_SECONDS=10.0,
+            EVALUATION_HEARTBEAT_INTERVAL_SECONDS=1.0,
+            EVALUATION_CASE_MAX_RETRIES=0,
+            EVALUATION_STALL_THRESHOLD_SECONDS=120.0,
+        ),
+    )
+
+    attempts = {"s1": 0, "s2": 0}
+
+    class RetryOrchestrator:
+        async def ainvoke(self, state):
+            sid = "s1" if state["query"] == "Flaky Q?" else "s2"
+            attempts[sid] += 1
+            if sid == "s1" and attempts[sid] < 3:
+                raise RuntimeError("Transient network blip")
+            if sid == "s2":
+                raise RuntimeError("Permanent failure")
+            return {"answer": "Recovered answer", "retrieved_chunks": []}
+
+    evaluator = RAGEvaluator(RetryOrchestrator(), retriever=None, metrics_evaluator=_StubMetrics())
+    samples = [
+        GoldenSample(id="s1", question="Flaky Q?", ground_truth="A1"),
+        GoldenSample(id="s2", question="Broken Q?", ground_truth="A2"),
+    ]
+    events: list[tuple[str, str]] = []
+
+    async def capture(ck: str, st: str, _res, _err, _stage):
+        events.append((ck, st))
+
+    report = await evaluator.run_benchmark(
+        BenchmarkRunRequest(strategies=["dense"], top_k=1, max_retries=2),
+        custom_samples=samples,
+        on_case_update=capture,
+    )
+    assert attempts["s1"] == 3
+    assert attempts["s2"] == 3
+    assert report.status == "partially_completed"
+    assert report.progress["completed_cases"] == 1
+    assert report.progress["failed_cases"] == 1
+    assert report.progress["running_cases"] == 0
+    assert ("dense:s2", "failed") in events
+    assert ("dense:s1", "completed") in events

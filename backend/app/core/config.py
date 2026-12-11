@@ -120,6 +120,8 @@ class Settings(BaseSettings):
     NVIDIA_EVALUATION_MAX_CONCURRENCY: int = Field(default=3, ge=1, le=16)
     EVALUATION_REQUEST_TIMEOUT: float = Field(default=60.0, ge=5.0, le=300.0)
     EVALUATION_RETRY_LIMIT: int = Field(default=2, ge=0, le=8)
+    EVALUATION_CASE_MAX_RETRIES: int = Field(default=0, ge=0, le=5)
+    EVALUATION_STALL_THRESHOLD_SECONDS: float = Field(default=120.0, ge=5.0, le=3600.0)
     EVALUATION_MAX_CONCURRENCY: int = Field(default=2, ge=1, le=16)
     EVALUATION_WORKER_COUNT: int = Field(default=1, ge=1, le=16)
     EVALUATION_EMBEDDED_WORKER: bool = Field(

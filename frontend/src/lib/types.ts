@@ -336,6 +336,7 @@ export interface StrategyBenchmarkSummary {
 }
 
 export type EvaluationRunStatus =
+  | "created"
   | "queued"
   | "running"
   | "pausing"
@@ -422,6 +423,9 @@ export interface EvaluationProgress {
   wall_clock_time?: string;
   estimated_remaining_seconds?: number | null;
   estimated_remaining_time?: string | null;
+  eta_status?: string;
+  is_stalled?: boolean;
+  observed_completion_rate?: number | null;
   current_case?: string | null;
   current_case_id?: string | null;
   current_strategy?: string | null;

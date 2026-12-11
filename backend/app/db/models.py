@@ -20,6 +20,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -65,6 +66,7 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
     )
@@ -100,6 +102,7 @@ class UserSession(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
 
     user: Mapped["User"] = relationship(back_populates="sessions")
 
@@ -175,6 +178,7 @@ class Workspace(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
     )
@@ -226,6 +230,7 @@ class DocumentRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
     )
@@ -331,6 +336,7 @@ class Conversation(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
     )
@@ -418,6 +424,7 @@ class MessageRecord(Base):
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
 
+
     conversation: Mapped["Conversation"] = relationship(back_populates="messages")
 
 
@@ -462,6 +469,7 @@ class ResponseFeedbackRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
     )
@@ -484,6 +492,7 @@ class EvaluationDatasetRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
 
 
 class EvaluationRunRecord(Base):
@@ -543,6 +552,40 @@ class EvaluationRunRecord(Base):
     )
 
 
+
+class EvaluationCaseRecord(Base):
+    """Relational per-case execution record for atomic claiming, retries, and progress truth."""
+
+    __tablename__ = "evaluation_cases"
+    __table_args__ = (
+        UniqueConstraint(
+            "evaluation_run_id",
+            "strategy_id",
+            "sample_id",
+            name="uq_eval_case_run_strategy_sample",
+        ),
+        Index("ix_eval_case_run_status", "evaluation_run_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    evaluation_run_id: Mapped[str] = mapped_column(
+        ForeignKey("evaluation_runs.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    strategy_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    sample_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    execution_duration_ms: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_details: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    stage: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    worker_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
 class ExperimentRecord(Base):
     """Persisted A/B experiment configuration."""
 
@@ -562,6 +605,7 @@ class ExperimentRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
 
 
 class ExperimentImpressionRecord(Base):
@@ -587,6 +631,7 @@ class ExperimentImpressionRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
 
 
 class TraceLogRecord(Base):
@@ -625,6 +670,7 @@ class TraceLogRecord(Base):
     )
 
 
+
 class AuditLogRecord(Base):
     """Security & mutation audit trail."""
 
@@ -644,3 +690,4 @@ class AuditLogRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+

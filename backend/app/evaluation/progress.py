@@ -18,6 +18,7 @@ from app.schemas.evaluation import (
 logger = logging.getLogger(__name__)
 
 TERMINAL_CASE_STATUSES = frozenset({"completed", "failed", "skipped", "cancelled"})
+CASE_STATUSES = frozenset({"pending", "running", "completed", "failed", "cancelled", "skipped"})
 ACTIVE_RUN_STATUSES = frozenset(
     {"queued", "running", "pausing", "resuming", "cancelling", "cancellation_requested"}
 )
@@ -27,6 +28,7 @@ RESUMABLE_RUN_STATUSES = frozenset({"paused", "partially_completed", "failed"})
 CANCELLABLE_RUN_STATUSES = frozenset({"queued", "running", "pausing", "paused", "resuming"})
 
 VALID_RUN_TRANSITIONS: Dict[str, Set[str]] = {
+    "created": {"queued", "cancelled", "failed"},
     "queued": {"running", "pausing", "paused", "cancelling", "cancellation_requested", "cancelled", "failed"},
     "running": {"pausing", "paused", "cancelling", "cancellation_requested", "cancelled", "completed", "partially_completed", "failed"},
     "pausing": {"paused", "cancelling", "cancellation_requested", "cancelled", "completed", "partially_completed", "failed"},
@@ -39,6 +41,22 @@ VALID_RUN_TRANSITIONS: Dict[str, Set[str]] = {
     "cancelled": set(),
     "completed": set(),
 }
+
+VALID_CASE_TRANSITIONS: Dict[str, Set[str]] = {
+    "pending": {"running", "cancelled", "skipped"},
+    "running": {"completed", "failed", "cancelled", "skipped", "pending"},
+    "failed": {"pending", "running", "cancelled"},
+    "skipped": {"pending", "running", "cancelled"},
+    "cancelled": set(),
+    "completed": set(),
+}
+
+
+def can_transition_case(current_status: str, target_status: str) -> bool:
+    """Return True if transitioning a case from `current_status` to `target_status` is permitted."""
+    if current_status == target_status:
+        return True
+    return target_status in VALID_CASE_TRANSITIONS.get(current_status, set())
 
 
 def can_transition_run(current_status: str, target_status: str) -> bool:
@@ -144,6 +162,7 @@ def compute_progress_snapshot(
     accumulated_active_ms: float = 0.0,
     accumulated_paused_ms: float = 0.0,
     stage: Optional[str] = None,
+    stall_threshold_seconds: float = 120.0,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Compute exact, authoritative progress counters from persisted completed cases, timings, and ETA."""
@@ -161,12 +180,21 @@ def compute_progress_snapshot(
     cancelled_cases = 0
     running_cases = 0
     active_keys: List[str] = []
+    completed_samples_meta: List[Tuple[float, Optional[datetime], Optional[float]]] = []
 
     for key in valid_keys:
         entry = case_statuses.get(key) or {}
         st = entry.get("status", "pending")
         if st == "completed" and (persisted_result_keys is None or key in persisted_result_keys):
             completed_cases += 1
+            comp_dt = _parse_iso(entry.get("completed_at"))
+            comp_active_ms = entry.get("completed_active_ms")
+            exec_dur_ms = entry.get("execution_duration_ms")
+            completed_samples_meta.append((
+                float(comp_active_ms) if isinstance(comp_active_ms, (int, float)) else (comp_dt.timestamp() * 1000.0 if comp_dt else 0.0),
+                comp_dt,
+                float(exec_dur_ms) if isinstance(exec_dur_ms, (int, float)) else None,
+            ))
         elif st == "completed":
             # Guard against unsynced status flags if detailed_result wasn't persisted yet
             running_cases += 1
@@ -202,16 +230,60 @@ def compute_progress_snapshot(
     active_seconds = float(timings["active_execution_seconds"])
     elapsed_seconds = active_seconds
 
+    completed_dts = [item[1] for item in completed_samples_meta if item[1] is not None]
+    last_completion_dt = max(completed_dts) if completed_dts else None
+    recent_durations_sec = sorted(
+        item[2] / 1000.0 for item in completed_samples_meta[-10:] if item[2] is not None and item[2] > 0
+    )
+    median_recent_sec = (
+        recent_durations_sec[len(recent_durations_sec) // 2] if recent_durations_sec else 0.0
+    )
+    last_progress_ref = max(
+        (dt for dt in (last_completion_dt, _parse_iso(resumed_at), _parse_iso(active_started_at), _parse_iso(started_at)) if dt is not None),
+        default=None,
+    )
+    effective_stall_threshold = max(float(stall_threshold_seconds), median_recent_sec * 3.0)
+    is_stalled = bool(
+        run_status in {"running", "resuming", "pausing"}
+        and running_cases > 0
+        and last_progress_ref is not None
+        and (now_dt - last_progress_ref).total_seconds() > effective_stall_threshold
+    )
+
     remaining_work = pending_cases + running_cases
+    estimated_remaining_seconds: Optional[float] = None
+    eta_status = "unavailable"
+    observed_completion_rate: Optional[float] = None
+
     if run_status in TERMINAL_RUN_STATUSES or (total_cases > 0 and remaining_work == 0):
-        estimated_remaining_seconds: Optional[float] = 0.0
+        estimated_remaining_seconds = 0.0
+        eta_status = "completed"
     elif run_status == "paused":
         estimated_remaining_seconds = None
-    elif completed_cases > 0 and remaining_work > 0 and active_seconds > 0.0:
-        rate_per_case = active_seconds / completed_cases
-        estimated_remaining_seconds = max(0.0, round(rate_per_case * remaining_work, 1))
-    else:
+        eta_status = "paused"
+    elif is_stalled:
         estimated_remaining_seconds = None
+        eta_status = "stalled"
+    elif completed_cases < 2 or active_seconds <= 0.05:
+        estimated_remaining_seconds = None
+        eta_status = "insufficient_data"
+    else:
+        rolling_window = sorted(completed_samples_meta, key=lambda item: item[0])[-10:]
+        rolling_rate: Optional[float] = None
+        if len(rolling_window) >= 2 and rolling_window[-1][0] > rolling_window[0][0]:
+            span_sec = (rolling_window[-1][0] - rolling_window[0][0]) / 1000.0
+            if span_sec >= 0.25:
+                rolling_rate = (len(rolling_window) - 1) / span_sec
+        if rolling_rate is None and active_seconds > 0.05:
+            rolling_rate = completed_cases / active_seconds
+        if rolling_rate is not None and rolling_rate > 0.0:
+            raw_eta = remaining_work / rolling_rate
+            if raw_eta <= 7 * 86400:
+                observed_completion_rate = round(rolling_rate, 4)
+                estimated_remaining_seconds = max(0.0, round(raw_eta, 1))
+                eta_status = "ready"
+            else:
+                eta_status = "unavailable"
 
     strategy_progress: Dict[str, Dict[str, Any]] = {}
     active_strategies: List[str] = []
@@ -353,6 +425,9 @@ def compute_progress_snapshot(
         "accumulated_paused_ms": round(float(accumulated_paused_ms or 0.0), 2),
         "estimated_remaining_seconds": estimated_remaining_seconds,
         "estimated_remaining_time": format_duration_clock(estimated_remaining_seconds),
+        "eta_status": eta_status,
+        "is_stalled": is_stalled,
+        "observed_completion_rate": observed_completion_rate,
         "current_case": first_active,
         "current_strategy": active_strategy or (active_strategies[0] if active_strategies else None),
         "current_case_id": active_sample,

@@ -16,12 +16,13 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.api.deps import get_metrics_evaluator
+from app.core.config import get_settings
 from app.core.security import get_current_user
 from app.db.database import SessionLocal, get_db
-from app.db.models import EvaluationDatasetRecord, EvaluationRunRecord, User, Workspace
+from app.db.models import EvaluationCaseRecord, EvaluationDatasetRecord, EvaluationRunRecord, User, Workspace
 from app.evaluation.dataset import get_golden_samples
 from app.evaluation.evaluator import RAGEvaluator
 from app.evaluation.metrics import RAGMetricsEvaluator
@@ -179,11 +180,215 @@ def _iso(dt: Optional[datetime]) -> Optional[str]:
 
 
 def _persisted_result_keys(metrics: Dict[str, Any]) -> Set[str]:
-    return {
-        f"{item['retrieval_strategy']}:{item['sample_id']}"
-        for item in (metrics.get("detailed_results") or [])
-        if isinstance(item, dict) and item.get("retrieval_strategy") and item.get("sample_id")
+    persisted = set()
+    for item in (metrics.get("detailed_results") or []):
+        if isinstance(item, dict) and item.get("retrieval_strategy") and item.get("sample_id"):
+            persisted.add(f"{item['retrieval_strategy']}:{item['sample_id']}")
+    return persisted
+
+
+def _parse_iso_dt(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _ensure_utc(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return _ensure_utc(dt)
+        except ValueError:
+            return None
+    return None
+
+
+def _sync_evaluation_cases_from_state(
+    db: Session,
+    run_id: str,
+    strategies: List[str],
+    sample_ids: List[str],
+    statuses: Dict[str, Any],
+    worker_id: Optional[str] = None,
+) -> None:
+    """Synchronize relational EvaluationCaseRecord rows with authoritative run case_statuses."""
+    existing_rows = {
+        f"{c.strategy_id}:{c.sample_id}": c
+        for c in db.query(EvaluationCaseRecord).filter(EvaluationCaseRecord.evaluation_run_id == run_id).all()
     }
+    now_dt = datetime.now(timezone.utc)
+    for strat in strategies:
+        for sid in sample_ids:
+            key = f"{strat}:{sid}"
+            entry = dict(statuses.get(key) or {})
+            st = str(entry.get("status") or "pending")
+            started_dt = _parse_iso_dt(entry.get("started_at"))
+            comp_dt = _parse_iso_dt(entry.get("completed_at"))
+            dur_ms = entry.get("execution_duration_ms")
+            attempts = int(entry.get("attempt_count") or 0)
+            err = entry.get("error")
+            stage = entry.get("stage")
+            row = existing_rows.get(key)
+            if row is None:
+                db.add(
+                    EvaluationCaseRecord(
+                        id=f"{run_id}:{key}",
+                        evaluation_run_id=run_id,
+                        strategy_id=strat,
+                        sample_id=sid,
+                        status=st,
+                        started_at=started_dt,
+                        completed_at=comp_dt,
+                        execution_duration_ms=float(dur_ms) if isinstance(dur_ms, (int, float)) else None,
+                        attempt_count=attempts,
+                        error_details=str(err)[:2000] if err else None,
+                        stage=str(stage)[:255] if stage else None,
+                        worker_id=worker_id,
+                        updated_at=now_dt,
+                    )
+                )
+            else:
+                row.status = st
+                if started_dt is not None:
+                    row.started_at = started_dt
+                row.completed_at = comp_dt
+                if isinstance(dur_ms, (int, float)):
+                    row.execution_duration_ms = float(dur_ms)
+                row.attempt_count = max(int(row.attempt_count or 0), attempts)
+                row.error_details = str(err)[:2000] if err else None
+                if stage is not None:
+                    row.stage = str(stage)[:255]
+                if worker_id is not None:
+                    row.worker_id = worker_id
+                row.updated_at = now_dt
+
+
+def _upsert_single_evaluation_case(
+    db: Session,
+    run_id: str,
+    case_key: str,
+    entry: Dict[str, Any],
+    worker_id: Optional[str] = None,
+) -> None:
+    strat, _, sid = case_key.partition(":")
+    if not strat or not sid:
+        return
+    now_dt = datetime.now(timezone.utc)
+    row = (
+        db.query(EvaluationCaseRecord)
+        .filter(
+            EvaluationCaseRecord.evaluation_run_id == run_id,
+            EvaluationCaseRecord.strategy_id == strat,
+            EvaluationCaseRecord.sample_id == sid,
+        )
+        .first()
+    )
+    started_dt = _parse_iso_dt(entry.get("started_at"))
+    comp_dt = _parse_iso_dt(entry.get("completed_at"))
+    dur_ms = entry.get("execution_duration_ms")
+    attempts = int(entry.get("attempt_count") or 0)
+    err = entry.get("error")
+    stage = entry.get("stage")
+    if row is None:
+        db.add(
+            EvaluationCaseRecord(
+                id=f"{run_id}:{case_key}",
+                evaluation_run_id=run_id,
+                strategy_id=strat,
+                sample_id=sid,
+                status=str(entry.get("status") or "pending"),
+                started_at=started_dt,
+                completed_at=comp_dt,
+                execution_duration_ms=float(dur_ms) if isinstance(dur_ms, (int, float)) else None,
+                attempt_count=attempts,
+                error_details=str(err)[:2000] if err else None,
+                stage=str(stage)[:255] if stage else None,
+                worker_id=worker_id,
+                updated_at=now_dt,
+            )
+        )
+    else:
+        row.status = str(entry.get("status") or row.status)
+        if started_dt is not None:
+            row.started_at = started_dt
+        row.completed_at = comp_dt
+        if isinstance(dur_ms, (int, float)):
+            row.execution_duration_ms = float(dur_ms)
+        row.attempt_count = max(int(row.attempt_count or 0), attempts)
+        row.error_details = str(err)[:2000] if err else None
+        if stage is not None:
+            row.stage = str(stage)[:255]
+        if worker_id is not None:
+            row.worker_id = worker_id
+        row.updated_at = now_dt
+
+
+def claim_evaluation_case(
+    run_id: str,
+    strategy_id: str,
+    sample_id: str,
+    worker_id: Optional[str] = None,
+) -> bool:
+    """Atomically claim one evaluation case so duplicate workers cannot execute it concurrently."""
+    now_dt = datetime.now(timezone.utc)
+    with _get_run_lock(run_id):
+        with SessionLocal() as db:
+            run_row = db.get(EvaluationRunRecord, run_id)
+            if run_row is None or run_row.status in {
+                "pausing",
+                "paused",
+                "cancelling",
+                "cancellation_requested",
+                "cancelled",
+                "completed",
+                "failed",
+            }:
+                return False
+
+            existing = (
+                db.query(EvaluationCaseRecord)
+                .filter(
+                    EvaluationCaseRecord.evaluation_run_id == run_id,
+                    EvaluationCaseRecord.strategy_id == strategy_id,
+                    EvaluationCaseRecord.sample_id == sample_id,
+                )
+                .first()
+            )
+            if existing is None:
+                db.add(
+                    EvaluationCaseRecord(
+                        id=f"{run_id}:{strategy_id}:{sample_id}",
+                        evaluation_run_id=run_id,
+                        strategy_id=strategy_id,
+                        sample_id=sample_id,
+                        status="pending",
+                        attempt_count=0,
+                        updated_at=now_dt,
+                    )
+                )
+                db.flush()
+
+            res = db.execute(
+                update(EvaluationCaseRecord)
+                .where(
+                    EvaluationCaseRecord.evaluation_run_id == run_id,
+                    EvaluationCaseRecord.strategy_id == strategy_id,
+                    EvaluationCaseRecord.sample_id == sample_id,
+                    EvaluationCaseRecord.status.in_(["pending", "failed"]),
+                )
+                .values(
+                    status="running",
+                    started_at=now_dt,
+                    completed_at=None,
+                    worker_id=worker_id,
+                    attempt_count=EvaluationCaseRecord.attempt_count + 1,
+                    stage="Claimed by worker",
+                    updated_at=now_dt,
+                )
+            )
+            if res.rowcount != 1:
+                db.rollback()
+                return False
+            db.commit()
+            return True
 
 
 def _normalized_progress(row: EvaluationRunRecord) -> Dict[str, Any]:
@@ -211,6 +416,9 @@ def _normalized_progress(row: EvaluationRunRecord) -> Dict[str, Any]:
             accumulated_active_ms=float(getattr(row, "accumulated_active_ms", 0.0) or 0.0),
             accumulated_paused_ms=float(getattr(row, "accumulated_paused_ms", 0.0) or 0.0),
             stage=stored.get("stage"),
+            stall_threshold_seconds=float(
+                getattr(get_settings(), "EVALUATION_STALL_THRESHOLD_SECONDS", 120.0) or 120.0
+            ),
         )
     return {
         "evaluation_run_id": row.id,
@@ -332,6 +540,18 @@ def _finalize_paused_row(
             pass
 
     row.metrics_json = state
+    sess = object_session(row)
+    if sess is not None and strategies and sample_ids:
+        _sync_evaluation_cases_from_state(sess, row.id, strategies, sample_ids, statuses)
+    logger.info(
+        "Evaluation pause confirmed",
+        extra={
+            "evaluation_run_id": row.id,
+            "completed_cases": progress.get("completed_cases", 0),
+            "pending_cases": progress.get("pending_cases", 0),
+            "timestamp": now_iso,
+        },
+    )
 
 
 def _finalize_cancelled_row(
@@ -440,6 +660,18 @@ def _finalize_cancelled_row(
             pass
 
     row.metrics_json = state
+    sess = object_session(row)
+    if sess is not None and strategies and sample_ids:
+        _sync_evaluation_cases_from_state(sess, row.id, strategies, sample_ids, statuses)
+    logger.info(
+        "Evaluation cancellation confirmed",
+        extra={
+            "evaluation_run_id": row.id,
+            "completed_cases": progress.get("completed_cases", 0),
+            "cancelled_cases": progress.get("cancelled_cases", 0),
+            "timestamp": now_iso,
+        },
+    )
 
 
 def _run_report(row: EvaluationRunRecord) -> BenchmarkRunResponse:
@@ -608,18 +840,35 @@ async def _execute_evaluation_run(
                     if previous.get("status") == "completed" and case_status != "completed":
                         return
 
+                    active_ms_now = float(row.accumulated_active_ms or 0.0)
+                    if row.active_started_at is not None:
+                        active_ms_now += max(0.0, (now_dt - _ensure_utc(row.active_started_at)).total_seconds() * 1000.0)
+
+                    started_iso = now if starting_attempt else previous.get("started_at", now)
+                    exec_duration_ms = previous.get("execution_duration_ms")
+                    if case_status in {"completed", "failed"}:
+                        if result is not None and result.latency_ms >= 0:
+                            exec_duration_ms = float(result.latency_ms)
+                        elif started_iso:
+                            parsed_start = _parse_iso_dt(started_iso)
+                            if parsed_start is not None:
+                                exec_duration_ms = round(max(0.0, (now_dt - parsed_start).total_seconds() * 1000.0), 2)
+
                     statuses[case_key] = {
                         **previous,
                         "status": case_status,
                         "error": error,
                         "stage": stage,
-                        "started_at": now if starting_attempt else previous.get("started_at", now),
+                        "started_at": started_iso,
                         "last_heartbeat_at": now if case_status == "running" else previous.get("last_heartbeat_at"),
                         "attempt_count": int(previous.get("attempt_count", 0)) + (1 if starting_attempt else 0),
                         "completed_at": now if case_status in {"completed", "failed", "skipped", "cancelled"} else None,
+                        "execution_duration_ms": exec_duration_ms,
+                        "completed_active_ms": round(active_ms_now, 2) if case_status == "completed" else previous.get("completed_active_ms"),
                         "updated_at": now,
                     }
                     state["case_statuses"] = statuses
+                    _upsert_single_evaluation_case(db, run_id, case_key, statuses[case_key], worker_id)
                     results = {f"{item['retrieval_strategy']}:{item['sample_id']}": item for item in (state.get("detailed_results") or [])}
                     if result is not None and case_status == "completed":
                         results[case_key] = result.model_dump(mode="json")
@@ -645,6 +894,9 @@ async def _execute_evaluation_run(
                         resumed_at=row.resumed_at,
                         accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
                         accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
+                        stall_threshold_seconds=float(
+                            getattr(get_settings(), "EVALUATION_STALL_THRESHOLD_SECONDS", 120.0) or 120.0
+                        ),
                         now=now_dt,
                     )
                     state["progress"] = progress
@@ -686,6 +938,9 @@ async def _execute_evaluation_run(
         async def on_case_update(case_key: str, case_status: str, result: Optional[SampleEvaluationResult], error: Optional[str], stage: str) -> None:
             persist_case(case_key, case_status, result, error, stage)
 
+        async def on_case_claim(_case_key: str, strat: str, sid: str) -> bool:
+            return await asyncio.to_thread(claim_evaluation_case, run_id, strat, sid, worker_id)
+
         run_sig = inspect.signature(evaluator.run_benchmark)
         extra_kwargs: Dict[str, Any] = {}
         if "cancel_event" in run_sig.parameters:
@@ -694,6 +949,8 @@ async def _execute_evaluation_run(
             extra_kwargs["pause_event"] = pause_event
         if "run_id" in run_sig.parameters:
             extra_kwargs["run_id"] = run_id
+        if "on_case_claim" in run_sig.parameters:
+            extra_kwargs["on_case_claim"] = on_case_claim
 
         report = await evaluator.run_benchmark(
             request,
@@ -797,11 +1054,15 @@ async def _execute_evaluation_run(
                         accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
                         accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
                         stage=("Completed" if report.status == "completed" else ("Failed" if report.status == "failed" else "Partially completed")),
+                        stall_threshold_seconds=float(
+                            getattr(get_settings(), "EVALUATION_STALL_THRESHOLD_SECONDS", 120.0) or 120.0
+                        ),
                         now=now_dt,
                     )
                     progress["performance"] = state.get("performance", {})
                     state["progress"] = progress
                     row.metrics_json = state
+                    _sync_evaluation_cases_from_state(db, run_id, request.strategies, sample_ids, statuses, worker_id)
                     is_partial = report.status != "completed"
                     summaries = aggregate_strategy_summaries(
                         request.strategies,
@@ -1191,6 +1452,8 @@ async def run_evaluation_benchmark(
         status="queued",
     )
     db.add(run_row)
+    db.flush()
+    _sync_evaluation_cases_from_state(db, run_id, payload.strategies, sample_ids, {})
     try:
         db.commit()
     except IntegrityError as exc:
@@ -1205,6 +1468,15 @@ async def run_evaluation_benchmark(
                 detail=f"Evaluation run {active.id} is already in progress.",
             ) from exc
         raise
+    logger.info(
+        "Evaluation run created",
+        extra={
+            "evaluation_run_id": run_id,
+            "dataset_id": dataset_id,
+            "total_cases": len(payload.strategies) * len(sample_ids),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        },
+    )
     return _run_report(run_row)
 
 
@@ -1346,6 +1618,14 @@ async def pause_evaluation_run(
             return _run_report(row)
 
         now_dt = datetime.now(timezone.utc)
+        logger.info(
+            "Evaluation pause requested",
+            extra={
+                "evaluation_run_id": run_id,
+                "previous_status": row.status,
+                "timestamp": now_dt.isoformat(),
+            },
+        )
         if row.status == "queued":
             updated = db.execute(
                 update(EvaluationRunRecord)
@@ -1440,6 +1720,14 @@ async def cancel_evaluation_run(
             return _run_report(row)
 
         now_dt = datetime.now(timezone.utc)
+        logger.info(
+            "Evaluation cancellation requested",
+            extra={
+                "evaluation_run_id": run_id,
+                "previous_status": row.status,
+                "timestamp": now_dt.isoformat(),
+            },
+        )
         if row.status in {"queued", "paused"}:
             prev_status = row.status
             updated = db.execute(
@@ -1595,6 +1883,7 @@ async def resume_evaluation_run(
             now=now_dt,
         )
         row.metrics_json = state
+        _sync_evaluation_cases_from_state(db, row.id, strats, s_ids, statuses)
         try:
             db.commit()
         except IntegrityError as exc:
@@ -1603,6 +1892,13 @@ async def resume_evaluation_run(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Another evaluation run is already active for this account.",
             ) from exc
+        logger.info(
+            "Evaluation resume requested",
+            extra={
+                "evaluation_run_id": run_id,
+                "timestamp": now_dt.isoformat(),
+            },
+        )
         run_control.clear_cancel(run_id)
         run_control.publish(run_id, _lightweight_stream_payload(row))
         return _run_report(row)

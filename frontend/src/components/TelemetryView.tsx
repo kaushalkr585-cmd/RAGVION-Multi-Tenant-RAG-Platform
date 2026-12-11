@@ -18,6 +18,10 @@ import {
   XCircle,
 } from "@/components/icons";
 import {
+  normalizeEvaluationCounters,
+  normalizeStrategyProgress,
+} from "@/lib/evaluationSync";
+import {
   BenchmarkRunResponse,
   EvaluationDataset,
   EvaluationHistoryStats,
@@ -544,22 +548,18 @@ export function TelemetryView({
           !isFailed &&
           !isPartialDone &&
           (benchmarkLoading ||
-            ["queued", "running", "pausing", "resuming", "cancelling", "cancellation_requested"].includes(runStatus));
+            ["created", "queued", "running", "pausing", "resuming", "cancelling", "cancellation_requested"].includes(runStatus));
 
-        const totalCases = Number(prog.total_cases ?? prog.total ?? progressSnapshot.total_test_samples ?? 0);
-        const completedCases = Number(prog.completed_cases ?? prog.completed ?? 0);
-        const failedCases = Number(prog.failed_cases ?? prog.failed ?? 0);
-        const cancelledCases = Number(prog.cancelled_cases ?? prog.cancelled ?? 0);
-        const runningCases = Number(prog.running_cases ?? prog.running ?? 0);
-        const pendingCases = Number(
-          prog.pending_cases ??
-            prog.pending ??
-            Math.max(0, totalCases - completedCases - runningCases - failedCases - cancelledCases)
-        );
-        const progressPct =
-          totalCases > 0
-            ? Math.min(100, Math.round((completedCases / totalCases) * 1000) / 10)
-            : 0;
+        const {
+          totalCases,
+          completedCases,
+          runningCases,
+          pendingCases,
+          failedCases,
+          cancelledCases,
+          skippedCases,
+          progressPercentage: progressPct,
+        } = normalizeEvaluationCounters(progressSnapshot);
         const progressPctLabel = `${progressPct.toFixed(1).replace(/\.0$/, "")}%`;
 
         const formatClock = (seconds: number) => {
@@ -572,47 +572,71 @@ export function TelemetryView({
         };
 
         const startedRef = progressSnapshot.started_at || progressSnapshot.timestamp;
+        const backendActiveSec = Math.max(
+          0,
+          Number(prog.active_execution_seconds ?? progressSnapshot.active_execution_seconds ?? prog.elapsed_seconds ?? 0)
+        );
         const accActiveSec =
           typeof progressSnapshot.accumulated_active_ms === "number"
-            ? progressSnapshot.accumulated_active_ms / 1000
+            ? Math.max(0, progressSnapshot.accumulated_active_ms / 1000)
             : null;
         const activeSeconds =
           isActive && progressSnapshot.active_started_at
-            ? (accActiveSec ?? 0) + Math.max(0, (clockNow - new Date(progressSnapshot.active_started_at).getTime()) / 1000)
-            : typeof prog.active_execution_seconds === "number" || typeof progressSnapshot.active_execution_seconds === "number"
-            ? Number(prog.active_execution_seconds ?? progressSnapshot.active_execution_seconds ?? 0)
-            : isActive && startedRef && runStatus !== "queued"
-            ? Math.max(0, (clockNow - new Date(startedRef).getTime()) / 1000)
-            : Number(prog.elapsed_seconds ?? 0);
+            ? Math.max(
+                backendActiveSec,
+                (accActiveSec ?? 0) + Math.max(0, (clockNow - new Date(progressSnapshot.active_started_at).getTime()) / 1000)
+              )
+            : isActive && startedRef && runStatus !== "queued" && runStatus !== "created" && typeof prog.active_execution_seconds !== "number"
+            ? Math.max(backendActiveSec, (clockNow - new Date(startedRef).getTime()) / 1000)
+            : backendActiveSec;
 
+        const backendPausedSec = Math.max(
+          0,
+          Number(prog.paused_duration_seconds ?? progressSnapshot.paused_duration_seconds ?? 0)
+        );
         const accPausedSec =
           typeof progressSnapshot.accumulated_paused_ms === "number"
-            ? progressSnapshot.accumulated_paused_ms / 1000
+            ? Math.max(0, progressSnapshot.accumulated_paused_ms / 1000)
             : null;
         const pausedSeconds =
           isPaused && progressSnapshot.paused_at && accPausedSec !== null
-            ? accPausedSec + Math.max(0, (clockNow - new Date(progressSnapshot.paused_at).getTime()) / 1000)
-            : Number(prog.paused_duration_seconds ?? progressSnapshot.paused_duration_seconds ?? 0);
+            ? Math.max(
+                backendPausedSec,
+                accPausedSec + Math.max(0, (clockNow - new Date(progressSnapshot.paused_at).getTime()) / 1000)
+              )
+            : backendPausedSec;
 
+        const backendWallSec = Math.max(
+          0,
+          Number(prog.wall_clock_seconds ?? progressSnapshot.wall_clock_seconds ?? activeSeconds + pausedSeconds)
+        );
         const wallClockSeconds =
           (isActive || isPaused) && startedRef
-            ? Math.max(activeSeconds + pausedSeconds, (clockNow - new Date(startedRef).getTime()) / 1000)
-            : Number(prog.wall_clock_seconds ?? progressSnapshot.wall_clock_seconds ?? activeSeconds + pausedSeconds);
+            ? Math.max(
+                backendWallSec,
+                activeSeconds + pausedSeconds,
+                Math.max(0, (clockNow - new Date(startedRef).getTime()) / 1000)
+              )
+            : Math.max(backendWallSec, activeSeconds + pausedSeconds);
 
         const activeTimeFormatted = formatClock(activeSeconds);
         const pausedTimeFormatted = formatClock(pausedSeconds);
         const wallClockFormatted = formatClock(wallClockSeconds);
 
         const etaSeconds =
-          completedCases > 0 && pendingCases + runningCases > 0 && activeSeconds > 0
-            ? (activeSeconds / completedCases) * (pendingCases + runningCases)
-            : typeof prog.estimated_remaining_seconds === "number"
+          typeof prog.estimated_remaining_seconds === "number" && prog.estimated_remaining_seconds >= 0
             ? prog.estimated_remaining_seconds
             : null;
         const etaFormatted =
-          isPaused || isCancelled || isCompleted || isFailed || isPartialDone
+          isCancelled || isCompleted || isFailed || isPartialDone
             ? null
-            : prog.estimated_remaining_time || (etaSeconds !== null ? formatClock(etaSeconds) : "Calculating...");
+            : isPaused
+            ? "Paused"
+            : prog.is_stalled || prog.eta_status === "stalled"
+            ? "Unavailable (stalled)"
+            : etaSeconds !== null
+            ? prog.estimated_remaining_time || formatClock(etaSeconds)
+            : "Unavailable";
 
         const statusHeading = isCancelling
           ? "Cancelling evaluation..."
@@ -673,7 +697,8 @@ export function TelemetryView({
                 <div className="text-[11.5px] text-secondary mt-1.5 font-mono tabular-nums">
                   {completedCases} / {totalCases} cases completed
                   {` · ${runningCases} Running · ${pendingCases} Pending · ${failedCases} Failed`}
-                  {cancelledCases > 0 ? ` · ${cancelledCases} Cancelled` : ""}
+                  {cancelledCases > 0 || isCancelled ? ` · ${cancelledCases} Cancelled` : ""}
+                  {skippedCases > 0 ? ` · ${skippedCases} Skipped` : ""}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted mt-1 font-mono tabular-nums">
@@ -690,37 +715,37 @@ export function TelemetryView({
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
-                {isActive && !isCancelling && onPauseBenchmark && (
+                {isActive && onPauseBenchmark && (
                   <button
                     type="button"
                     onClick={() => void onPauseBenchmark()}
-                    disabled={isPausing}
-                    className="h-7 px-3 rounded-lg border border-black/[0.14] dark:border-white/[0.16] text-[11px] font-medium text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.07] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5 transition cursor-pointer"
+                    disabled={isPausing || isCancelling}
+                    className="h-7 px-3 rounded-lg border border-black/[0.14] dark:border-white/[0.16] text-[11px] font-medium text-ink no-underline [text-decoration:none] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30 active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5 transition cursor-pointer"
                   >
                     {isPausing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Pause className="w-3 h-3" />}
-                    <span>{isPausing ? "Pausing..." : "Pause"}</span>
+                    <span className="no-underline">{isPausing ? "Pausing..." : "Pause"}</span>
                   </button>
                 )}
                 {isPaused && onResumeBenchmark && progressSnapshot.benchmark_id && (
                   <button
                     type="button"
                     onClick={() => void onResumeBenchmark(progressSnapshot.benchmark_id)}
-                    disabled={benchmarkLoading}
-                    className="h-7 px-3 rounded-lg bg-obsidian hover:opacity-90 text-alabaster text-[11px] font-medium disabled:opacity-50 inline-flex items-center gap-1.5 transition cursor-pointer"
+                    disabled={benchmarkLoading || isCancelling}
+                    className="h-7 px-3 rounded-lg bg-obsidian hover:opacity-90 text-alabaster text-[11px] font-medium no-underline [text-decoration:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30 active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5 transition cursor-pointer"
                   >
                     <Play className="w-3 h-3" />
-                    <span>Resume</span>
+                    <span className="no-underline">Resume</span>
                   </button>
                 )}
                 {(isActive || isPaused) && onCancelBenchmark && (
                   <button
                     type="button"
                     onClick={() => void onCancelBenchmark()}
-                    disabled={isCancelling}
-                    className="h-7 px-3 rounded-lg border border-black/[0.14] dark:border-white/[0.16] text-[11px] font-medium text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.07] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5 transition cursor-pointer"
+                    disabled={isCancelling || isPausing}
+                    className="h-7 px-3 rounded-lg border border-black/[0.14] dark:border-white/[0.16] text-[11px] font-medium text-ink no-underline [text-decoration:none] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30 active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5 transition cursor-pointer"
                   >
                     {isCancelling && <Loader2 className="w-3 h-3 animate-spin" />}
-                    <span>{isCancelling ? "Cancelling..." : "Cancel"}</span>
+                    <span className="no-underline">{isCancelling ? "Cancelling..." : "Cancel"}</span>
                   </button>
                 )}
                 {(isFailed || isPartialDone) && onResumeBenchmark && progressSnapshot.benchmark_id && (
@@ -728,7 +753,7 @@ export function TelemetryView({
                     type="button"
                     onClick={() => void onResumeBenchmark(progressSnapshot.benchmark_id)}
                     disabled={benchmarkLoading}
-                    className="h-7 px-3 rounded-lg border border-black/[0.14] dark:border-white/[0.16] text-[11px] font-medium text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.07] disabled:opacity-50 transition cursor-pointer"
+                    className="h-7 px-3 rounded-lg border border-black/[0.14] dark:border-white/[0.16] text-[11px] font-medium text-ink no-underline [text-decoration:none] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30 active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer"
                   >
                     {isFailed ? "Retry Evaluation" : "Resume Remaining"}
                   </button>
@@ -747,25 +772,17 @@ export function TelemetryView({
                     ? "bg-emerald-500"
                     : "bg-ink"
                 }`}
-                style={{ width: `${isActive && progressPct === 0 ? 2 : progressPct}%` }}
+                style={{ width: `${progressPct}%` }}
               />
             </div>
 
             {strategyEntries.length > 0 && (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-0.5">
                 {strategyEntries.map(([strategy, sp]) => {
-                  const st =
-                    sp.status ||
-                    (sp.running > 0
-                      ? "running"
-                      : sp.completed >= sp.total
-                      ? "completed"
-                      : "queued");
-                  const doneCount = sp.completed;
-                  const pct =
-                    sp.total > 0
-                      ? Math.min(100, Math.round((sp.completed / sp.total) * 1000) / 10)
-                      : 0;
+                  const normSp = normalizeStrategyProgress(strategy, sp);
+                  const st = normSp.status;
+                  const doneCount = normSp.completed;
+                  const pct = normSp.progressPercentage;
                   const stLabel =
                     st === "running"
                       ? "Running"
@@ -794,7 +811,15 @@ export function TelemetryView({
                           {strategyLabels[strategy] || strategy}
                         </span>
                         <span className="font-mono text-[10px] text-muted shrink-0">
-                          {doneCount}/{sp.total} · {stLabel}
+                          {doneCount}/{normSp.total} · {stLabel}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex items-center justify-between gap-2 text-[10px] font-mono text-muted tabular-nums">
+                        <span>{pct.toFixed(1).replace(/\.0$/, "")}%</span>
+                        <span className="truncate">
+                          {normSp.running} run · {normSp.failed} fail
+                          {normSp.cancelled > 0 ? ` · ${normSp.cancelled} canc` : ""}
+                          {normSp.skipped > 0 ? ` · ${normSp.skipped} skip` : ""}
                         </span>
                       </div>
                       <div className="mt-1.5 h-1 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">

@@ -20,6 +20,7 @@ from app.api.v1.evaluation import (
     _flush_active_slice,
     _flush_paused_slice,
     _persisted_result_keys,
+    _sync_evaluation_cases_from_state,
 )
 from app.core.config import get_settings
 from app.core.logging import setup_logging
@@ -84,6 +85,7 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
             strats = list(req_raw.get("strategies") or [])
             s_ids = [s.get("id") for s in (state.get("samples_snapshot") or []) if isinstance(s, dict) and s.get("id")]
             if strats and s_ids:
+                _sync_evaluation_cases_from_state(db, row.id, strats, s_ids, statuses)
                 state["progress"] = compute_progress_snapshot(
                     run_id=row.id,
                     run_status="queued",

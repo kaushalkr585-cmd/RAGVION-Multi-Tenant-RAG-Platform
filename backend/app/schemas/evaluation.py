@@ -117,6 +117,12 @@ class BenchmarkRunRequest(BaseModel):
     relevance_threshold: float = Field(default=0.7, ge=0.0, le=1.0)
     precision_threshold: float = Field(default=0.6, ge=0.0, le=1.0)
     recall_threshold: float = Field(default=0.6, ge=0.0, le=1.0)
+    max_retries: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=5,
+        description="Optional bounded transient retry limit per evaluation case",
+    )
 
 
 class ResumeEvaluationRequest(BaseModel):
@@ -143,6 +149,7 @@ class BenchmarkRunResponse(BaseModel):
     recommended_strategy: str = Field(..., description="Top performing strategy based on composite score")
     summary_markdown_table: str = Field(..., description="Renderable Markdown summary table")
     status: Literal[
+        "created",
         "queued",
         "running",
         "pausing",

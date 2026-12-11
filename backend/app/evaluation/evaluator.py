@@ -94,6 +94,7 @@ class RAGEvaluator:
         custom_samples: Optional[List[GoldenSample]] = None,
         completed_results: Optional[Dict[str, SampleEvaluationResult]] = None,
         on_case_update: Optional[Callable[[str, str, Optional[SampleEvaluationResult], Optional[str], str], Awaitable[None]]] = None,
+        on_case_claim: Optional[Callable[[str, str, str], Awaitable[bool]]] = None,
         cancel_event: Optional[asyncio.Event] = None,
         pause_event: Optional[asyncio.Event] = None,
         run_id: Optional[str] = None,
@@ -139,9 +140,30 @@ class RAGEvaluator:
                 or (run_id is not None and run_control.is_pause_requested(run_id))
             )
 
+        max_retries = (
+            int(request.max_retries)
+            if getattr(request, "max_retries", None) is not None
+            else int(getattr(settings, "EVALUATION_CASE_MAX_RETRIES", 0) or 0)
+        )
+        stall_threshold = float(getattr(settings, "EVALUATION_STALL_THRESHOLD_SECONDS", 120.0) or 120.0)
+
         async def update_case(case_key: str, status: str, result: Optional[SampleEvaluationResult], error: Optional[str], stage: str) -> None:
             case_stages[case_key] = stage
-            case_statuses_local[case_key] = {"status": status, "stage": stage}
+            now_dt = datetime.now(timezone.utc)
+            prev_entry = dict(case_statuses_local.get(case_key) or {})
+            entry: Dict[str, object] = {
+                **prev_entry,
+                "status": status,
+                "stage": stage,
+                "updated_at": now_dt.isoformat(),
+            }
+            if status == "completed" and result is not None:
+                entry["completed_at"] = now_dt.isoformat()
+                entry["execution_duration_ms"] = result.latency_ms
+                entry["completed_active_ms"] = round((now_dt - started_at).total_seconds() * 1000.0, 2)
+            elif error:
+                entry["error"] = error
+            case_statuses_local[case_key] = entry  # type: ignore[assignment]
             if on_case_update:
                 await on_case_update(case_key, status, result, error, stage)
 
@@ -154,13 +176,16 @@ class RAGEvaluator:
                 raise asyncio.CancelledError()
             if is_paused() or pause_for_rate_limit.is_set():
                 return None
+            if on_case_claim is not None:
+                claimed = await on_case_claim(case_key, strat, sample.id)
+                if not claimed:
+                    return None
             async with concurrency:
                 if is_cancelled():
                     await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
                     raise asyncio.CancelledError()
                 if is_paused() or pause_for_rate_limit.is_set():
                     return None
-                t0 = time.perf_counter()
                 graph_input = {
                     "query": sample.question,
                     "conversation_id": f"eval-{benchmark_id}-{strat}-{sample.id}",
@@ -178,119 +203,203 @@ class RAGEvaluator:
                 }
                 if self.generation_llm:
                     graph_input["generation_llm"] = self.generation_llm
-                case_completed = False
-                try:
-                    generation_stage = "Retrieving and generating answer"
-                    if self.generation_llm:
-                        generation_stage = "Retrieving and generating answer with Nemotron"
-                    await update_case(case_key, "running", None, None, generation_stage)
-                    state_result = await _await_with_cancel(
-                        self.orchestrator.ainvoke(graph_input),
-                        cancel_event,
-                    )
-                    if is_cancelled():
-                        raise asyncio.CancelledError()
-                    latency = (time.perf_counter() - t0) * 1000.0
-                    generated_answer = state_result.get("answer", "")
-                    sources = state_result.get("retrieved_chunks", [])
-                    contexts = [source.text for source in sources]
 
-                    faithfulness_stage = "Evaluating faithfulness"
-                    if self.generation_llm:
-                        faithfulness_stage = "Evaluating faithfulness with Nemotron"
-                    await update_case(case_key, "running", None, None, faithfulness_stage)
-                    faith_score = await _await_with_cancel(
-                        self.metrics.evaluate_faithfulness_async(
-                            question=sample.question,
-                            answer=generated_answer,
-                            contexts=contexts,
-                            threshold=request.faithfulness_threshold,
-                        ),
-                        cancel_event,
-                    )
+                for attempt in range(1, max_retries + 2):
                     if is_cancelled():
+                        await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
                         raise asyncio.CancelledError()
-                    def calculate_embedding_metrics():
-                        guard_report = state_result.get("guardrail_report")
-                        resp_mode = getattr(guard_report, "response_mode", None)
-                        faith = faith_score
-                        rel = self.metrics.evaluate_answer_relevance(
-                            question=sample.question,
-                            answer=generated_answer,
-                            threshold=request.relevance_threshold,
+                    if is_paused() or pause_for_rate_limit.is_set():
+                        return None
+                    t0 = time.perf_counter()
+                    case_completed = False
+                    logger.info(
+                        "Evaluation case execution started",
+                        extra={
+                            "evaluation_run_id": run_id or benchmark_id,
+                            "case_id": sample.id,
+                            "strategy_id": strat,
+                            "attempt_count": attempt,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                        },
+                    )
+                    try:
+                        generation_stage = "Retrieving and generating answer"
+                        if self.generation_llm:
+                            generation_stage = "Retrieving and generating answer with Nemotron"
+                        await update_case(case_key, "running", None, None, generation_stage)
+                        state_result = await _await_with_cancel(
+                            self.orchestrator.ainvoke(graph_input),
+                            cancel_event,
                         )
-                        prec = self.metrics.evaluate_context_precision(
+                        if is_cancelled():
+                            raise asyncio.CancelledError()
+                        latency = (time.perf_counter() - t0) * 1000.0
+                        generated_answer = state_result.get("answer", "")
+                        sources = state_result.get("retrieved_chunks", [])
+                        contexts = [source.text for source in sources]
+
+                        faithfulness_stage = "Evaluating faithfulness"
+                        if self.generation_llm:
+                            faithfulness_stage = "Evaluating faithfulness with Nemotron"
+                        await update_case(case_key, "running", None, None, faithfulness_stage)
+                        faith_score = await _await_with_cancel(
+                            self.metrics.evaluate_faithfulness_async(
+                                question=sample.question,
+                                answer=generated_answer,
+                                contexts=contexts,
+                                threshold=request.faithfulness_threshold,
+                            ),
+                            cancel_event,
+                        )
+                        if is_cancelled():
+                            raise asyncio.CancelledError()
+                        def calculate_embedding_metrics():
+                            guard_report = state_result.get("guardrail_report")
+                            resp_mode = getattr(guard_report, "response_mode", None)
+                            faith = faith_score
+                            rel = self.metrics.evaluate_answer_relevance(
+                                question=sample.question,
+                                answer=generated_answer,
+                                threshold=request.relevance_threshold,
+                            )
+                            prec = self.metrics.evaluate_context_precision(
+                                question=sample.question,
+                                ground_truth=sample.ground_truth,
+                                contexts=contexts,
+                                threshold=request.precision_threshold,
+                            )
+                            rec = self.metrics.evaluate_context_recall(
+                                ground_truth=sample.ground_truth,
+                                contexts=contexts,
+                                threshold=request.recall_threshold,
+                            )
+                            sim = self.metrics.evaluate_semantic_similarity(
+                                generated_answer=generated_answer,
+                                ground_truth=sample.ground_truth,
+                            )
+                            cit_fn = getattr(self.metrics, "evaluate_citation_accuracy", None)
+                            abs_fn = getattr(self.metrics, "evaluate_abstention_accuracy", None)
+                            num_fn = getattr(self.metrics, "evaluate_numerical_accuracy", None)
+                            cit = cit_fn(answer=generated_answer, retrieved_chunks=sources, response_mode=resp_mode) if cit_fn else None
+                            abstain = abs_fn(answer=generated_answer, response_mode=resp_mode, expect_abstention=getattr(sample, "expect_abstention", False)) if abs_fn else None
+                            num = num_fn(answer=generated_answer, ground_truth=sample.ground_truth, contexts=contexts) if num_fn else None
+                            return faith, rel, prec, rec, sim, cit, abstain, num, resp_mode
+
+                        faith_score, relevance_score, precision_score, recall_score, sim_score, citation_score, abstention_score, numerical_score, resp_mode = await asyncio.to_thread(
+                            calculate_embedding_metrics
+                        )
+                        details = [faith_score, relevance_score, precision_score, recall_score, sim_score]
+                        for extra in (citation_score, abstention_score, numerical_score):
+                            if extra is not None:
+                                details.append(extra)
+                        total_case_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        result = SampleEvaluationResult(
+                            sample_id=sample.id,
                             question=sample.question,
                             ground_truth=sample.ground_truth,
-                            contexts=contexts,
-                            threshold=request.precision_threshold,
-                        )
-                        rec = self.metrics.evaluate_context_recall(
-                            ground_truth=sample.ground_truth,
-                            contexts=contexts,
-                            threshold=request.recall_threshold,
-                        )
-                        sim = self.metrics.evaluate_semantic_similarity(
                             generated_answer=generated_answer,
-                            ground_truth=sample.ground_truth,
+                            retrieved_contexts=contexts,
+                            retrieval_strategy=strat,
+                            latency_ms=round(latency, 2),
+                            faithfulness=faith_score.score,
+                            answer_relevance=relevance_score.score,
+                            context_precision=precision_score.score,
+                            context_recall=recall_score.score,
+                            semantic_similarity=sim_score.score,
+                            citation_accuracy=citation_score.score if citation_score is not None else None,
+                            abstention_accuracy=abstention_score.score if abstention_score is not None else None,
+                            numerical_accuracy=numerical_score.score if numerical_score is not None else None,
+                            response_mode=resp_mode,
+                            metric_details=details,
                         )
-                        cit_fn = getattr(self.metrics, "evaluate_citation_accuracy", None)
-                        abs_fn = getattr(self.metrics, "evaluate_abstention_accuracy", None)
-                        num_fn = getattr(self.metrics, "evaluate_numerical_accuracy", None)
-                        cit = cit_fn(answer=generated_answer, retrieved_chunks=sources, response_mode=resp_mode) if cit_fn else None
-                        abstain = abs_fn(answer=generated_answer, response_mode=resp_mode, expect_abstention=getattr(sample, "expect_abstention", False)) if abs_fn else None
-                        num = num_fn(answer=generated_answer, ground_truth=sample.ground_truth, contexts=contexts) if num_fn else None
-                        return faith, rel, prec, rec, sim, cit, abstain, num, resp_mode
+                        case_completed = True
+                        await update_case(case_key, "completed", result, None, "Completed")
+                        logger.info(
+                            "Evaluation case completed",
+                            extra={
+                                "evaluation_run_id": run_id or benchmark_id,
+                                "case_id": sample.id,
+                                "strategy_id": strat,
+                                "attempt_count": attempt,
+                                "execution_duration_ms": total_case_ms,
+                                "timestamp": datetime.now(timezone.utc).isoformat(),
+                            },
+                        )
+                        if total_case_ms >= 30_000.0:
+                            logger.warning(
+                                "Slow evaluation LLM case detected",
+                                extra={
+                                    "evaluation_run_id": run_id or benchmark_id,
+                                    "case_id": sample.id,
+                                    "strategy_id": strat,
+                                    "execution_duration_ms": total_case_ms,
+                                },
+                            )
+                        return result
+                    except asyncio.CancelledError:
+                        if not case_completed:
+                            try:
+                                await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
+                            except asyncio.CancelledError:
+                                pass
+                        raise
+                    except Exception as exc:
+                        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        error = getattr(exc, "message", None) or type(exc).__name__
+                        is_rate_limit = any(
+                            token in str(error).lower()
+                            for token in ("rate limit", "rate_limit", "429", "too many requests")
+                        )
+                        if is_rate_limit:
+                            pause_for_rate_limit.set()
+                            provider = "NVIDIA Nemotron" if self.generation_llm else "Groq"
+                            error = (
+                                f"{provider} rate limit persisted after the reset retry. This run was paused; "
+                                "wait for the provider quota to reset, then resume to continue pending cases."
+                            )
+                            failures.append({"case_id": sample.id, "strategy": strat, "error": error[:500]})
+                            await update_case(case_key, "failed", None, error[:500], "Failed")
+                            logger.warning(
+                                "Evaluation case failed due to provider rate limit",
+                                extra={
+                                    "evaluation_run_id": run_id or benchmark_id,
+                                    "case_id": sample.id,
+                                    "strategy_id": strat,
+                                    "attempt_count": attempt,
+                                    "execution_duration_ms": elapsed_ms,
+                                },
+                            )
+                            return None
 
-                    faith_score, relevance_score, precision_score, recall_score, sim_score, citation_score, abstention_score, numerical_score, resp_mode = await asyncio.to_thread(
-                        calculate_embedding_metrics
-                    )
-                    details = [faith_score, relevance_score, precision_score, recall_score, sim_score]
-                    for extra in (citation_score, abstention_score, numerical_score):
-                        if extra is not None:
-                            details.append(extra)
-                    result = SampleEvaluationResult(
-                        sample_id=sample.id,
-                        question=sample.question,
-                        ground_truth=sample.ground_truth,
-                        generated_answer=generated_answer,
-                        retrieved_contexts=contexts,
-                        retrieval_strategy=strat,
-                        latency_ms=round(latency, 2),
-                        faithfulness=faith_score.score,
-                        answer_relevance=relevance_score.score,
-                        context_precision=precision_score.score,
-                        context_recall=recall_score.score,
-                        semantic_similarity=sim_score.score,
-                        citation_accuracy=citation_score.score if citation_score is not None else None,
-                        abstention_accuracy=abstention_score.score if abstention_score is not None else None,
-                        numerical_accuracy=numerical_score.score if numerical_score is not None else None,
-                        response_mode=resp_mode,
-                        metric_details=details,
-                    )
-                    case_completed = True
-                    await update_case(case_key, "completed", result, None, "Completed")
-                    return result
-                except asyncio.CancelledError:
-                    if not case_completed:
-                        try:
-                            await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
-                        except asyncio.CancelledError:
-                            pass
-                    raise
-                except Exception as exc:
-                    logger.exception("Evaluation sample %s failed under strategy %s", sample.id, strat)
-                    error = getattr(exc, "message", None) or type(exc).__name__
-                    if any(token in str(error).lower() for token in ("rate limit", "rate_limit", "429", "too many requests")):
-                        pause_for_rate_limit.set()
-                        provider = "NVIDIA Nemotron" if self.generation_llm else "Groq"
-                        error = (
-                            f"{provider} rate limit persisted after the reset retry. This run was paused; "
-                            "wait for the provider quota to reset, then resume to continue pending cases."
+                        if attempt <= max_retries and not is_cancelled() and not is_paused():
+                            logger.warning(
+                                "Evaluation case retry scheduled",
+                                extra={
+                                    "evaluation_run_id": run_id or benchmark_id,
+                                    "case_id": sample.id,
+                                    "strategy_id": strat,
+                                    "attempt_count": attempt,
+                                    "execution_duration_ms": elapsed_ms,
+                                    "error": error[:200],
+                                },
+                            )
+                            await asyncio.sleep(min(1.5, 0.1 * (2 ** (attempt - 1))))
+                            continue
+
+                        logger.exception(
+                            "Evaluation case failed",
+                            extra={
+                                "evaluation_run_id": run_id or benchmark_id,
+                                "case_id": sample.id,
+                                "strategy_id": strat,
+                                "attempt_count": attempt,
+                                "execution_duration_ms": elapsed_ms,
+                            },
                         )
-                    failures.append({"case_id": sample.id, "strategy": strat, "error": error[:500]})
-                    await update_case(case_key, "failed", None, error[:500], "Failed")
-                    return None
+                        failures.append({"case_id": sample.id, "strategy": strat, "error": error[:500]})
+                        await update_case(case_key, "failed", None, error[:500], "Failed")
+                        return None
+                return None
 
         pending_cases: List[tuple[str, GoldenSample]] = []
         scheduled_keys: set[str] = set()
@@ -301,6 +410,15 @@ class RAGEvaluator:
                     continue
                 scheduled_keys.add(ck)
                 pending_cases.append((strat, sample))
+
+        logger.info(
+            "Evaluation cases scheduled",
+            extra={
+                "evaluation_run_id": run_id or benchmark_id,
+                "scheduled_count": len(pending_cases),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            },
+        )
 
         case_queue: asyncio.Queue[tuple[str, GoldenSample]] = asyncio.Queue()
         claimed_keys: set[str] = set()
@@ -423,6 +541,7 @@ class RAGEvaluator:
             started_at=started_at,
             paused_at=now_utc if final_status == "paused" else None,
             completed_at=now_utc if final_status != "paused" else None,
+            stall_threshold_seconds=stall_threshold,
             now=now_utc,
         )
         strategy_summaries = aggregate_strategy_summaries(

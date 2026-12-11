@@ -11,6 +11,7 @@ import {
   OLDER_MESSAGE_PAGE_SIZE,
 } from "@/lib/conversationCache";
 import { recordPerfMetric } from "@/lib/perfTelemetry";
+import { reconcileEvaluationSnapshot } from "@/lib/evaluationSync";
 import {
   buildFallbackDocumentSuggestions,
   clearCachedDocumentSuggestionsForScope,
@@ -380,6 +381,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [pausingBenchmark, setPausingBenchmark] = useState(false);
   const [cancellingBenchmark, setCancellingBenchmark] = useState(false);
   const benchmarkWatchAbortRef = useRef<AbortController | null>(null);
+  const pauseInFlightRef = useRef(false);
+  const cancelInFlightRef = useRef(false);
   const evalTabLoadedRef = useRef<boolean>(false);
   const autoBenchStartedRef = useRef<boolean>(false);
 
@@ -1287,7 +1290,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     void watchEvaluationRun(
       activeRun.id,
       (progress) => {
-        setBenchmarkProgress(progress);
+        setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, progress));
         if (progress.status === "pausing") {
           setPausingBenchmark(true);
         } else if (progress.status === "paused" || progress.status === "running" || progress.status === "resuming") {
@@ -1299,7 +1302,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       },
       { signal: controller.signal }
     ).then(async (report) => {
-      setBenchmarkProgress(report);
+      setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, report));
       setPausingBenchmark(false);
       setCancellingBenchmark(false);
       if (report.status === "paused") {
@@ -2938,7 +2941,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                       dsId,
                       activeWorkspaceId || undefined,
                       (progress) => {
-                        setBenchmarkProgress(progress);
+                        setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, progress));
                         if (
                           progress.status === "queued" ||
                           progress.status === "running" ||
@@ -2964,7 +2967,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                       },
                       { signal: controller.signal }
                     );
-                    setBenchmarkProgress(rep);
+                    setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, rep));
                     setPausingBenchmark(false);
                     setCancellingBenchmark(false);
                     if (rep.status === "paused") {
@@ -2995,12 +2998,13 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 }
               }}
               onPauseBenchmark={activeEvaluationRunId ? async () => {
-                if (pausingBenchmark || cancellingBenchmark || !activeEvaluationRunId) return;
+                if (pauseInFlightRef.current || pausingBenchmark || cancellingBenchmark || !activeEvaluationRunId) return;
+                pauseInFlightRef.current = true;
                 setGlobalError(null);
                 setPausingBenchmark(true);
                 try {
                   const res = await pauseEvaluationRun(activeEvaluationRunId, activeWorkspaceId || undefined);
-                  setBenchmarkProgress(res);
+                  setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, res));
                   if (res.status === "paused") {
                     benchmarkWatchAbortRef.current?.abort();
                     setPausingBenchmark(false);
@@ -3010,16 +3014,19 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 } catch (err: any) {
                   setPausingBenchmark(false);
                   setGlobalError(err?.message || "Could not pause evaluation run.");
+                } finally {
+                  pauseInFlightRef.current = false;
                 }
               } : undefined}
               onCancelBenchmark={activeEvaluationRunId ? async () => {
-                if (cancellingBenchmark || !activeEvaluationRunId) return;
+                if (cancelInFlightRef.current || cancellingBenchmark || !activeEvaluationRunId) return;
+                cancelInFlightRef.current = true;
                 setGlobalError(null);
                 setPausingBenchmark(false);
                 setCancellingBenchmark(true);
                 try {
                   const res = await cancelEvaluationRun(activeEvaluationRunId, activeWorkspaceId || undefined);
-                  setBenchmarkProgress(res);
+                  setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, res));
                   if (res.status === "cancelled") {
                     benchmarkWatchAbortRef.current?.abort();
                     setBenchmarkReport(res);
@@ -3031,6 +3038,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 } catch (err: any) {
                   setCancellingBenchmark(false);
                   setGlobalError(err?.message || "Could not cancel evaluation run.");
+                } finally {
+                  cancelInFlightRef.current = false;
                 }
               } : undefined}
               onResumeBenchmark={async (runId) => {
@@ -3046,7 +3055,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                   const report = await resumeEvaluationRun(
                     runId,
                     (progress) => {
-                      setBenchmarkProgress(progress);
+                      setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, progress));
                       if (
                         progress.status === "queued" ||
                         progress.status === "running" ||
@@ -3072,7 +3081,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                     },
                     { signal: controller.signal }
                   );
-                  setBenchmarkProgress(report);
+                  setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, report));
                   setPausingBenchmark(false);
                   setCancellingBenchmark(false);
                   if (report.status === "paused") {

@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import ts from "typescript";
+
+const syncSource = await readFile(new URL("../src/lib/evaluationSync.ts", import.meta.url), "utf8");
+const compiled = ts.transpileModule(syncSource, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const syncMod = await import(
+  `data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`
+);
+
+const {
+  normalizeEvaluationCounters,
+  normalizeStrategyProgress,
+  shouldAcceptEvaluationSnapshot,
+  reconcileEvaluationSnapshot,
+} = syncMod;
+
+test("2/80 completed displays exactly 2.5% and running cases never raise completion percentage", () => {
+  const snap = normalizeEvaluationCounters({
+    total_test_samples: 20,
+    progress: {
+      total_cases: 80,
+      completed_cases: 2,
+      running_cases: 2,
+      pending_cases: 76,
+      failed_cases: 0,
+      cancelled_cases: 0,
+      skipped_cases: 0,
+    },
+  });
+  assert.equal(snap.completedCases, 2);
+  assert.equal(snap.runningCases, 2);
+  assert.equal(snap.pendingCases, 76);
+  assert.equal(snap.progressPercentage, 2.5);
+  assert.equal(
+    snap.completedCases +
+      snap.runningCases +
+      snap.pendingCases +
+      snap.failedCases +
+      snap.cancelledCases +
+      snap.skippedCases,
+    snap.totalCases
+  );
+
+  // Even if 10 cases are running at 0 completed, progress stays 0%
+  const zeroDone = normalizeEvaluationCounters({
+    total_test_samples: 20,
+    progress: { total_cases: 80, completed_cases: 0, running_cases: 10 },
+  });
+  assert.equal(zeroDone.progressPercentage, 0);
+});
+
+test("strategy card normalizer enforces authoritative percentage and preserves running/failed counts", () => {
+  const sp = normalizeStrategyProgress("dense", {
+    total: 20,
+    completed: 2,
+    running: 2,
+    pending: 15,
+    failed: 1,
+    status: "running",
+  });
+  assert.equal(sp.progressPercentage, 10);
+  assert.equal(sp.running, 2);
+  assert.equal(sp.failed, 1);
+  assert.equal(sp.status, "running");
+});
+
+test("reconcileEvaluationSnapshot prevents stale polling/SSE responses from overwriting newer states", () => {
+  const paused = {
+    benchmark_id: "bench-1",
+    timestamp: "2026-12-11T10:00:00Z",
+    total_test_samples: 20,
+    strategy_summaries: [],
+    recommended_strategy: "",
+    summary_markdown_table: "",
+    status: "paused",
+    paused_at: "2026-12-11T10:02:00Z",
+    last_updated: "2026-12-11T10:02:00Z",
+    progress: { total_cases: 80, completed_cases: 10, running_cases: 0, pending_cases: 70 },
+  };
+  const staleRunning = {
+    ...paused,
+    status: "running",
+    paused_at: null,
+    last_updated: "2026-12-11T10:01:50Z",
+    progress: { total_cases: 80, completed_cases: 9, running_cases: 2, pending_cases: 69 },
+  };
+
+  assert.equal(shouldAcceptEvaluationSnapshot(paused, staleRunning), false);
+  assert.equal(reconcileEvaluationSnapshot(paused, staleRunning).status, "paused");
+
+  const completed = {
+    ...paused,
+    status: "completed",
+    completed_at: "2026-12-11T10:05:00Z",
+    last_updated: "2026-12-11T10:05:00Z",
+    progress: { total_cases: 80, completed_cases: 80, running_cases: 0, pending_cases: 0 },
+  };
+  assert.equal(shouldAcceptEvaluationSnapshot(completed, staleRunning), false);
+});
+
+test("Pause icon font subset and MaterialIcon/button rendering do not trigger strikethrough overlap", async () => {
+  const layoutSrc = await readFile(new URL("../src/app/layout.tsx", import.meta.url), "utf8");
+  const iconNamesMatch = layoutSrc.match(/icon_names=([^&"]+)/);
+  assert.ok(iconNamesMatch, "Google Fonts Material Symbols icon_names query should exist");
+  const icons = iconNamesMatch[1].split(",");
+  assert.ok(icons.includes("pause"), "Material Symbols icon_names must include 'pause'");
+  assert.ok(icons.includes("play_arrow"), "Material Symbols icon_names must include 'play_arrow'");
+
+  const materialIconSrc = await readFile(
+    new URL("../src/components/ui/MaterialIcon.jsx", import.meta.url),
+    "utf8"
+  );
+  assert.ok(materialIconSrc.includes("overflow-hidden"), "MaterialIcon must clip fallback glyphs");
+  assert.ok(materialIconSrc.includes('textDecoration: "none"'), "MaterialIcon must disable text-decoration");
+
+  const telemetrySrc = await readFile(
+    new URL("../src/components/TelemetryView.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.ok(!telemetrySrc.includes("line-through"), "TelemetryView must not use line-through on buttons");
+  assert.ok(telemetrySrc.includes('"Pausing..."'), "TelemetryView must show Pausing... state");
+  assert.ok(telemetrySrc.includes('"Cancelling..."'), "TelemetryView must show Cancelling... state");
+  assert.ok(telemetrySrc.includes("Pause"), "TelemetryView must render Pause action");
+  assert.ok(telemetrySrc.includes("Resume"), "TelemetryView must render Resume action");
+});

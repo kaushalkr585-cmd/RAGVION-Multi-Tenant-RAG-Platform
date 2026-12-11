@@ -1,3 +1,4 @@
+import { reconcileEvaluationSnapshot } from "./evaluationSync";
 import {
   AuthUser,
   BenchmarkRunResponse,
@@ -1269,39 +1270,47 @@ export async function watchEvaluationRun(
   options?: { signal?: AbortSignal }
 ): Promise<BenchmarkRunResponse> {
   let consecutiveFailures = 0;
-  let sseAttempted = false;
+  let pollCyclesSinceSse = 0;
+  let latestSnapshot: BenchmarkRunResponse | null = null;
+
+  const emitReconciled = (next: BenchmarkRunResponse): BenchmarkRunResponse => {
+    latestSnapshot = reconcileEvaluationSnapshot(latestSnapshot, next);
+    onProgress?.(latestSnapshot);
+    return latestSnapshot;
+  };
 
   while (true) {
     if (options?.signal?.aborted) {
       throw new DOMException("The operation was aborted.", "AbortError");
     }
 
-    if (!sseAttempted) {
-      sseAttempted = true;
+    if (pollCyclesSinceSse === 0 || pollCyclesSinceSse >= 4) {
+      pollCyclesSinceSse = 0;
       try {
-        const sseResult = await streamEvaluationRunSSE(runId, onProgress, options?.signal);
+        const sseResult = await streamEvaluationRunSSE(runId, emitReconciled, options?.signal);
         if (sseResult) {
-          onProgress?.(sseResult);
-          return sseResult;
+          return emitReconciled(sseResult);
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") {
           throw err;
         }
-        // Cleanly fall back to bounded polling if SSE stream ends or fails
+        // Cleanly fall back to bounded polling and retry SSE periodically on disconnect
       }
     }
 
     try {
       const run = await fetchEvaluationRun(runId, { signal: options?.signal });
       consecutiveFailures = 0;
-      onProgress?.(run);
-      if (run.status && WATCH_STOP_EVAL_STATUSES.has(run.status)) return run;
+      pollCyclesSinceSse += 1;
+      const reconciled = emitReconciled(run);
+      if (reconciled.status && WATCH_STOP_EVAL_STATUSES.has(reconciled.status)) return reconciled;
       await abortableDelay(1500, options?.signal);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
         throw error;
       }
+      pollCyclesSinceSse += 1;
       const retryable =
         !(error instanceof ApiError) ||
         error.status === 408 ||
