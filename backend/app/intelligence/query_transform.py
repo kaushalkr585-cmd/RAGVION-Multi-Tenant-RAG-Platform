@@ -13,6 +13,80 @@ from app.schemas.chat import ChatMessage
 
 logger = get_logger(__name__)
 
+_COMPARISON_TRIGGER_RE = re.compile(
+    r"\b(?:compar(?:e|ed|ing|ison)|contrast|differ(?:ence|ences)?|versus|vs\.?)\b"
+    r"|\bbetween\s+.{3,80}?\s+and\s+.{3,80}",
+    flags=re.IGNORECASE,
+)
+
+
+def detect_comparison_or_compound_query(query: str) -> bool:
+    """Return True if a query explicitly compares multiple concepts/docs or asks multi-part questions."""
+    cleaned = (query or "").strip()
+    if not cleaned:
+        return False
+    if _COMPARISON_TRIGGER_RE.search(cleaned):
+        return True
+    if cleaned.count("?") >= 2:
+        return True
+    return False
+
+
+def heuristic_decompose_query(query: str) -> List[str]:
+    """Deterministically split comparison or compound queries without breaking '&' titles."""
+    cleaned = (query or "").strip()
+    if not cleaned:
+        return []
+
+    # 1. Explicit comparison connectors (preserve '&' inside document titles like 'Security & Data Handling')
+    primary_delimiters = [
+        r"\s+\bcompar(?:e|ed|ing)\s+(?:to|with)\b\s+",
+        r"\s+\bversus\b\s+",
+        r"\s+\bvs\.?\b\s+",
+        r"\s+\brelative\s+to\b\s+",
+        r"\s+\bdiffers?\s+from\b\s+",
+    ]
+    for delim in primary_delimiters:
+        parts = re.split(delim, cleaned, flags=re.IGNORECASE)
+        if len(parts) > 1:
+            normalized_parts: List[str] = []
+            for p in parts:
+                trimmed = re.sub(
+                    r"^(?:how\s+(?:does|do|is|are)|what\s+(?:is|are)|please\s+|can\s+you\s+|compare\s+)+",
+                    "",
+                    p.strip(),
+                    flags=re.IGNORECASE,
+                ).strip(" ?.,;:-")
+                if len(trimmed) > 3:
+                    normalized_parts.append(trimmed + "?")
+            if len(normalized_parts) >= 2:
+                return normalized_parts
+
+    # 2. "difference between X and Y"
+    between_match = re.search(
+        r"\b(?:differences?|contrast|compare|comparison)\s+between\s+(.+)",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if between_match:
+        tail = between_match.group(1).strip().rstrip("?")
+        and_parts = re.split(r"\s+\band\b\s+", tail, flags=re.IGNORECASE)
+        if len(and_parts) == 2 and all(len(p.strip()) > 3 for p in and_parts):
+            return [p.strip().rstrip("?") + "?" for p in and_parts]
+
+    # 3. General "X and Y" only when each side is substantive and does not look like a title noun phrase
+    and_parts = re.split(r"\s+\band\b\s+", cleaned, flags=re.IGNORECASE)
+    if len(and_parts) >= 2:
+        substantive = [
+            p.strip().rstrip("?") + "?"
+            for p in and_parts
+            if len(re.findall(r"\b\w+\b", p)) >= 3
+        ]
+        if len(substantive) >= 2:
+            return substantive
+
+    return [cleaned]
+
 
 class QueryTransformer:
     """Advanced query transformation and expansion service."""
@@ -91,7 +165,8 @@ class QueryTransformer:
         """
         prompt = (
             "Decompose the following complex or comparative question into 2 to 3 distinct, atomic sub-questions "
-            "that can be searched independently in a document store.\n"
+            "that can be searched independently in a document store. "
+            "Preserve all specific numbers, timeframes, policy names, and document names verbatim in their matching sub-question.\n"
             "Return ONLY the sub-questions, one per line. Do not number them or add preamble.\n\n"
             f"Question: {query}\n\n"
             "Sub-questions:"
@@ -114,6 +189,12 @@ class QueryTransformer:
                 if line.strip()
             ]
             sub_queries = [l for l in lines if len(l) > 5]
+            if len(sub_queries) >= 2:
+                return sub_queries
+            if detect_comparison_or_compound_query(query):
+                heuristic_parts = self._heuristic_decompose(query)
+                if len(heuristic_parts) >= 2:
+                    return heuristic_parts
             return sub_queries if sub_queries else [query]
         except Exception as e:
             logger.warning(f"Decomposition failed ({e}). Using heuristic fallback.")
@@ -121,12 +202,7 @@ class QueryTransformer:
 
     def _heuristic_decompose(self, query: str) -> List[str]:
         """Heuristic decomposition splitting on comparison and conjunction delimiters."""
-        delimiters = [r"\bvs\b", r"\bversus\b", r"\bcompared to\b", r"\band\b"]
-        for delim in delimiters:
-            parts = re.split(delim, query, flags=re.IGNORECASE)
-            if len(parts) > 1:
-                return [p.strip().rstrip("?") + "?" for p in parts if len(p.strip()) > 3]
-        return [query]
+        return heuristic_decompose_query(query)
 
     async def generate_hyde(self, query: str) -> str:
         """Generate a synthetic hypothetical answering document (HyDE) for dense vector alignment.

@@ -161,10 +161,11 @@ interface CachedSuggestionEntry {
   localFingerprint: string;
   serverFingerprint: string;
   suggestions: string[];
+  groundedSuggestions?: import("./types").GroundedSuggestionItem[];
   cachedAt: number;
 }
 
-const SESSION_CACHE_KEY = "ragvion:doc-suggestions:v1";
+const SESSION_CACHE_KEY = "ragvion:doc-suggestions:v2";
 const SUGGESTION_CACHE_TTL_MS = 30 * 60 * 1000;
 const MAX_MEMORY_CACHE_ENTRIES = 80;
 const MAX_SESSION_CACHE_ENTRIES = 32;
@@ -219,6 +220,7 @@ export function readCachedDocumentSuggestions(
       document_count: 0,
       cached: true,
       suggestions: memEntry.suggestions,
+      grounded_suggestions: memEntry.groundedSuggestions || [],
       error: null,
     };
   }
@@ -243,6 +245,7 @@ export function readCachedDocumentSuggestions(
       document_count: 0,
       cached: true,
       suggestions: stored.suggestions,
+      grounded_suggestions: stored.groundedSuggestions || [],
       error: null,
     };
   }
@@ -272,6 +275,7 @@ export function writeCachedDocumentSuggestions(
     localFingerprint,
     serverFingerprint: response.fingerprint || localFingerprint,
     suggestions: response.suggestions,
+    groundedSuggestions: response.grounded_suggestions || [],
     cachedAt: Date.now(),
   };
 

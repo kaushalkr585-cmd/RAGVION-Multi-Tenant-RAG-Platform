@@ -69,13 +69,22 @@ from app.guardrails.relevance import (
 )
 from app.ingestion.parsers import validate_file_content
 from app.ingestion.pipeline import IngestionPipeline
-from app.intelligence.query_transform import QueryTransformer
+from app.intelligence.multi_retrieval import MultiQueryRetriever
+from app.intelligence.query_transform import (
+    QueryTransformer,
+    detect_comparison_or_compound_query,
+)
 from app.intelligence.memory import ConversationMemoryManager
 from app.intelligence.router import ConversationModeType, QueryRouter
 from app.retrieval.hybrid import HybridRetriever
 from app.retrieval.sparse_bm25 import BM25Index
 from app.retrieval.vector_qdrant import QdrantVectorStore
-from app.schemas.chat import ChatMessage, QueryModeType
+from app.schemas.chat import ChatMessage, QueryModeType, SuggestionProvenanceInput
+from app.services.evidence_verification import (
+    build_comparison_generation_query,
+    merge_verified_and_retrieved_chunks,
+    verify_live_suggestion_evidence_guest,
+)
 from app.schemas.document import DocumentSuggestionsResponse
 from app.schemas.evaluation import (
     BenchmarkRunRequest,
@@ -227,6 +236,8 @@ class GuestChatRequest(BaseModel):
     query_mode: QueryModeType = Field(default="rewrite")
     top_k: int = Field(default=4, ge=1, le=12)
     document_id: Optional[str] = None
+    document_ids: Optional[List[str]] = None
+    suggestion_evidence: Optional[SuggestionProvenanceInput] = None
     include_demo_knowledge: bool = Field(default=True)
 
 
@@ -582,15 +593,17 @@ def _guest_retrieve_with_metrics(
     guest_id: str,
     document_id: Optional[str],
     include_demo: bool,
+    document_ids: Optional[List[str]] = None,
 ):
     guest_resp = retriever.search_with_metrics(
         query=query,
         top_k=top_k,
         strategy=strategy,  # type: ignore[arg-type]
         document_id=document_id,
+        document_ids=document_ids,
         user_id=guest_id,
     )
-    if guest_resp.results or not include_demo or document_id:
+    if guest_resp.results or not include_demo or document_id or document_ids:
         return guest_resp
     return retriever.search_with_metrics(
         query=query,
@@ -625,13 +638,15 @@ async def guest_chat_stream(
     _purge_expired_guest_data(vector_store, bm25_index)
     gid = _validate_guest_id(request.guest_session_id)
     followup_suggester = ConversationMemoryManager()
-    has_guest_docs = bool(_GUEST_SESSION_DOCS.get(gid)) or bool(request.document_id)
+    has_guest_docs = bool(_GUEST_SESSION_DOCS.get(gid)) or bool(
+        request.document_id or request.document_ids
+    )
     last_mode = _GUEST_LAST_MODE.get(gid)
     route_preview = query_router.classify(
         query=request.message,
         history=request.history,
         has_user_documents=has_guest_docs,
-        selected_document=bool(request.document_id),
+        selected_document=bool(request.document_id) or (request.suggestion_evidence is not None),
         cached_last_mode=last_mode,
         is_llm_live=llm.is_live,
     )
@@ -685,7 +700,7 @@ async def guest_chat_stream(
                 query=sanitized_query,
                 history=request.history,
                 has_user_documents=has_guest_docs,
-                selected_document=bool(request.document_id),
+                selected_document=bool(request.document_id) or (request.suggestion_evidence is not None),
                 cached_last_mode=last_mode,
                 is_llm_live=llm.is_live,
             )
@@ -754,6 +769,7 @@ async def guest_chat_stream(
             yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Analyzing query context...', 'request_id': request_id})}\n\n"
             t_qt0 = time.perf_counter()
             transformed_query = sanitized_query
+            sub_queries: List[str] = []
             guest_history = (
                 request.history if route_decision.uses_conversation_context else []
             )
@@ -761,6 +777,14 @@ async def guest_chat_stream(
                 transformed_query = await transformer.rewrite_query(
                     sanitized_query, guest_history
                 )
+                if detect_comparison_or_compound_query(transformed_query):
+                    sub_queries = await transformer.decompose_query(transformed_query)
+                    if len(sub_queries) > 1:
+                        trace_steps.append(f"comparison_decompose:{len(sub_queries)}")
+                    else:
+                        sub_queries = []
+            elif request.query_mode == "decompose":
+                sub_queries = await transformer.decompose_query(transformed_query)
             qt_ms = (time.perf_counter() - t_qt0) * 1000.0
             trace_steps.append(f"query:{request.query_mode}")
 
@@ -771,33 +795,58 @@ async def guest_chat_stream(
             yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Retrieving passages & reranking evidence...', 'request_id': request_id})}\n\n"
             retrieval_top_k = (
                 max(request.top_k, 8)
-                if is_document_overview_query(transformed_query)
+                if (is_document_overview_query(transformed_query) or len(sub_queries) >= 2)
                 else request.top_k
             )
             t_ret0 = time.perf_counter()
             retrieval_failed = False
             retrieval_error_msg = ""
             retrieved_chunks = []
+            stale_note: Optional[str] = None
             embed_ms = 0.0
             dense_ms = 0.0
             rerank_ms = 0.0
 
             try:
-                ret_resp = await anyio.to_thread.run_sync(
-                    lambda: _guest_retrieve_with_metrics(
-                        retriever=retriever,
-                        query=transformed_query,
+                if len(sub_queries) >= 2:
+                    multi_ret = MultiQueryRetriever(retriever)
+                    retrieved_chunks = await multi_ret.execute_multi_search(
+                        queries=sub_queries,
                         top_k=retrieval_top_k,
-                        strategy=request.strategy,
-                        guest_id=gid,
+                        strategy=request.strategy,  # type: ignore[arg-type]
                         document_id=request.document_id,
-                        include_demo=request.include_demo_knowledge,
+                        document_ids=request.document_ids,
+                        user_id=gid,
                     )
-                )
-                retrieved_chunks = ret_resp.results
-                embed_ms = float(ret_resp.metrics.embed_latency_ms or 0.0)
-                dense_ms = float(ret_resp.metrics.dense_latency_ms or 0.0)
-                rerank_ms = float(ret_resp.metrics.rerank_latency_ms or 0.0)
+                    if (
+                        not retrieved_chunks
+                        and request.include_demo_knowledge
+                        and not request.document_id
+                        and not request.document_ids
+                    ):
+                        retrieved_chunks = await multi_ret.execute_multi_search(
+                            queries=sub_queries,
+                            top_k=retrieval_top_k,
+                            strategy=request.strategy,  # type: ignore[arg-type]
+                            user_id=PUBLIC_DEMO_USER_ID,
+                        )
+                else:
+                    ret_resp = await anyio.to_thread.run_sync(
+                        lambda: _guest_retrieve_with_metrics(
+                            retriever=retriever,
+                            query=transformed_query,
+                            top_k=retrieval_top_k,
+                            strategy=request.strategy,
+                            guest_id=gid,
+                            document_id=request.document_id,
+                            document_ids=request.document_ids,
+                            include_demo=request.include_demo_knowledge,
+                        )
+                    )
+                    retrieved_chunks = ret_resp.results
+                    embed_ms = float(ret_resp.metrics.embed_latency_ms or 0.0)
+                    dense_ms = float(ret_resp.metrics.dense_latency_ms or 0.0)
+                    rerank_ms = float(ret_resp.metrics.rerank_latency_ms or 0.0)
             except VectorStoreError as vs_err:
                 retrieval_failed = True
                 retrieval_error_msg = f"Vector database retrieval failed: {vs_err}"
@@ -831,6 +880,29 @@ async def guest_chat_stream(
                 yield "event: done\ndata: {}\n\n"
                 return
 
+            if request.suggestion_evidence is not None and not retrieval_failed:
+                ev_check = verify_live_suggestion_evidence_guest(
+                    provenance=request.suggestion_evidence,
+                    guest_id=gid,
+                    guest_session_docs=_GUEST_SESSION_DOCS,
+                    guest_doc_meta=_GUEST_DOC_META,
+                    bm25_index=bm25_index,
+                    active_document_id=request.document_id,
+                    active_document_ids=request.document_ids,
+                )
+                stale_note = ev_check.stale_explanation
+                if stale_note:
+                    trace_steps.append("suggestion_evidence:stale_or_missing")
+                if ev_check.verified_chunks:
+                    retrieved_chunks = merge_verified_and_retrieved_chunks(
+                        ev_check.verified_chunks,
+                        retrieved_chunks,
+                        limit=max(retrieval_top_k, 8),
+                    )
+                    trace_steps.append(
+                        f"suggestion_evidence:verified={len(ev_check.verified_chunks)}"
+                    )
+
             trace_steps.append(f"2.query_embedded:{embed_ms:.1f}ms")
             trace_steps.append(f"3.vector_search_completed:{dense_ms:.1f}ms")
             trace_steps.append(f"4.retrieved_chunks:{len(retrieved_chunks)}")
@@ -843,12 +915,15 @@ async def guest_chat_stream(
                 gap_reason: str, avail_files: Optional[List[str]] = None
             ) -> AsyncIterator[str]:
                 nonlocal stage
+                gap_query = (
+                    f"{sanitized_query}\n\n[{stale_note}]" if stale_note else sanitized_query
+                )
                 if llm.is_live:
                     stage = "generating"
                     yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Reviewing context & responding...', 'request_id': request_id})}\n\n"
                     trace_steps.append(f"conversational_gap:{gap_reason}")
                     async for tok in llm.generate_conversational_gap_stream(
-                        query=sanitized_query,
+                        query=gap_query,
                         history=guest_history,
                         available_filenames=avail_files,
                     ):
@@ -857,7 +932,12 @@ async def guest_chat_stream(
                         yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
                     _GUEST_LAST_MODE[gid] = "rag"
                 else:
-                    yield f"event: token\ndata: {json.dumps({'delta': UNSUPPORTED_REFUSAL_MESSAGE})}\n\n"
+                    fallback_msg = (
+                        f"{stale_note} {UNSUPPORTED_REFUSAL_MESSAGE}"
+                        if stale_note
+                        else UNSUPPORTED_REFUSAL_MESSAGE
+                    )
+                    yield f"event: token\ndata: {json.dumps({'delta': fallback_msg})}\n\n"
 
                 report = GuardrailReport(
                     input_safe=True,
@@ -878,7 +958,7 @@ async def guest_chat_stream(
                 yield "event: done\ndata: {}\n\n"
 
             if not retrieved_chunks:
-                if route_decision.allow_general_fallback and llm.is_live:
+                if route_decision.allow_general_fallback and llm.is_live and not stale_note:
                     async for sse_evt in _finish_guest_general_chat("empty_retrieval"):
                         yield sse_evt
                     return
@@ -888,8 +968,9 @@ async def guest_chat_stream(
                     and request.document_id in _GUEST_SESSION_DOCS.get(gid, set())
                 )
                 if request.document_id and not is_doc_indexed:
-                    doc_hint = "The selected document has not been indexed or has expired (guest sessions expire after 30 minutes). Please upload your document."
-                    is_unsupported = False
+                    base_hint = "The selected document has not been indexed or has expired (guest sessions expire after 30 minutes). Please upload your document."
+                    doc_hint = f"{stale_note} {base_hint}" if stale_note else base_hint
+                    is_unsupported = bool(stale_note)
                 elif request.document_id and is_doc_indexed:
                     if llm.is_live:
                         meta_entry = (_GUEST_DOC_META.get(gid) or {}).get(request.document_id) or {}
@@ -899,7 +980,11 @@ async def guest_chat_stream(
                         ):
                             yield sse_evt
                         return
-                    doc_hint = UNSUPPORTED_REFUSAL_MESSAGE
+                    doc_hint = (
+                        f"{stale_note} {UNSUPPORTED_REFUSAL_MESSAGE}"
+                        if stale_note
+                        else UNSUPPORTED_REFUSAL_MESSAGE
+                    )
                     is_unsupported = True
                 elif has_guest_docs and llm.is_live:
                     avail = [
@@ -913,8 +998,9 @@ async def guest_chat_stream(
                         yield sse_evt
                     return
                 else:
-                    doc_hint = "No indexed documents or matching passages were found in this guest session. Upload a document or enable demo knowledge."
-                    is_unsupported = False
+                    base_hint = "No indexed documents or matching passages were found in this guest session. Upload a document or enable demo knowledge."
+                    doc_hint = f"{stale_note} {base_hint}" if stale_note else base_hint
+                    is_unsupported = bool(stale_note)
 
                 trace_steps.append("retrieval_empty:no_matching_vectors")
                 yield f"event: token\ndata: {json.dumps({'delta': doc_hint})}\n\n"
@@ -922,6 +1008,7 @@ async def guest_chat_stream(
                     input_safe=True,
                     unsupported_question=is_unsupported,
                     is_grounded=False,
+                    response_mode="INSUFFICIENT_EVIDENCE",
                     hallucination_risk="low",
                     warnings=["retrieved_chunks=0"],
                     tenant_user_id="guest",
@@ -949,12 +1036,21 @@ async def guest_chat_stream(
                 f"context_chars={sum(len(c.text) for c in retrieved_chunks)}"
             )
 
+            comp_sub_queries = list(sub_queries)
+            if (
+                request.suggestion_evidence is not None
+                and request.suggestion_evidence.components
+                and not comp_sub_queries
+            ):
+                comp_sub_queries = list(request.suggestion_evidence.components)
+
             if settings.GUARDRAILS_ENABLED:
                 stage = "relevance_gate"
                 surviving, is_supported, reason = relevance_gate.filter_and_assess(
                     query=transformed_query,
                     chunks=retrieved_chunks,
                     score_threshold=None,
+                    sub_queries=comp_sub_queries or None,
                 )
                 if not is_supported:
                     if route_decision.allow_general_fallback and llm.is_live:
@@ -1001,10 +1097,16 @@ async def guest_chat_stream(
             trace_steps.append("7.llm_generation_started")
             t_llm0 = time.perf_counter()
             parts: List[str] = []
-            async for token in llm.generate_stream(
-                query=build_selected_context_query(
+            guest_generation_query = build_comparison_generation_query(
+                build_selected_context_query(
                     sanitized_query, request.selected_context
                 ),
+                retrieved_chunks,
+                components=comp_sub_queries,
+                stale_note=stale_note,
+            )
+            async for token in llm.generate_stream(
+                query=guest_generation_query,
                 context_chunks=retrieved_chunks,
                 history=guest_history,
             ):
@@ -1179,5 +1281,6 @@ async def get_guest_document_suggestions(
         document_count=result.document_count,
         cached=result.cached,
         suggestions=result.suggestions,
+        grounded_suggestions=result.grounded_suggestions,
         error=result.error,
     )

@@ -43,6 +43,13 @@ from app.guardrails.relevance import (
 )
 from app.intelligence.graph import RAGWorkflowOrchestrator
 from app.intelligence.provenance import resolve_source_types
+from app.intelligence.query_transform import detect_comparison_or_compound_query
+from app.services.evidence_verification import (
+    build_comparison_generation_query,
+    merge_verified_and_retrieved_chunks,
+    normalize_active_document_scope,
+    verify_live_suggestion_evidence_auth,
+)
 from app.intelligence.query_transform import QueryTransformer
 from app.schemas.chat import (
     ChatMessage,
@@ -110,15 +117,19 @@ def _user_has_documents(
     owner_id: str,
     workspace_id: str,
     document_id: Optional[str],
+    document_ids: Optional[List[str]] = None,
 ) -> bool:
     """Return True if the active user workspace contains at least one uploaded document."""
+    scoped_ids = normalize_active_document_scope(document_id, document_ids)
+    if scoped_ids is not None and not scoped_ids:
+        return False
     with SessionLocal() as bg_db:
         q = bg_db.query(DocumentRecord).filter(
             DocumentRecord.owner_id == owner_id,
             DocumentRecord.is_deleted.is_(False),
         )
-        if document_id:
-            q = q.filter(DocumentRecord.id == document_id)
+        if scoped_ids:
+            q = q.filter(DocumentRecord.id.in_(scoped_ids))
         elif workspace_id:
             q = q.filter(DocumentRecord.workspace_id == workspace_id)
         return q.with_entities(DocumentRecord.id).first() is not None
@@ -129,16 +140,20 @@ def _list_checked_filenames(
     workspace_id: str,
     document_id: Optional[str],
     limit: int = 8,
+    document_ids: Optional[List[str]] = None,
 ) -> List[str]:
     """Return active uploaded filenames checked during retrieval."""
+    scoped_ids = normalize_active_document_scope(document_id, document_ids)
+    if scoped_ids is not None and not scoped_ids:
+        return []
     with SessionLocal() as bg_db:
         q = bg_db.query(DocumentRecord.filename).filter(
             DocumentRecord.owner_id == owner_id,
             DocumentRecord.is_deleted.is_(False),
             DocumentRecord.status == "completed",
         )
-        if document_id:
-            q = q.filter(DocumentRecord.id == document_id)
+        if scoped_ids:
+            q = q.filter(DocumentRecord.id.in_(scoped_ids))
         elif workspace_id:
             q = q.filter(DocumentRecord.workspace_id == workspace_id)
         rows = q.limit(limit).all()
@@ -149,15 +164,22 @@ def _diagnose_empty_retrieval(
     owner_id: str,
     workspace_id: str,
     document_id: Optional[str],
+    document_ids: Optional[List[str]] = None,
 ) -> tuple[str, str]:
-    """Distinguish empty workspace vs pending/failed ingestion vs zero vector matches."""
+    """Distish empty workspace vs pending/failed ingestion vs zero vector matches."""
+    scoped_ids = normalize_active_document_scope(document_id, document_ids)
+    if scoped_ids is not None and not scoped_ids:
+        return (
+            "no_documents_uploaded",
+            "No active documents are currently selected. Select at least one uploaded file or upload a new document.",
+        )
     with SessionLocal() as bg_db:
         q = bg_db.query(DocumentRecord).filter(
             DocumentRecord.owner_id == owner_id,
             DocumentRecord.is_deleted.is_(False),
         )
-        if document_id:
-            q = q.filter(DocumentRecord.id == document_id)
+        if scoped_ids:
+            q = q.filter(DocumentRecord.id.in_(scoped_ids))
         elif workspace_id:
             q = q.filter(DocumentRecord.workspace_id == workspace_id)
         docs = q.all()
@@ -786,6 +808,7 @@ async def chat_completions(
     effective_threshold = request.score_threshold
     generation_config = {
         "document_id": request.document_id,
+        "document_ids": request.document_ids,
         "selected_context": request.selected_context,
         "top_k": effective_top_k,
         "strategy": effective_strategy,
@@ -794,7 +817,7 @@ async def chat_completions(
 
     try:
         has_user_docs = _user_has_documents(
-            active_user_id, conv.workspace_id, request.document_id
+            active_user_id, conv.workspace_id, request.document_id, request.document_ids
         )
         history = (
             request.history
@@ -821,6 +844,8 @@ async def chat_completions(
             "query_mode": effective_query_mode,
             "top_k": effective_top_k,
             "document_id": request.document_id,
+            "document_ids": request.document_ids,
+            "suggestion_evidence": request.suggestion_evidence,
             "workspace_id": conv.workspace_id,
             "user_id": active_user_id,
             "has_user_documents": has_user_docs,
@@ -1131,7 +1156,7 @@ async def chat_stream(
                 history = [*history[-7:], recalled_memory]
             conversation_context_ms = (time.perf_counter() - context_started) * 1000.0
             has_user_docs = _user_has_documents(
-                active_user_id, conv_ws_id, request.document_id
+                active_user_id, conv_ws_id, request.document_id, request.document_ids
             )
             last_mode = workflow.memory.get_last_mode(conv_id)
             route_started = time.perf_counter()
@@ -1145,7 +1170,7 @@ async def chat_stream(
                     query=sanitized_query,
                     history=history,
                     has_user_documents=has_user_docs,
-                    selected_document=bool(request.document_id),
+                    selected_document=bool(request.document_id) or (request.suggestion_evidence is not None),
                     cached_last_mode=last_mode,
                     is_llm_live=llm.is_live,
                 )
@@ -1366,6 +1391,14 @@ async def chat_stream(
                         )
                     else:
                         trace.append("query_rewrite_skipped:self_contained_query")
+                    if detect_comparison_or_compound_query(transformed_query):
+                        sub_queries = await workflow.transformer.decompose_query(
+                            transformed_query
+                        )
+                        if len(sub_queries) > 1:
+                            trace.append(f"comparison_decompose:{len(sub_queries)}")
+                        else:
+                            sub_queries = []
                 elif effective_query_mode == "decompose":
                     sub_queries = await workflow.transformer.decompose_query(
                         sanitized_query
@@ -1400,7 +1433,7 @@ async def chat_stream(
 
             retrieval_top_k = (
                 max(effective_top_k, 8)
-                if is_document_overview_query(transformed_query)
+                if (is_document_overview_query(transformed_query) or len(sub_queries) >= 2)
                 else effective_top_k
             )
             t_ret0 = time.perf_counter()
@@ -1410,6 +1443,7 @@ async def chat_stream(
             retrieval_failed = False
             retrieval_error_msg = ""
             retrieved_chunks = []
+            stale_note: Optional[str] = None
 
             with workflow.observability.span(
                 trace_id,
@@ -1426,6 +1460,7 @@ async def chat_stream(
                                 top_k=retrieval_top_k,
                                 strategy=effective_strategy,
                                 document_id=request.document_id,
+                                document_ids=request.document_ids,
                                 user_id=active_user_id,
                                 workspace_id=conv_ws_id,
                                 score_threshold=effective_threshold,
@@ -1438,6 +1473,7 @@ async def chat_stream(
                                 top_k=retrieval_top_k,
                                 strategy=effective_strategy,
                                 document_id=request.document_id,
+                                document_ids=request.document_ids,
                                 user_id=active_user_id,
                                 workspace_id=conv_ws_id,
                                 score_threshold=effective_threshold,
@@ -1506,6 +1542,29 @@ async def chat_stream(
                 yield "event: done\ndata: {}\n\n"
                 return
 
+            if request.suggestion_evidence is not None and not retrieval_failed:
+                ev_check = await anyio.to_thread.run_sync(
+                    lambda: verify_live_suggestion_evidence_auth(
+                        provenance=request.suggestion_evidence,
+                        owner_id=active_user_id,
+                        workspace_id=conv_ws_id,
+                        active_document_id=request.document_id,
+                        active_document_ids=request.document_ids,
+                    )
+                )
+                stale_note = ev_check.stale_explanation
+                if stale_note:
+                    trace.append("suggestion_evidence:stale_or_missing")
+                if ev_check.verified_chunks:
+                    retrieved_chunks = merge_verified_and_retrieved_chunks(
+                        ev_check.verified_chunks,
+                        retrieved_chunks,
+                        limit=max(retrieval_top_k, 8),
+                    )
+                    trace.append(
+                        f"suggestion_evidence:verified={len(ev_check.verified_chunks)}"
+                    )
+
             retrieved_count = len(retrieved_chunks)
             trace.append(f"2.query_embedded:{embed_ms:.1f}ms")
             trace.append(f"3.vector_search_completed:{dense_ms:.1f}ms")
@@ -1522,13 +1581,16 @@ async def chat_stream(
                 gap_reason: str, avail_files: Optional[List[str]] = None
             ) -> AsyncIterator[str]:
                 nonlocal stage
+                gap_query = (
+                    f"{sanitized_query}\n\n[{stale_note}]" if stale_note else sanitized_query
+                )
                 if llm.is_live:
                     stage = "generating"
                     yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Reviewing context & responding...', 'request_id': request_id})}\n\n"
                     trace.append(f"conversational_gap:{gap_reason}")
                     gap_parts: List[str] = []
                     async for tok in llm.generate_conversational_gap_stream(
-                        query=sanitized_query,
+                        query=gap_query,
                         history=history_for_generation,
                         available_filenames=avail_files,
                     ):
@@ -1540,7 +1602,11 @@ async def chat_stream(
                     workflow.memory.add_turn(conv_id, sanitized_query, gap_answer)
                     workflow.memory.set_last_mode(conv_id, "rag")
                 else:
-                    gap_answer = UNSUPPORTED_REFUSAL_MESSAGE
+                    gap_answer = (
+                        f"{stale_note} {UNSUPPORTED_REFUSAL_MESSAGE}"
+                        if stale_note
+                        else UNSUPPORTED_REFUSAL_MESSAGE
+                    )
                     yield f"event: token\ndata: {json.dumps({'delta': gap_answer})}\n\n"
 
                 report = GuardrailReport(
@@ -1611,16 +1677,18 @@ async def chat_stream(
                     yield event
 
             if retrieved_count == 0:
-                if route_decision.allow_general_fallback and llm.is_live:
+                if route_decision.allow_general_fallback and llm.is_live and not stale_note:
                     async for sse_evt in _finish_general_chat("empty_retrieval"):
                         yield sse_evt
                     return
                 diag_code, diag_msg = _diagnose_empty_retrieval(
-                    active_user_id, conv_ws_id, request.document_id
+                    active_user_id, conv_ws_id, request.document_id, request.document_ids
                 )
+                if stale_note:
+                    diag_msg = f"{stale_note} {diag_msg}"
                 if diag_code == "no_matching_passages" and llm.is_live:
                     checked_files = _list_checked_filenames(
-                        active_user_id, conv_ws_id, request.document_id
+                        active_user_id, conv_ws_id, request.document_id, document_ids=request.document_ids
                     )
                     async for sse_evt in _finish_conversational_gap(
                         "no_matching_passages", avail_files=checked_files or None
@@ -1629,11 +1697,12 @@ async def chat_stream(
                     return
                 trace.append(f"retrieval_empty:{diag_code}")
                 yield f"event: token\ndata: {json.dumps({'delta': diag_msg})}\n\n"
-                is_unsupported = diag_code == "no_matching_passages"
+                is_unsupported = (diag_code == "no_matching_passages") or bool(stale_note)
                 report = GuardrailReport(
                     input_safe=True,
                     unsupported_question=is_unsupported,
                     is_grounded=False,
+                    response_mode="INSUFFICIENT_EVIDENCE",
                     hallucination_risk="low",
                     warnings=[diag_code],
                     tenant_user_id=active_user_id,
@@ -1693,6 +1762,14 @@ async def chat_stream(
                 f"context_chars={sum(len(c.text) for c in retrieved_chunks)}"
             )
 
+            comp_sub_queries = list(sub_queries)
+            if (
+                request.suggestion_evidence is not None
+                and request.suggestion_evidence.components
+                and not comp_sub_queries
+            ):
+                comp_sub_queries = list(request.suggestion_evidence.components)
+
             if guardrails_active:
                 stage = "relevance_gate"
                 with workflow.observability.span(
@@ -1706,6 +1783,7 @@ async def chat_stream(
                             query=transformed_query,
                             chunks=retrieved_chunks,
                             score_threshold=effective_threshold,
+                            sub_queries=comp_sub_queries or None,
                         )
                     )
                     relevance_span.output_data = {
@@ -1776,10 +1854,16 @@ async def chat_stream(
                 input_data={"query": sanitized_query},
                 metadata={"model": llm.model},
             ) as generation_span:
-                async for token in llm.generate_stream(
-                    query=build_selected_context_query(
+                generation_prompt_query = build_comparison_generation_query(
+                    build_selected_context_query(
                         sanitized_query, request.selected_context
                     ),
+                    retrieved_chunks,
+                    components=comp_sub_queries,
+                    stale_note=stale_note,
+                )
+                async for token in llm.generate_stream(
+                    query=generation_prompt_query,
                     context_chunks=retrieved_chunks,
                     history=history_for_generation,
                     timing_callback=lambda name, value: generation_timings.__setitem__(name, value),

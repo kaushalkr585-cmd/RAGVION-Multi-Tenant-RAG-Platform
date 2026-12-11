@@ -15,10 +15,12 @@ import {
 import {
   ChatSession,
   CitationItem,
+  GroundedSuggestionItem,
   ManagedDocument,
   QueryMode,
   RetrievalStrategy,
   SuggestionMode,
+  SuggestionProvenanceInput,
 } from "@/lib/types";
 import { PromptCapsule } from "./PromptCapsule";
 import { DocumentPreviewModal } from "./DocumentPreviewModal";
@@ -51,7 +53,13 @@ interface UnifiedAskViewProps {
   onToggleDocument: (id: string) => void;
   query: string;
   onChangeQuery: (val: string) => void;
-  onSubmitQuery: (overridePrompt?: string, options?: { selectedContext?: string }) => void;
+  onSubmitQuery: (
+    overridePrompt?: string,
+    options?: {
+      selectedContext?: string;
+      suggestionEvidence?: SuggestionProvenanceInput;
+    }
+  ) => void;
   selectedContext?: string;
   onClearSelectedContext: () => void;
   onAskAboutSelection: (selectedText: string) => void;
@@ -75,6 +83,7 @@ interface UnifiedAskViewProps {
   documentsLoading?: boolean;
   suggestionMode?: SuggestionMode;
   documentSuggestions?: string[];
+  documentSuggestionItems?: GroundedSuggestionItem[];
   suggestionError?: string | null;
   onRetryDocumentSuggestions?: () => void;
 }
@@ -118,6 +127,7 @@ export function UnifiedAskView({
   documentsLoading = false,
   suggestionMode = "empty",
   documentSuggestions = [],
+  documentSuggestionItems = [],
   suggestionError = null,
   onRetryDocumentSuggestions,
 }: UnifiedAskViewProps) {
@@ -330,9 +340,16 @@ export function UnifiedAskView({
   }, []);
 
   const handleUserSubmit = useCallback(
-    (override?: string) => {
+    (override?: string, suggestionEvidence?: SuggestionProvenanceInput) => {
       userScrolledUpRef.current = false;
-      onSubmitQuery(override, selectedContext ? { selectedContext } : undefined);
+      const submitOptions =
+        selectedContext || suggestionEvidence
+          ? {
+              ...(selectedContext ? { selectedContext } : {}),
+              ...(suggestionEvidence ? { suggestionEvidence } : {}),
+            }
+          : undefined;
+      onSubmitQuery(override, submitOptions);
     },
     [onSubmitQuery, selectedContext]
   );
@@ -634,18 +651,31 @@ export function UnifiedAskView({
                     </div>
                   )}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {documentSuggestions.slice(0, 5).map((chip, idx) => (
-                      <button
-                        key={`${suggestionMode}-doc-${idx}-${chip.slice(0, 24)}`}
-                        type="button"
-                        onClick={() => handleUserSubmit(chip)}
-                        className="group w-full rounded-xl bg-paper/70 hover:bg-[var(--surface-hover)] active:scale-[0.995] border border-[var(--border-subtle)] hover:border-ink/20 px-3.5 py-2.5 text-left transition cursor-pointer select-none"
-                      >
-                        <span className="block text-[12.5px] leading-snug text-secondary group-hover:text-ink line-clamp-2">
-                          {chip}
-                        </span>
-                      </button>
-                    ))}
+                    {documentSuggestions.slice(0, 5).map((chip, idx) => {
+                      const matchedItem =
+                        documentSuggestionItems[idx]?.question === chip
+                          ? documentSuggestionItems[idx]
+                          : documentSuggestionItems.find((item) => item.question === chip);
+                      const provenance: SuggestionProvenanceInput | undefined = matchedItem
+                        ? {
+                            document_ids: matchedItem.document_ids,
+                            chunk_ids: matchedItem.chunk_ids,
+                            components: matchedItem.components,
+                          }
+                        : undefined;
+                      return (
+                        <button
+                          key={`${suggestionMode}-doc-${idx}-${chip.slice(0, 24)}`}
+                          type="button"
+                          onClick={() => handleUserSubmit(chip, provenance)}
+                          className="group w-full rounded-xl bg-paper/70 hover:bg-[var(--surface-hover)] active:scale-[0.995] border border-[var(--border-subtle)] hover:border-ink/20 px-3.5 py-2.5 text-left transition cursor-pointer select-none"
+                        >
+                          <span className="block text-[12.5px] leading-snug text-secondary group-hover:text-ink line-clamp-2">
+                            {chip}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               ) : (

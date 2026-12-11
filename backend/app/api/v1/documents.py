@@ -665,5 +665,6 @@ async def get_workspace_document_suggestions(
         document_count=result.document_count,
         cached=result.cached,
         suggestions=result.suggestions,
+        grounded_suggestions=result.grounded_suggestions,
         error=result.error,
     )

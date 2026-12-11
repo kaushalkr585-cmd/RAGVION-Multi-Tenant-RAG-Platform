@@ -317,6 +317,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   // Hybrid Context-Aware Suggestion State (Empty -> Processing -> Ready -> Error)
   const [suggestionMode, setSuggestionMode] = useState<SuggestionMode>("empty");
   const [docSuggestions, setDocSuggestions] = useState<string[]>([]);
+  const [docSuggestionItems, setDocSuggestionItems] = useState<import("@/lib/types").GroundedSuggestionItem[]>([]);
   const [suggestionError, setSuggestionError] = useState<string | null>(null);
   const [suggestionRefreshNonce, setSuggestionRefreshNonce] = useState(0);
   const forceRefreshSuggestionRef = useRef(false);
@@ -429,6 +430,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     if (hasProcessingDocuments) {
       setSuggestionMode("processing");
       setDocSuggestions([]);
+      setDocSuggestionItems([]);
       setSuggestionError(null);
       return;
     }
@@ -437,6 +439,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     if (activeDocs.length === 0) {
       setSuggestionMode("empty");
       setDocSuggestions([]);
+      setDocSuggestionItems([]);
       setSuggestionError(null);
       return;
     }
@@ -455,6 +458,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       const cached = readCachedDocumentSuggestions(scopeSnapshot, activeDocFingerprint);
       if (cached && cached.suggestions.length > 0) {
         setDocSuggestions(cached.suggestions);
+        setDocSuggestionItems(cached.grounded_suggestions || []);
         setSuggestionMode("ready");
         setSuggestionError(null);
         return;
@@ -503,10 +507,12 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         if (res.state === "ready" && res.suggestions.length > 0) {
           writeCachedDocumentSuggestions(scopeSnapshot, fingerprintSnapshot, res);
           setDocSuggestions(res.suggestions);
+          setDocSuggestionItems(res.grounded_suggestions || []);
           setSuggestionMode("ready");
           setSuggestionError(null);
         } else if (res.state === "empty") {
           setDocSuggestions([]);
+          setDocSuggestionItems([]);
           setSuggestionMode("empty");
           setSuggestionError(null);
         } else {
@@ -515,6 +521,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               ? res.suggestions
               : buildFallbackDocumentSuggestions(docsSnapshot)
           );
+          setDocSuggestionItems(res.grounded_suggestions || []);
           setSuggestionMode("error");
           setSuggestionError(res.error || "Unable to generate tailored document questions.");
         }
@@ -527,6 +534,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
           return;
         }
         setDocSuggestions(buildFallbackDocumentSuggestions(docsSnapshot));
+        setDocSuggestionItems([]);
         setSuggestionMode("error");
         setSuggestionError(
           err instanceof Error ? err.message : "Unable to generate document suggestions."
@@ -1747,6 +1755,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       replaceMessageId?: string;
       historyOverride?: { role: "user" | "assistant"; content: string }[];
       selectedContext?: string;
+      suggestionEvidence?: import("@/lib/types").SuggestionProvenanceInput;
     } = {}
   ) => {
     if (!isAuthenticated && !isGuest) {
@@ -1879,6 +1888,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       }
 
       const onlyOneDoc = selectedFiles.length === 1 ? selectedFiles[0].id : undefined;
+      const activeDocIds = selectedFiles.length > 0 ? selectedFiles.map((d) => d.id) : undefined;
 
       const updateAssistantStage = (stageMsg: string, stageId: string) => {
         updateThreadMessages(targetConvId, (current) =>
@@ -1918,6 +1928,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               queryMode,
               topK,
               documentId: onlyOneDoc,
+              documentIds: activeDocIds,
+              suggestionEvidence: options.suggestionEvidence,
               signal: controller.signal,
             },
             {
@@ -2058,6 +2070,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 queryMode,
                 topK,
                 documentId: onlyOneDoc,
+                documentIds: activeDocIds,
+                suggestionEvidence: options.suggestionEvidence,
                 signal: controller.signal,
               },
               {
@@ -2142,6 +2156,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               queryMode,
               topK,
               documentId: onlyOneDoc,
+              documentIds: activeDocIds,
+              suggestionEvidence: options.suggestionEvidence,
               signal: controller.signal,
             });
             updateThreadMessages(targetConvId, (current) =>
@@ -2555,6 +2571,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             onToggleDocument={toggleDocumentSelection}
             suggestionMode={suggestionMode}
             documentSuggestions={docSuggestions}
+            documentSuggestionItems={docSuggestionItems}
             suggestionError={suggestionError}
             onRetryDocumentSuggestions={handleRetryDocumentSuggestions}
             query={query}

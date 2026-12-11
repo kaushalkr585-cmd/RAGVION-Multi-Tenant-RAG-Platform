@@ -22,13 +22,21 @@ from app.guardrails.relevance import (
 )
 from app.intelligence.memory import ConversationMemoryManager
 from app.intelligence.multi_retrieval import MultiQueryRetriever
-from app.intelligence.query_transform import QueryTransformer
+from app.intelligence.query_transform import (
+    QueryTransformer,
+    detect_comparison_or_compound_query,
+)
 from app.intelligence.router import QueryRouter, RouteDecision
 from app.observability.langfuse import LangfuseObservabilityService
 from app.generation.prompt_templates import build_selected_context_query
 from app.retrieval.hybrid import HybridRetriever
-from app.schemas.chat import ChatMessage, RetrievedChunk
+from app.schemas.chat import ChatMessage, RetrievedChunk, SuggestionProvenanceInput
 from app.schemas.guardrails import CitationItem, GuardrailReport
+from app.services.evidence_verification import (
+    build_comparison_generation_query,
+    merge_verified_and_retrieved_chunks,
+    verify_live_suggestion_evidence_auth,
+)
 
 logger = get_logger(__name__)
 
@@ -45,6 +53,9 @@ class RAGGraphState(TypedDict):
     query_mode: str
     top_k: int
     document_id: Optional[str]
+    document_ids: Optional[List[str]]
+    suggestion_evidence: Optional[SuggestionProvenanceInput]
+    evidence_stale_note: Optional[str]
     workspace_id: Optional[str]
     user_id: str
     score_threshold: Optional[float]
@@ -282,7 +293,7 @@ class RAGWorkflowOrchestrator:
                     query=query,
                     history=history,
                     has_user_documents=bool(state.get("has_user_documents", False)),
-                    selected_document=bool(state.get("document_id")),
+                    selected_document=bool(state.get("document_id")) or (state.get("suggestion_evidence") is not None),
                     cached_last_mode=last_mode,  # type: ignore[arg-type]
                     is_llm_live=self.llm.is_live,
                 )
@@ -291,7 +302,7 @@ class RAGWorkflowOrchestrator:
                 query=query,
                 history=history,
                 has_user_documents=bool(state.get("has_user_documents", False)),
-                selected_document=bool(state.get("document_id")),
+                selected_document=bool(state.get("document_id")) or (state.get("suggestion_evidence") is not None),
                 cached_last_mode=last_mode,  # type: ignore[arg-type]
                 is_llm_live=self.llm.is_live,
             )
@@ -394,6 +405,12 @@ class RAGWorkflowOrchestrator:
                 transformed_query = await self.transformer.rewrite_query(
                     query=query, history=history
                 )
+                if detect_comparison_or_compound_query(transformed_query):
+                    sub_queries = await self.transformer.decompose_query(
+                        query=transformed_query
+                    )
+                    if len(sub_queries) > 1:
+                        trace.append(f"comparison_decompose:{len(sub_queries)}")
             elif mode == "decompose":
                 sub_queries = await self.transformer.decompose_query(query=query)
             elif mode == "hyde":
@@ -427,23 +444,28 @@ class RAGWorkflowOrchestrator:
         strategy = state.get("strategy", "hybrid")
         top_k = state.get("top_k", 4)
         doc_id = state.get("document_id")
+        doc_ids = state.get("document_ids")
         ws_id = state.get("workspace_id")
         user_id = state.get("user_id", "default")
         threshold = state.get("score_threshold")
         tid = state.get("trace_id")
+        provenance = state.get("suggestion_evidence")
 
         trace = list(state.get("execution_trace", []))
         trace.append(f"retrieval:{strategy}:user={user_id}")
 
         retrieved_chunks: List[RetrievedChunk] = []
+        sub_queries = state.get("sub_queries") or []
+        eff_multi_k = max(top_k, 8) if len(sub_queries) >= 2 else top_k
 
         async def _do_search() -> List[RetrievedChunk]:
-            if mode in ("decompose", "multi_query") and state.get("sub_queries"):
+            if (mode in ("decompose", "multi_query") or len(sub_queries) >= 2) and sub_queries:
                 return await self.multi_retriever.execute_multi_search(
-                    queries=state["sub_queries"],
-                    top_k=top_k,
+                    queries=sub_queries,
+                    top_k=eff_multi_k,
                     strategy=strategy,
                     document_id=doc_id,
+                    document_ids=doc_ids,
                     user_id=user_id,
                     workspace_id=ws_id,
                     score_threshold=threshold,
@@ -457,6 +479,7 @@ class RAGWorkflowOrchestrator:
                     top_k=top_k,
                     strategy=strategy,
                     document_id=doc_id,
+                    document_ids=doc_ids,
                     user_id=user_id,
                     workspace_id=ws_id,
                     score_threshold=threshold,
@@ -470,6 +493,7 @@ class RAGWorkflowOrchestrator:
                     top_k=top_k,
                     strategy=strategy,
                     document_id=doc_id,
+                    document_ids=doc_ids,
                     user_id=user_id,
                     workspace_id=ws_id,
                     score_threshold=threshold,
@@ -501,6 +525,7 @@ class RAGWorkflowOrchestrator:
                         top_k=eff_k,
                         strategy=strategy,
                         document_id=doc_id,
+                        document_ids=doc_ids,
                         user_id=user_id,
                         workspace_id=ws_id,
                         score_threshold=threshold,
@@ -515,8 +540,31 @@ class RAGWorkflowOrchestrator:
         else:
             retrieved_chunks = await _do_search()
 
+        stale_note: Optional[str] = None
+        if provenance is not None:
+            ev_check = await anyio.to_thread.run_sync(
+                lambda: verify_live_suggestion_evidence_auth(
+                    provenance=provenance,
+                    owner_id=user_id,
+                    workspace_id=ws_id,
+                    active_document_id=doc_id,
+                    active_document_ids=doc_ids,
+                )
+            )
+            stale_note = ev_check.stale_explanation
+            if stale_note:
+                trace.append("suggestion_evidence:stale_or_missing")
+            if ev_check.verified_chunks:
+                retrieved_chunks = merge_verified_and_retrieved_chunks(
+                    ev_check.verified_chunks,
+                    retrieved_chunks,
+                    limit=max(eff_multi_k, 8),
+                )
+                trace.append(f"suggestion_evidence:verified={len(ev_check.verified_chunks)}")
+
         return {
             "retrieved_chunks": retrieved_chunks,
+            "evidence_stale_note": stale_note,
             "execution_trace": trace,
         }
 
@@ -540,18 +588,24 @@ class RAGWorkflowOrchestrator:
             or state.get("sanitized_query")
             or state["query"]
         )
+        provenance = state.get("suggestion_evidence")
+        comp_sub_queries = list(state.get("sub_queries") or [])
+        if provenance and provenance.components and not comp_sub_queries:
+            comp_sub_queries = list(provenance.components)
         if tid:
             with self.observability.span(tid, "relevance_gate"):
                 surviving, is_supported, reason = self.relevance_gate.filter_and_assess(
                     query=query_for_check,
                     chunks=chunks,
                     score_threshold=state.get("score_threshold"),
+                    sub_queries=comp_sub_queries or None,
                 )
         else:
             surviving, is_supported, reason = self.relevance_gate.filter_and_assess(
                 query=query_for_check,
                 chunks=chunks,
                 score_threshold=state.get("score_threshold"),
+                sub_queries=comp_sub_queries or None,
             )
 
         candidate_filenames = list(
@@ -585,18 +639,24 @@ class RAGWorkflowOrchestrator:
             query, state.get("selected_context")
         )
         candidate_filenames = state.get("candidate_filenames") or []
-        if generation_llm.is_live:
+        stale_note = state.get("evidence_stale_note")
+        if stale_note and not generation_llm.is_live:
+            answer = f"{stale_note} {UNSUPPORTED_REFUSAL_MESSAGE}"
+        elif generation_llm.is_live:
             if state.get("has_user_documents", False):
+                gap_query = (
+                    f"{generation_query}\n\n[{stale_note}]" if stale_note else generation_query
+                )
                 if tid:
                     with self.observability.span(tid, "conversational_gap"):
                         answer = await generation_llm.generate_conversational_gap(
-                            query=generation_query,
+                            query=gap_query,
                             history=response_history,
                             available_filenames=candidate_filenames or None,
                         )
                 else:
                     answer = await generation_llm.generate_conversational_gap(
-                        query=generation_query,
+                        query=gap_query,
                         history=response_history,
                         available_filenames=candidate_filenames or None,
                     )
@@ -604,10 +664,11 @@ class RAGWorkflowOrchestrator:
                 # Preserve RAG mode so subsequent document follow-ups continue querying documents
                 self.memory.set_last_mode(conv_id, "rag")
             else:
-                answer = (
+                base_empty = (
                     "It looks like there aren't any documents uploaded in this workspace yet. "
                     "You can upload or select a file in the Documents tab, or let me know if you'd like to explore this topic from general knowledge."
                 )
+                answer = f"{stale_note} {base_empty}" if stale_note else base_empty
         else:
             answer = UNSUPPORTED_REFUSAL_MESSAGE
 
@@ -648,6 +709,16 @@ class RAGWorkflowOrchestrator:
         )
         generation_query = build_selected_context_query(
             query, state.get("selected_context")
+        )
+        provenance = state.get("suggestion_evidence")
+        comp_list = list(state.get("sub_queries") or [])
+        if provenance and provenance.components and not comp_list:
+            comp_list = list(provenance.components)
+        generation_query = build_comparison_generation_query(
+            generation_query,
+            chunks,
+            components=comp_list,
+            stale_note=state.get("evidence_stale_note"),
         )
 
         if tid:

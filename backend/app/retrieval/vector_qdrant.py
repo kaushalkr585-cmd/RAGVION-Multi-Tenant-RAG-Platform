@@ -10,13 +10,14 @@ import random
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Sequence, TypeVar
 
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
     FieldCondition,
     Filter,
+    MatchAny,
     MatchValue,
     PayloadSchemaType,
     PointStruct,
@@ -375,16 +376,35 @@ class QdrantVectorStore:
         query_vector: List[float],
         top_k: int = 4,
         document_id: Optional[str] = None,
+        document_ids: Optional[Sequence[str]] = None,
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
     ) -> List[RetrievedChunk]:
         """Execute Approximate Nearest Neighbor (ANN) search via Cosine similarity."""
-        must_conditions: List[FieldCondition] = []
+        if document_ids is not None and not any(document_ids) and not document_id:
+            return []
+
+        scoped_doc_ids: List[str] = []
         if document_id:
+            scoped_doc_ids.append(document_id)
+        if document_ids:
+            for doc_id in document_ids:
+                if doc_id and doc_id not in scoped_doc_ids:
+                    scoped_doc_ids.append(doc_id)
+
+        must_conditions: List[FieldCondition] = []
+        if len(scoped_doc_ids) == 1:
             must_conditions.append(
                 FieldCondition(
                     key="document_id",
-                    match=MatchValue(value=document_id),
+                    match=MatchValue(value=scoped_doc_ids[0]),
+                )
+            )
+        elif len(scoped_doc_ids) > 1:
+            must_conditions.append(
+                FieldCondition(
+                    key="document_id",
+                    match=MatchAny(any=scoped_doc_ids),
                 )
             )
         if user_id:
@@ -394,9 +414,9 @@ class QdrantVectorStore:
                     match=MatchValue(value=user_id),
                 )
             )
-        # Only filter by workspace_id if document_id is not already explicitly scoped.
+        # Only filter by workspace_id if document scope is not already explicitly set.
         # This prevents accidental workspace mismatches from discarding valid user documents.
-        if workspace_id and not document_id:
+        if workspace_id and not scoped_doc_ids:
             must_conditions.append(
                 FieldCondition(
                     key="workspace_id",

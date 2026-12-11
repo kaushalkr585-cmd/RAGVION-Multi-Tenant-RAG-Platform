@@ -111,6 +111,30 @@ class DocumentSuggestionsRequest(BaseModel):
     force_refresh: bool = False
 
 
+class SuggestionEvidenceRef(BaseModel):
+    """Verified passage-level provenance linking a suggestion to indexed document chunks."""
+
+    document_id: str
+    filename: str
+    chunk_id: str
+    page_number: Optional[int] = None
+    section: Optional[str] = None
+    supporting_excerpt: str = ""
+
+
+class GroundedSuggestionItem(BaseModel):
+    """Evidence-validated prompt suggestion with provenance and answerability state."""
+
+    question: str
+    answerability: Literal["ANSWERABLE", "PARTIALLY_ANSWERABLE", "UNANSWERABLE"] = "ANSWERABLE"
+    is_comparison: bool = False
+    document_ids: List[str] = Field(default_factory=list)
+    chunk_ids: List[str] = Field(default_factory=list)
+    components: List[str] = Field(default_factory=list)
+    evidence: List[SuggestionEvidenceRef] = Field(default_factory=list)
+    coverage_summary: Optional[str] = None
+
+
 class DocumentSuggestionsResponse(BaseModel):
     """Response payload containing grounded document prompt suggestions."""
 
@@ -119,4 +143,5 @@ class DocumentSuggestionsResponse(BaseModel):
     document_count: int = 0
     cached: bool = False
     suggestions: List[str] = Field(default_factory=list)
+    grounded_suggestions: List[GroundedSuggestionItem] = Field(default_factory=list)
     error: Optional[str] = None

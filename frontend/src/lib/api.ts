@@ -571,6 +571,8 @@ export async function sendChatCompletion(params: {
   queryMode: QueryMode;
   topK: number;
   documentId?: string;
+  documentIds?: string[];
+  suggestionEvidence?: import("./types").SuggestionProvenanceInput;
   replaceMessageId?: string;
   signal?: AbortSignal;
 }): Promise<ChatResponse> {
@@ -590,6 +592,8 @@ export async function sendChatCompletion(params: {
       query_mode: params.queryMode,
       top_k: params.topK,
       document_id: params.documentId || null,
+      document_ids: params.documentIds?.length ? params.documentIds : null,
+      suggestion_evidence: params.suggestionEvidence || null,
       enable_guardrails: true,
     }),
   });
@@ -733,6 +737,8 @@ export async function streamChatCompletion(
     queryMode: QueryMode;
     topK: number;
     documentId?: string;
+    documentIds?: string[];
+    suggestionEvidence?: import("./types").SuggestionProvenanceInput;
     replaceMessageId?: string;
     signal?: AbortSignal;
   },
@@ -756,6 +762,8 @@ export async function streamChatCompletion(
         query_mode: params.queryMode,
         top_k: params.topK,
         document_id: params.documentId || null,
+        document_ids: params.documentIds?.length ? params.documentIds : null,
+        suggestion_evidence: params.suggestionEvidence || null,
         enable_guardrails: true,
       }),
     },
@@ -1434,6 +1442,8 @@ export async function guestStreamChatCompletion(
     queryMode: QueryMode;
     topK: number;
     documentId?: string;
+    documentIds?: string[];
+    suggestionEvidence?: import("./types").SuggestionProvenanceInput;
     signal?: AbortSignal;
   },
   handlers: StreamHandlers
@@ -1455,6 +1465,8 @@ export async function guestStreamChatCompletion(
         query_mode: params.queryMode,
         top_k: params.topK,
         document_id: params.documentId || null,
+        document_ids: params.documentIds?.length ? params.documentIds : null,
+        suggestion_evidence: params.suggestionEvidence || null,
         include_demo_knowledge: true,
       }),
     });

@@ -36,6 +36,14 @@ class GenerationConfig(BaseModel):
     query_mode: Optional[QueryModeType] = None
 
 
+class SuggestionProvenanceInput(BaseModel):
+    """Evidence provenance attached when a user submits a grounded suggestion."""
+
+    document_ids: List[str] = Field(default_factory=list)
+    chunk_ids: List[str] = Field(default_factory=list)
+    components: List[str] = Field(default_factory=list)
+
+
 class ChatRequest(BaseModel):
     """Incoming user query payload."""
 
@@ -62,6 +70,14 @@ class ChatRequest(BaseModel):
     document_id: Optional[str] = Field(
         default=None,
         description="Optional filter to restrict retrieval to a single document",
+    )
+    document_ids: Optional[List[str]] = Field(
+        default=None,
+        description="Optional filter to restrict retrieval to active selected documents",
+    )
+    suggestion_evidence: Optional[SuggestionProvenanceInput] = Field(
+        default=None,
+        description="Optional provenance metadata captured when clicking a validated suggestion",
     )
     workspace_id: Optional[str] = Field(
         default=None,

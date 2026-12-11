@@ -237,7 +237,7 @@ def test_document_suggestions_error_fallback_is_not_cached(client: TestClient) -
     ws_id = client.get("/api/v1/workspaces").json()[0]["id"]
     up = client.post(
         f"/api/v1/documents/upload?workspace_id={ws_id}",
-        files={"file": ("policy_overview.txt", io.BytesIO(b"All keys rotate every 90 days under SOC2 Type II."), "text/plain")},
+        files={"file": ("policy_overview.txt", io.BytesIO(b"Security controls and compliance frameworks: All encryption keys rotate every 90 days under SOC2 Type II."), "text/plain")},
     )
     assert up.status_code == 201
 

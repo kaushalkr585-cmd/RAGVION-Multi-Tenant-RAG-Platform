@@ -531,11 +531,38 @@ export interface PredefinedSuggestion {
   text: string;
 }
 
+export interface SuggestionEvidenceRef {
+  document_id: string;
+  filename: string;
+  chunk_id: string;
+  page_number?: number | null;
+  section?: string | null;
+  excerpt: string;
+}
+
+export interface SuggestionProvenanceInput {
+  document_ids: string[];
+  chunk_ids: string[];
+  components: string[];
+}
+
+export interface GroundedSuggestionItem {
+  question: string;
+  answerability: "ANSWERABLE" | "PARTIALLY_ANSWERABLE" | "UNANSWERABLE";
+  is_comparison: boolean;
+  document_ids: string[];
+  chunk_ids: string[];
+  components: string[];
+  evidence: SuggestionEvidenceRef[];
+  coverage_summary?: string | null;
+}
+
 export interface DocumentSuggestionsResponse {
   state: "empty" | "ready" | "error";
   fingerprint: string;
   document_count: number;
   cached: boolean;
   suggestions: string[];
+  grounded_suggestions?: GroundedSuggestionItem[];
   error?: string | null;
 }

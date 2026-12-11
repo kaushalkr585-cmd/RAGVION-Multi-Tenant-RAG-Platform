@@ -89,6 +89,7 @@ class BM25Index:
         query: str,
         top_k: int = 4,
         document_id: Optional[str] = None,
+        document_ids: Optional[List[str]] = None,
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
     ) -> List[RetrievedChunk]:
@@ -98,6 +99,7 @@ class BM25Index:
             query: Raw user query string.
             top_k: Maximum number of highest-scoring passages to return.
             document_id: Optional filter to restrict results to a specific document.
+            document_ids: Optional filter to restrict results to multiple active documents.
             user_id: Optional tenant filter enforcing per-user document isolation.
             workspace_id: Optional workspace filter enforcing workspace isolation.
             
@@ -106,6 +108,14 @@ class BM25Index:
         """
         if not self._bm25 or not self._chunks:
             return []
+        if document_ids is not None and not any(document_ids) and not document_id:
+            return []
+
+        allowed_doc_ids: Optional[set[str]] = None
+        if document_id or document_ids:
+            allowed_doc_ids = set(d for d in (document_ids or []) if d)
+            if document_id:
+                allowed_doc_ids.add(document_id)
 
         tokenized_query = tokenize(query)
         if not tokenized_query:
@@ -117,11 +127,11 @@ class BM25Index:
         # Pair chunks with scores and apply document_id & user_id & workspace_id filters
         scored_candidates: List[tuple[float, TextChunk]] = []
         for i, (score, chunk) in enumerate(zip(raw_scores, self._chunks)):
-            if document_id and chunk.document_id != document_id:
+            if allowed_doc_ids is not None and chunk.document_id not in allowed_doc_ids:
                 continue
             if user_id and chunk.metadata.get("user_id", "default") != user_id:
                 continue
-            if workspace_id and chunk.metadata.get("workspace_id") and chunk.metadata.get("workspace_id") != workspace_id:
+            if workspace_id and not allowed_doc_ids and chunk.metadata.get("workspace_id") and chunk.metadata.get("workspace_id") != workspace_id:
                 continue
             # Retain chunks with positive score OR at least one meaningful non-stopword match
             chunk_tokens = self._tokenized_corpus[i]

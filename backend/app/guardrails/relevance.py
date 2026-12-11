@@ -23,7 +23,8 @@ STOPWORDS = {
     "the", "and", "for", "with", "from", "that", "this", "these", "those",
     "are", "was", "were", "have", "has", "had", "does", "did", "can", "could",
     "will", "would", "should", "about", "into", "explain", "describe", "tell",
-    "give", "list", "between", "compare", "its", "their", "your",
+    "give", "list", "between", "compare", "compared", "comparing", "comparison",
+    "difference", "differences", "versus", "its", "their", "your",
     "detail", "details", "please", "value", "values",
 }
 
@@ -74,6 +75,7 @@ class RelevanceGate:
         chunk: RetrievedChunk,
         overview_query: bool,
         score_threshold: Optional[float],
+        compound_query: bool = False,
     ) -> bool:
         if score_threshold is not None:
             return chunk.score >= score_threshold
@@ -81,37 +83,78 @@ class RelevanceGate:
         method = chunk.retrieval_method
         if method == "cross_encoder":
             # MS-MARCO raw logits span [-11.5, +10] and score meta-queries ("Summarize this document")
-            # negatively despite strong semantic affinity; evaluate preserved dense cosine similarity!
+            # or half-component comparison chunks negatively despite strong semantic affinity;
+            # evaluate preserved dense cosine similarity!
             if chunk.dense_score is not None:
                 if overview_query:
                     return chunk.dense_score >= self.settings.MIN_DENSE_RELEVANCE_SCORE
-                return chunk.dense_score >= self.settings.MIN_DENSE_RELEVANCE_SCORE and chunk.score >= -6.5
-            return chunk.score >= (-11.5 if overview_query else -4.5)
+                ce_floor = -9.5 if compound_query else -6.5
+                return chunk.dense_score >= self.settings.MIN_DENSE_RELEVANCE_SCORE and chunk.score >= ce_floor
+            return chunk.score >= (-11.5 if overview_query else (-7.5 if compound_query else -4.5))
 
         if method == "rrf" and chunk.dense_score is not None and not overview_query:
+            dense_floor = (
+                self.settings.MIN_DENSE_RELEVANCE_SCORE * 0.65
+                if compound_query
+                else self.settings.MIN_DENSE_RELEVANCE_SCORE
+            )
             return (
                 chunk.score >= self._threshold_for_method(method, None)
-                and chunk.dense_score >= self.settings.MIN_DENSE_RELEVANCE_SCORE
+                and chunk.dense_score >= dense_floor
             )
 
         return chunk.score >= self._threshold_for_method(method, None)
+
+    def assess_component_coverage(
+        self,
+        components: List[str],
+        chunks: List[RetrievedChunk],
+    ) -> Tuple[List[str], List[str]]:
+        """Identify which comparison components have lexical/numeric backing in retrieved chunks."""
+        if not components or not chunks:
+            return [], list(components or [])
+        combined_text = " ".join((c.text or "").lower() for c in chunks)
+        covered: List[str] = []
+        missing: List[str] = []
+        for comp in components:
+            comp_terms = [
+                t for t in re.findall(r"\b\w+\b", comp.lower())
+                if len(t) >= 3 and t not in STOPWORDS
+            ]
+            nums = re.findall(r"\b\d+(?:[.,-]\d+)?\b", comp)
+            hits = sum(1 for t in comp_terms if t in combined_text)
+            num_ok = all(n in combined_text for n in nums) if nums else True
+            ratio = (hits / len(comp_terms)) if comp_terms else 0.0
+            if (hits >= 1 and ratio >= 0.30 and num_ok) or (not comp_terms and bool(chunks)):
+                covered.append(comp)
+            else:
+                missing.append(comp)
+        return covered, missing
 
     def filter_and_assess(
         self,
         query: str,
         chunks: List[RetrievedChunk],
         score_threshold: Optional[float] = None,
+        sub_queries: Optional[List[str]] = None,
     ) -> Tuple[List[RetrievedChunk], bool, Optional[str]]:
         """Gate chunks by relevance score and check if query is supported by corpus."""
         if not chunks:
             return [], False, "No indexed chunks matched the query within your access scope."
 
         overview_query = is_document_overview_query(query)
+        active_sub_queries = [sq.strip() for sq in (sub_queries or []) if sq and sq.strip()]
+        compound_query = len(active_sub_queries) >= 2
         active_override = score_threshold if (score_threshold is not None and score_threshold > 0.0) else None
         surviving = [
             chunk
             for chunk in chunks
-            if self._passes_confidence(chunk, overview_query=overview_query, score_threshold=active_override)
+            if self._passes_confidence(
+                chunk,
+                overview_query=overview_query,
+                score_threshold=active_override,
+                compound_query=compound_query,
+            )
         ]
 
         if not surviving:
@@ -128,21 +171,33 @@ class RelevanceGate:
             return surviving, True, None
 
         if active_override is None:
+            combined_text = " ".join(c.text.lower() for c in surviving)
+            top = surviving[0]
+            effective_dense = (
+                top.dense_score
+                if top.dense_score is not None
+                else (top.score if top.retrieval_method == "dense" else 0.0)
+            )
+
+            # For comparison / compound queries, check per-component backing so valid partial
+            # or multi-document evidence passes even when no single chunk mentions all components.
+            if compound_query:
+                covered, missing = self.assess_component_coverage(active_sub_queries, surviving)
+                if covered:
+                    if missing:
+                        logger.info(
+                            f"Partial comparison coverage allowed: covered={len(covered)}, missing={len(missing)} for '{query[:60]}'"
+                        )
+                    return surviving, True, None
+
             query_terms = [
                 t for t in re.findall(r"\b\w+\b", query.lower())
                 if len(t) >= 3 and t not in STOPWORDS
             ]
-            combined_text = " ".join(c.text.lower() for c in surviving)
 
             if query_terms:
                 term_hits = sum(1 for term in query_terms if term in combined_text)
                 hit_ratio = term_hits / len(query_terms)
-                top = surviving[0]
-                effective_dense = (
-                    top.dense_score
-                    if top.dense_score is not None
-                    else (top.score if top.retrieval_method == "dense" else 0.0)
-                )
                 weak_dense = effective_dense < 0.48
                 very_weak_coverage = len(query_terms) >= 3 and hit_ratio < 0.25 and effective_dense < 0.38
                 if (term_hits == 0 and weak_dense) or very_weak_coverage:

@@ -106,6 +106,7 @@ class HybridRetriever:
         top_k: int = 4,
         strategy: RetrievalStrategy = "hybrid",
         document_id: Optional[str] = None,
+        document_ids: Optional[List[str]] = None,
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
         score_threshold: Optional[float] = None,
@@ -117,6 +118,7 @@ class HybridRetriever:
             top_k: Number of final passages to return.
             strategy: 'dense', 'bm25', 'hybrid', or 'hybrid_rerank'.
             document_id: Optional document scope filter.
+            document_ids: Optional list of active documents to restrict retrieval scope.
             user_id: Optional tenant scope filter for document access isolation.
             workspace_id: Optional workspace scope filter.
             score_threshold: Minimum acceptable relevance score.
@@ -129,6 +131,7 @@ class HybridRetriever:
             top_k=top_k,
             strategy=strategy,
             document_id=document_id,
+            document_ids=document_ids,
             user_id=user_id,
             workspace_id=workspace_id,
             score_threshold=score_threshold,
@@ -141,6 +144,7 @@ class HybridRetriever:
         top_k: int = 4,
         strategy: RetrievalStrategy = "hybrid",
         document_id: Optional[str] = None,
+        document_ids: Optional[List[str]] = None,
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
         score_threshold: Optional[float] = None,
@@ -194,6 +198,7 @@ class HybridRetriever:
                     query_vector=query_vector,
                     top_k=top_k,
                     document_id=document_id,
+                    document_ids=document_ids,
                     user_id=user_id,
                     workspace_id=workspace_id,
                 )
@@ -209,6 +214,7 @@ class HybridRetriever:
                     query=query,
                     top_k=top_k,
                     document_id=document_id,
+                    document_ids=document_ids,
                     user_id=user_id,
                     workspace_id=workspace_id,
                 )
@@ -230,6 +236,7 @@ class HybridRetriever:
                         query=query,
                         top_k=candidate_pool_size,
                         document_id=document_id,
+                        document_ids=document_ids,
                         user_id=user_id,
                         workspace_id=workspace_id,
                     )
@@ -255,6 +262,7 @@ class HybridRetriever:
                     query_vector=query_vector,
                     top_k=candidate_pool_size,
                     document_id=document_id,
+                    document_ids=document_ids,
                     user_id=user_id,
                     workspace_id=workspace_id,
                 )
