@@ -47,8 +47,11 @@ _MIXED_INTENT_PATTERN = re.compile(
 # Platform/demo corpus questions (matched cleanly against public demo knowledge in guest mode)
 _RAGVION_CORPUS_PATTERN = re.compile(
     r"\b("
-    r"hybrid\s+retrieval|reciprocal\s+rank\s+fusion|rrf|cross[- ]encoder|"
-    r"guardrails?|hallucination|ragvion(?:'s|s)?\s+(?:architecture|pipeline|retrieval|guardrail)|"
+    r"hybrid\s+(?:retrieval|search)|reciprocal\s+rank\s+fusion|rrf|cross[- ]encoder|"
+    r"guardrails?|hallucination|"
+    r"ragvion(?:'s|s)?\s+(?:architecture|pipeline|retrieval|guardrail|document\s+intelligence|capabilit(?:y|ies)|features?)|"
+    r"how\s+can\s+ragvion\s+help|"
+    r"document[- ]grounded\s+question\s+answering|"
     r"supported\s+(?:document|file)\s+formats?|(?:document|file)\s+formats?\s+(?:supported|accepted)|"
     r"chunking\s+(?:methods?|strateg(?:y|ies)|approaches|algorithms?)|"
     r"(?:fixed|recursive|semantic|agentic)\s+chunking|chunk\s+(?:size|overlap)"
@@ -116,6 +119,7 @@ _GENERAL_KNOWLEDGE_PATTERN = re.compile(
     r"quantum\s+computing|python|javascript|typescript|golang|rust|c\+\+|java|docker|kubernetes|linux|"
     r"tcp|udp|http|rest|graphql|decorators?|generators?|concurrency|multithreading|asyncio|"
     r"transformers?|attention\s+mechanism|backpropagation|gradient\s+descent|neural\s+networks?|"
+    r"retrieval[- ]augmented\s+generation|large\s+language\s+models?|llms?|"
     r"quicksort|mergesort|binary\s+search|dijkstra|dynamic\s+programming|hash\s+tables?|b-tree|"
     r"photosynthesis|mitochondria|relativity|gravity|black\s+holes?|big\s+bang|speed\s+of\s+light|"
     r"logistic\s+regression|random\s+forest|k-means|overfitting|regularization|cross\s+validation|"
@@ -123,7 +127,8 @@ _GENERAL_KNOWLEDGE_PATTERN = re.compile(
     r")|"
     r"explain\s+(?:python\s+decorators?|quantum\s+computing|how\s+tcp\s+works|the\s+difference\s+between|docker|kubernetes|backpropagation|transformers?)|"
     r"write\s+(?:a\s+)?(?:python|javascript|typescript|sql|bash|c\+\+|code|function|script|regex|query)|"
-    r"difference\s+between\s+(?:tcp\s+and\s+udp|process\s+and\s+thread|rest\s+and\s+graphql|const\s+and\s+let|list\s+and\s+tuple)"
+    r"difference\s+between\s+(?:tcp\s+and\s+udp|process\s+and\s+thread|rest\s+and\s+graphql|const\s+and\s+let|list\s+and\s+tuple|embeddings?\s+and\s+tokens?|tokens?\s+and\s+embeddings?)|"
+    r"ai\s+agents?\s+(?:differ\s+from|vs\.?)\s+(?:a\s+)?(?:traditional\s+)?chatbots?"
     r")\b",
     flags=re.IGNORECASE,
 )

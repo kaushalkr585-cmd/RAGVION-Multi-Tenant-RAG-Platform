@@ -457,3 +457,23 @@ export interface DocumentPreviewResponse {
   truncated?: boolean;
   message?: string;
 }
+
+export type SuggestionMode = "empty" | "processing" | "ready" | "error";
+
+export type SuggestionCategoryId = "rag" | "ai" | "ragvion";
+
+export interface PredefinedSuggestion {
+  id: string;
+  category: SuggestionCategoryId;
+  categoryLabel: string;
+  text: string;
+}
+
+export interface DocumentSuggestionsResponse {
+  state: "empty" | "ready" | "error";
+  fingerprint: string;
+  document_count: number;
+  cached: boolean;
+  suggestions: string[];
+  error?: string | null;
+}

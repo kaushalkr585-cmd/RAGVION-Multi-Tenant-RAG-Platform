@@ -76,6 +76,7 @@ from app.retrieval.hybrid import HybridRetriever
 from app.retrieval.sparse_bm25 import BM25Index
 from app.retrieval.vector_qdrant import QdrantVectorStore
 from app.schemas.chat import ChatMessage, QueryModeType
+from app.schemas.document import DocumentSuggestionsResponse
 from app.schemas.evaluation import (
     BenchmarkRunRequest,
     BenchmarkRunResponse,
@@ -92,6 +93,11 @@ from app.services.document_preview import (
     build_document_preview,
     guess_media_type,
     resolve_safe_storage_path,
+)
+from app.services.document_suggestions import (
+    extract_guest_document_contexts,
+    generate_document_suggestions,
+    invalidate_suggestion_cache_for_scope,
 )
 from app.services.feedback_email import deliver_feedback_notification
 
@@ -439,7 +445,10 @@ async def guest_upload_document(
         "file_type": doc.metadata.file_type,
         "file_size_bytes": file_size,
         "mime_type": file.content_type,
+        "sha256": sha256_hash,
+        "total_pages": doc.metadata.total_pages,
     }
+    invalidate_suggestion_cache_for_scope(f"guest:{gid}")
 
     return {
         "document_id": doc_id,
@@ -543,6 +552,7 @@ async def guest_delete_document(
     meta = _GUEST_DOC_META.get(gid, {}).pop(document_id, None)
     if meta and meta.get("storage_path"):
         delete_stored_file(meta["storage_path"])
+    invalidate_suggestion_cache_for_scope(f"guest:{gid}")
     return {"status": "deleted", "document_id": document_id}
 
 
@@ -560,6 +570,7 @@ async def clear_guest_session(
     _GUEST_SESSION_DOCS.pop(gid, None)
     _GUEST_DOC_META.pop(gid, None)
     _GUEST_LAST_MODE.pop(gid, None)
+    invalidate_suggestion_cache_for_scope(f"guest:{gid}")
     return {"status": "cleared"}
 
 
@@ -1101,3 +1112,53 @@ async def run_guest_evaluation_benchmark(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Public benchmark execution failed: {str(e)}",
         ) from e
+
+
+class GuestDocumentSuggestionsRequest(BaseModel):
+    """Request payload for ephemeral guest document suggestions."""
+
+    guest_session_id: str = Field(..., min_length=8, max_length=64)
+    document_ids: Optional[List[str]] = None
+    count: int = Field(default=4, ge=3, le=5)
+    force_refresh: bool = False
+
+
+@router.post(
+    "/documents/suggestions",
+    response_model=DocumentSuggestionsResponse,
+    summary="Generate cached prompt suggestions from temporary guest uploaded files",
+)
+async def get_guest_document_suggestions(
+    payload: GuestDocumentSuggestionsRequest,
+    vector_store: QdrantVectorStore = Depends(get_vector_store),
+    bm25_index: BM25Index = Depends(get_bm25_index),
+    llm: GroqLLMClient = Depends(get_llm_client),
+) -> DocumentSuggestionsResponse:
+    """Return 3-5 AI-generated questions scoped exclusively to the caller's temporary guest files."""
+    _purge_expired_guest_data(vector_store, bm25_index)
+    gid = _validate_guest_id(payload.guest_session_id)
+    if gid in _GUEST_SESSION_EXPIRY:
+        _GUEST_SESSION_EXPIRY[gid] = time.time() + (get_settings().GUEST_DOC_TTL_MINUTES * 60)
+
+    contexts = extract_guest_document_contexts(
+        guest_id=gid,
+        guest_doc_ids=_GUEST_SESSION_DOCS.get(gid, set()),
+        guest_doc_meta=_GUEST_DOC_META.get(gid, {}),
+        bm25_chunks=bm25_index._chunks,
+        document_ids=payload.document_ids,
+    )
+    result = await generate_document_suggestions(
+        contexts=contexts,
+        scope_prefix=f"guest:{gid}",
+        llm_client=llm,
+        count=payload.count,
+        force_refresh=payload.force_refresh,
+    )
+    return DocumentSuggestionsResponse(
+        state=result.state,
+        fingerprint=result.fingerprint,
+        document_count=result.document_count,
+        cached=result.cached,
+        suggestions=result.suggestions,
+        error=result.error,
+    )

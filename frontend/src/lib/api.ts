@@ -4,6 +4,7 @@ import {
   ChatResponse,
   ChunkingStrategy,
   DocumentPreviewResponse,
+  DocumentSuggestionsResponse,
   DriveTestReport,
   EvaluationDataset,
   EvaluationRunSummary,
@@ -1354,4 +1355,68 @@ export async function downloadDocumentFile(
   } finally {
     setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
   }
+}
+
+// ---------- Hybrid Context-Aware Suggestions API (Authenticated + Guest) ----------
+
+export async function fetchDocumentSuggestions(
+  params: {
+    workspaceId?: string;
+    documentIds?: string[];
+    count?: number;
+    forceRefresh?: boolean;
+  },
+  options?: { signal?: AbortSignal }
+): Promise<DocumentSuggestionsResponse> {
+  const res = await apiFetch(
+    "/documents/suggestions",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: options?.signal,
+      body: JSON.stringify({
+        workspace_id: params.workspaceId || null,
+        document_ids: params.documentIds?.length ? params.documentIds : null,
+        count: params.count ?? 4,
+        force_refresh: Boolean(params.forceRefresh),
+      }),
+    },
+    true,
+    15000
+  );
+  return parseJsonOrThrow<DocumentSuggestionsResponse>(
+    res,
+    "Failed to generate document suggestions."
+  );
+}
+
+export async function fetchGuestDocumentSuggestions(
+  params: {
+    guestSessionId: string;
+    documentIds?: string[];
+    count?: number;
+    forceRefresh?: boolean;
+  },
+  options?: { signal?: AbortSignal }
+): Promise<DocumentSuggestionsResponse> {
+  const res = await apiFetch(
+    "/guest/documents/suggestions",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: options?.signal,
+      body: JSON.stringify({
+        guest_session_id: params.guestSessionId,
+        document_ids: params.documentIds?.length ? params.documentIds : null,
+        count: params.count ?? 4,
+        force_refresh: Boolean(params.forceRefresh),
+      }),
+    },
+    false,
+    15000
+  );
+  return parseJsonOrThrow<DocumentSuggestionsResponse>(
+    res,
+    "Failed to generate guest document suggestions."
+  );
 }

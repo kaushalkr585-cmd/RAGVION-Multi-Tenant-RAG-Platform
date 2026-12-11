@@ -4,7 +4,7 @@ Defines Pydantic schemas for raw documents, extracted chunks, and ingestion resp
 """
 
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from uuid import uuid4
 from pydantic import BaseModel, Field
 
@@ -100,3 +100,23 @@ class DocumentStatusOut(BaseModel):
     embedding_status: str
     error_details: Optional[str] = None
     updated_at: str
+
+
+class DocumentSuggestionsRequest(BaseModel):
+    """Request payload for context-aware document suggestions."""
+
+    workspace_id: Optional[str] = None
+    document_ids: Optional[List[str]] = None
+    count: int = Field(default=4, ge=3, le=5)
+    force_refresh: bool = False
+
+
+class DocumentSuggestionsResponse(BaseModel):
+    """Response payload containing grounded document prompt suggestions."""
+
+    state: Literal["empty", "ready", "error"]
+    fingerprint: str
+    document_count: int = 0
+    cached: bool = False
+    suggestions: List[str] = Field(default_factory=list)
+    error: Optional[str] = None

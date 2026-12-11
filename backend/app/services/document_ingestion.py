@@ -427,6 +427,8 @@ def process_document_lifecycle(
             doc_row.embedding_status = "completed"
             doc_row.error_details = None
             db.commit()
+            from app.services.document_suggestions import invalidate_suggestion_cache_for_scope
+            invalidate_suggestion_cache_for_scope(f"auth:{doc_row.owner_id}:{doc_row.workspace_id}")
             logger.info(
                 f"[ingestion job={job_id}] Completed document='{doc_row.id}' chunks={len(chunks)} source={doc_row.source}"
             )

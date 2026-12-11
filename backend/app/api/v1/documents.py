@@ -20,6 +20,7 @@ from app.api.deps import (
     get_bm25_index,
     get_embedding_provider,
     get_ingestion_pipeline,
+    get_llm_client,
     get_vector_store,
 )
 from app.chunking.benchmark import BenchmarkReport, ChunkingBenchmark
@@ -30,11 +31,18 @@ from app.core.security import get_current_user, record_audit_event
 from app.db.database import get_db
 from app.db.models import DocumentRecord, User
 from app.embeddings.fastembed_bge import FastEmbedBGEProvider
+from app.generation.groq_client import GroqLLMClient
 from app.ingestion.parsers import validate_file_content
 from app.ingestion.pipeline import IngestionPipeline
 from app.retrieval.sparse_bm25 import BM25Index
 from app.retrieval.vector_qdrant import QdrantVectorStore
-from app.schemas.document import DocumentRecordOut, DocumentStatusOut, IngestionResponse
+from app.schemas.document import (
+    DocumentRecordOut,
+    DocumentStatusOut,
+    DocumentSuggestionsRequest,
+    DocumentSuggestionsResponse,
+    IngestionResponse,
+)
 from app.services.document_ingestion import (
     STORAGE_ROOT,
     create_pending_document_record,
@@ -50,6 +58,11 @@ from app.services.document_preview import (
     build_document_preview,
     guess_media_type,
     resolve_safe_storage_path,
+)
+from app.services.document_suggestions import (
+    extract_authenticated_document_contexts,
+    generate_document_suggestions,
+    invalidate_suggestion_cache_for_scope,
 )
 from uuid import uuid4
 import os
@@ -533,6 +546,7 @@ async def delete_document(
         details={"filename": doc_row.filename},
     )
     db.commit()
+    invalidate_suggestion_cache_for_scope(f"auth:{current_user.id}:{doc_row.workspace_id}")
     return {"status": "deleted", "document_id": document_id}
 
 
@@ -613,3 +627,43 @@ async def get_document_stats(
         "total_dense_vectors": dense_count,
         "total_bm25_chunks": bm25_index.count(),
     }
+
+
+@router.post(
+    "/suggestions",
+    response_model=DocumentSuggestionsResponse,
+    summary="Generate cached context-aware prompt suggestions from active indexed documents",
+)
+async def get_workspace_document_suggestions(
+    payload: DocumentSuggestionsRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    llm: GroqLLMClient = Depends(get_llm_client),
+) -> DocumentSuggestionsResponse:
+    """Return 3-5 AI-generated questions grounded in active tenant documents with fingerprint caching."""
+    target_ws = (
+        payload.workspace_id
+        if payload.workspace_id is not None
+        else resolve_user_workspace(db, current_user.id, None)
+    )
+    contexts = extract_authenticated_document_contexts(
+        db=db,
+        owner_id=current_user.id,
+        workspace_id=target_ws,
+        document_ids=payload.document_ids,
+    )
+    result = await generate_document_suggestions(
+        contexts=contexts,
+        scope_prefix=f"auth:{current_user.id}:{target_ws}",
+        llm_client=llm,
+        count=payload.count,
+        force_refresh=payload.force_refresh,
+    )
+    return DocumentSuggestionsResponse(
+        state=result.state,
+        fingerprint=result.fingerprint,
+        document_count=result.document_count,
+        cached=result.cached,
+        suggestions=result.suggestions,
+        error=result.error,
+    )

@@ -8,6 +8,9 @@ import {
   ChevronUp,
   Activity,
   ArrowDown,
+  RefreshCw,
+  Loader2,
+  AlertCircle,
 } from "@/components/icons";
 import {
   ChatSession,
@@ -15,6 +18,7 @@ import {
   ManagedDocument,
   QueryMode,
   RetrievalStrategy,
+  SuggestionMode,
 } from "@/lib/types";
 import { PromptCapsule } from "./PromptCapsule";
 import { DocumentPreviewModal } from "./DocumentPreviewModal";
@@ -26,8 +30,11 @@ import { TextSelectionAction } from "./TextSelectionAction";
 import {
   DynamicGreeting,
   selectDynamicGreeting,
-  getContextualSuggestedPrompts,
 } from "@/lib/greetings";
+import {
+  EMPTY_SUGGESTION_ROTATION_COUNT,
+  getEmptyStateSuggestions,
+} from "@/lib/suggestions";
 
 interface UnifiedAskViewProps {
   isGuest: boolean;
@@ -66,6 +73,10 @@ interface UnifiedAskViewProps {
   userName: string;
   getGuestSessionId?: () => string;
   documentsLoading?: boolean;
+  suggestionMode?: SuggestionMode;
+  documentSuggestions?: string[];
+  suggestionError?: string | null;
+  onRetryDocumentSuggestions?: () => void;
 }
 
 export function UnifiedAskView({
@@ -105,6 +116,10 @@ export function UnifiedAskView({
   userName,
   getGuestSessionId,
   documentsLoading = false,
+  suggestionMode = "empty",
+  documentSuggestions = [],
+  suggestionError = null,
+  onRetryDocumentSuggestions,
 }: UnifiedAskViewProps) {
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [traceExpanded, setTraceExpanded] = useState(true);
@@ -113,14 +128,19 @@ export function UnifiedAskView({
   const [showJumpToPresent, setShowJumpToPresent] = useState(false);
 
   // Hydration-safe mounting & dynamic non-repeating greeting state
-  const [mounted, setMounted] = useState(false);
-  const [promptSeed, setPromptSeed] = useState(0);
+  const [emptyRotationIndex, setEmptyRotationIndex] = useState(0);
   const [greeting, setGreeting] = useState<DynamicGreeting | null>(initialGreeting);
   const greetedSessionKeyRef = useRef<string | null>(greetingSessionKey);
 
-  useEffect(() => {
-    setMounted(true);
-    setPromptSeed(Math.floor(Math.random() * 10));
+  // Derive 4 balanced empty-state suggestions across all 3 categories locally
+  // without triggering any LLM API call or creating a conversation.
+  const emptySuggestions = useMemo(
+    () => getEmptyStateSuggestions(emptyRotationIndex),
+    [emptyRotationIndex]
+  );
+
+  const handleRotateEmptySuggestions = useCallback(() => {
+    setEmptyRotationIndex((prev) => (prev + 1) % EMPTY_SUGGESTION_ROTATION_COUNT);
   }, []);
 
   // Auto-scroll management
@@ -145,18 +165,6 @@ export function UnifiedAskView({
     greetedSessionKeyRef.current = greetingSessionKey;
     setGreeting(selectDynamicGreeting({ userName, isGuest, hasUploadedDocuments: selectedFiles.length > 0, sessionKey: greetingSessionKey }));
   }, [isLanding, userName, isGuest, selectedFiles.length, greetingSessionKey]);
-
-  // Derive suggested prompt chips deterministically until mounted
-  const suggestedPrompts = useMemo(() => {
-    if (!mounted) {
-      return getContextualSuggestedPrompts(false, [], 0);
-    }
-    return getContextualSuggestedPrompts(
-      selectedFiles.length > 0,
-      selectedFiles.map((d) => d.filename),
-      promptSeed
-    );
-  }, [mounted, selectedFiles, promptSeed]);
 
   useEffect(() => {
     pendingInitialScrollSessionRef.current = activeSession.id || null;
@@ -555,19 +563,127 @@ export function UnifiedAskView({
               placeholder={selectedContext ? "Ask anything about this selection..." : undefined}
             />
 
-            {/* Contextual Prompt Chips */}
-            <div className="mt-4 sm:mt-6 flex flex-wrap items-center justify-center gap-2 w-full max-w-[700px]">
-              {suggestedPrompts.map((chip, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={() => handleUserSubmit(chip)}
-                  className="max-w-full sm:max-w-none px-3.5 py-2 sm:py-1.5 rounded-xl sm:rounded-full bg-paper/70 hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-[12px] text-secondary hover:text-ink transition cursor-pointer inline-flex items-center select-none text-left leading-normal"
-                >
-                  <span className="truncate">{chip}</span>
-                </button>
-              ))}
-            </div>
+            {/* Hybrid Context-Aware Suggestions */}
+            <section
+              aria-label="Suggested prompts"
+              data-suggestion-state={suggestionMode}
+              className="mt-4 sm:mt-5 w-full max-w-[720px] transition-opacity duration-200"
+            >
+              {suggestionMode === "processing" ? (
+                <div className="space-y-2.5" role="status" aria-live="polite">
+                  <div className="flex items-center justify-between px-1">
+                    <span className="inline-flex items-center gap-2 text-[11px] font-medium text-muted">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-secondary" />
+                      <span>
+                        {selectedFiles.length === 0
+                          ? "Indexing documents — preparing grounded suggestions…"
+                          : "Updating document suggestions…"}
+                      </span>
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {[0, 1, 2, 3].map((slot) => (
+                      <div
+                        key={slot}
+                        className="h-[54px] rounded-xl bg-paper/50 border border-[var(--border-subtle)]/80 px-3.5 py-2.5 animate-pulse flex flex-col justify-center gap-1.5"
+                      >
+                        <div className="h-2.5 w-24 rounded bg-[var(--surface-hover)]" />
+                        <div className="h-3 w-4/5 rounded bg-[var(--surface-hover)]" />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : (suggestionMode === "ready" || suggestionMode === "error") && documentSuggestions.length > 0 ? (
+                <div className="space-y-2">
+                  {suggestionMode === "error" ? (
+                    <div className="flex items-center justify-between gap-2 px-1">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] text-muted min-w-0">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 text-amber-400/80" />
+                        <span className="truncate">
+                          {suggestionError || "Live document suggestions unavailable — showing fallback prompts."}
+                        </span>
+                      </span>
+                      {onRetryDocumentSuggestions && (
+                        <button
+                          type="button"
+                          onClick={onRetryDocumentSuggestions}
+                          className="shrink-0 h-6 px-2 rounded-md border border-[var(--border-subtle)] text-[11px] font-medium text-secondary hover:text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>Retry</span>
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between px-1">
+                      <span className="text-[11px] font-medium text-muted">
+                        Suggested from {selectedFiles.length} active{" "}
+                        {selectedFiles.length === 1 ? "document" : "documents"}
+                      </span>
+                      {onRetryDocumentSuggestions && (
+                        <button
+                          type="button"
+                          onClick={onRetryDocumentSuggestions}
+                          title="Generate new document questions"
+                          aria-label="Refresh document suggestions"
+                          className="h-6 w-6 rounded-md inline-flex items-center justify-center text-muted hover:text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {documentSuggestions.slice(0, 5).map((chip, idx) => (
+                      <button
+                        key={`${suggestionMode}-doc-${idx}-${chip.slice(0, 24)}`}
+                        type="button"
+                        onClick={() => handleUserSubmit(chip)}
+                        className="group w-full rounded-xl bg-paper/70 hover:bg-[var(--surface-hover)] active:scale-[0.995] border border-[var(--border-subtle)] hover:border-ink/20 px-3.5 py-2.5 text-left transition cursor-pointer select-none"
+                      >
+                        <span className="block text-[12.5px] leading-snug text-secondary group-hover:text-ink line-clamp-2">
+                          {chip}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between px-1">
+                    <span className="text-[11px] font-medium text-muted">
+                      Explore Ragvion &amp; RAG
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleRotateEmptySuggestions}
+                      title="Discover another set of suggestions"
+                      aria-label="Refresh suggestions"
+                      className="h-6 w-6 rounded-md inline-flex items-center justify-center text-muted hover:text-ink hover:bg-[var(--surface-hover)] active:scale-95 transition cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {emptySuggestions.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleUserSubmit(item.text)}
+                        className="group w-full rounded-xl bg-paper/70 hover:bg-[var(--surface-hover)] active:scale-[0.995] border border-[var(--border-subtle)] hover:border-ink/20 px-3.5 py-2.5 text-left transition cursor-pointer select-none"
+                      >
+                        <span className="block text-[10.5px] font-medium text-muted mb-0.5 truncate">
+                          {item.categoryLabel}
+                        </span>
+                        <span className="block text-[12.5px] leading-snug text-secondary group-hover:text-ink line-clamp-2">
+                          {item.text}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
           </main>
         ) : (
           /* ACTIVE CONVERSATION — Minimal header + Independent scrolling thread + Stationary composer */

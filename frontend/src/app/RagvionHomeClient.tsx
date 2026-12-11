@@ -12,6 +12,14 @@ import {
 } from "@/lib/conversationCache";
 import { recordPerfMetric } from "@/lib/perfTelemetry";
 import {
+  buildFallbackDocumentSuggestions,
+  clearCachedDocumentSuggestionsForScope,
+  computeDocumentCollectionFingerprint,
+  isDocumentProcessingStatus,
+  readCachedDocumentSuggestions,
+  writeCachedDocumentSuggestions,
+} from "@/lib/suggestions";
+import {
   ActiveTab,
   BenchmarkRunResponse,
   ChatSession,
@@ -30,6 +38,7 @@ import {
   QueryMode,
   RagvionPreferences,
   RetrievalStrategy,
+  SuggestionMode,
   ThemeMode,
   TraceRecord,
   UserAccountState,
@@ -51,9 +60,11 @@ import {
   deleteWorkspace,
   disconnectDriveConnector,
   fetchAccountProfile,
+  fetchDocumentSuggestions,
   fetchEvaluationHistoryStats,
   cancelEvaluationRun,
   resumeEvaluationRun,
+  fetchGuestDocumentSuggestions,
   fetchGuestEvalDataset,
   fetchObservabilityStats,
   fetchRecentTraces,
@@ -300,7 +311,17 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [driveLoading, setDriveLoading] = useState(false);
   const [importingId, setImportingId] = useState<string | null>(null);
   const [guestUploading, setGuestUploading] = useState(false);
+  const [authUploading, setAuthUploading] = useState(false);
   const guestFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Hybrid Context-Aware Suggestion State (Empty -> Processing -> Ready -> Error)
+  const [suggestionMode, setSuggestionMode] = useState<SuggestionMode>("empty");
+  const [docSuggestions, setDocSuggestions] = useState<string[]>([]);
+  const [suggestionError, setSuggestionError] = useState<string | null>(null);
+  const [suggestionRefreshNonce, setSuggestionRefreshNonce] = useState(0);
+  const forceRefreshSuggestionRef = useRef(false);
+  const suggestionFetchSeqRef = useRef(0);
+  const suggestionAbortRef = useRef<AbortController | null>(null);
 
   // Single Unified Chat / Ask State (Metadata separated from LRU message histories)
   const [sessions, setSessions] = useState<ChatSession[]>([]);
@@ -360,6 +381,167 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     () => documents.filter((d) => d.selected && d.status === "completed"),
     [documents]
   );
+  const selectedFilesRef = useRef<ManagedDocument[]>(selectedFiles);
+  selectedFilesRef.current = selectedFiles;
+
+  const hasProcessingDocuments = useMemo(
+    () =>
+      guestUploading ||
+      authUploading ||
+      documents.some((d) => isDocumentProcessingStatus(d.status)),
+    [guestUploading, authUploading, documents]
+  );
+
+  const firstGuestWorkspaceId = isGuest ? (documents[0]?.workspaceId ?? "") : "";
+  const suggestionScopeKey = useMemo(() => {
+    if (isAuthenticated && account?.user_id && activeWorkspaceId) {
+      return `auth:${account.user_id}:${activeWorkspaceId}`;
+    }
+    if (isGuest) {
+      const gid = firstGuestWorkspaceId || guestSessionRef.current;
+      return gid ? `guest:${gid}` : "";
+    }
+    return "";
+  }, [isAuthenticated, isGuest, account?.user_id, activeWorkspaceId, firstGuestWorkspaceId]);
+  const suggestionScopeKeyRef = useRef<string>(suggestionScopeKey);
+  suggestionScopeKeyRef.current = suggestionScopeKey;
+
+  const activeDocFingerprint = useMemo(
+    () => computeDocumentCollectionFingerprint(selectedFiles, 4),
+    [selectedFiles]
+  );
+
+  const handleRetryDocumentSuggestions = useCallback(() => {
+    if (suggestionScopeKeyRef.current) {
+      clearCachedDocumentSuggestionsForScope(suggestionScopeKeyRef.current);
+    }
+    forceRefreshSuggestionRef.current = true;
+    setSuggestionRefreshNonce((prev) => prev + 1);
+  }, []);
+
+  useEffect(() => {
+    suggestionAbortRef.current?.abort();
+    suggestionAbortRef.current = null;
+
+    if (hasProcessingDocuments) {
+      setSuggestionMode("processing");
+      setDocSuggestions([]);
+      setSuggestionError(null);
+      return;
+    }
+
+    const activeDocs = selectedFilesRef.current;
+    if (activeDocs.length === 0) {
+      setSuggestionMode("empty");
+      setDocSuggestions([]);
+      setSuggestionError(null);
+      return;
+    }
+
+    const scopeSnapshot =
+      suggestionScopeKey ||
+      (isGuestRef.current && guestSessionRef.current ? `guest:${guestSessionRef.current}` : "");
+    if (!scopeSnapshot) {
+      return;
+    }
+
+    const forceRefresh = forceRefreshSuggestionRef.current;
+    forceRefreshSuggestionRef.current = false;
+
+    if (!forceRefresh) {
+      const cached = readCachedDocumentSuggestions(scopeSnapshot, activeDocFingerprint);
+      if (cached && cached.suggestions.length > 0) {
+        setDocSuggestions(cached.suggestions);
+        setSuggestionMode("ready");
+        setSuggestionError(null);
+        return;
+      }
+    }
+
+    const reqSeq = ++suggestionFetchSeqRef.current;
+    const controller = new AbortController();
+    suggestionAbortRef.current = controller;
+    const docIdsSnapshot = activeDocs.map((d) => d.id);
+    const docsSnapshot = activeDocs;
+    const workspaceSnapshot = activeWorkspaceIdRef.current;
+    const guestIdSnapshot = guestSessionRef.current;
+    const fingerprintSnapshot = activeDocFingerprint;
+    const guestFlow = isGuestRef.current;
+
+    setSuggestionMode("processing");
+    setSuggestionError(null);
+
+    void (async () => {
+      try {
+        const res = guestFlow
+          ? await fetchGuestDocumentSuggestions(
+              {
+                guestSessionId: guestIdSnapshot,
+                documentIds: docIdsSnapshot,
+                count: 4,
+                forceRefresh,
+              },
+              { signal: controller.signal }
+            )
+          : await fetchDocumentSuggestions(
+              {
+                workspaceId: workspaceSnapshot || undefined,
+                documentIds: docIdsSnapshot,
+                count: 4,
+                forceRefresh,
+              },
+              { signal: controller.signal }
+            );
+
+        if (controller.signal.aborted || reqSeq !== suggestionFetchSeqRef.current) {
+          return;
+        }
+
+        if (res.state === "ready" && res.suggestions.length > 0) {
+          writeCachedDocumentSuggestions(scopeSnapshot, fingerprintSnapshot, res);
+          setDocSuggestions(res.suggestions);
+          setSuggestionMode("ready");
+          setSuggestionError(null);
+        } else if (res.state === "empty") {
+          setDocSuggestions([]);
+          setSuggestionMode("empty");
+          setSuggestionError(null);
+        } else {
+          setDocSuggestions(
+            res.suggestions.length > 0
+              ? res.suggestions
+              : buildFallbackDocumentSuggestions(docsSnapshot)
+          );
+          setSuggestionMode("error");
+          setSuggestionError(res.error || "Unable to generate tailored document questions.");
+        }
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError") ||
+          reqSeq !== suggestionFetchSeqRef.current
+        ) {
+          return;
+        }
+        setDocSuggestions(buildFallbackDocumentSuggestions(docsSnapshot));
+        setSuggestionMode("error");
+        setSuggestionError(
+          err instanceof Error ? err.message : "Unable to generate document suggestions."
+        );
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    isAuthenticated,
+    isGuest,
+    hasProcessingDocuments,
+    suggestionScopeKey,
+    activeDocFingerprint,
+    suggestionRefreshNonce,
+  ]);
   const activeSessionMetadata = sessions.find((s) => s.id === activeSessionId);
   const activeMessages = activeSessionId ? (messagesById[activeSessionId] ?? EMPTY_THREAD) : EMPTY_THREAD;
   const activeSession: ChatSession = useMemo(
@@ -892,6 +1074,9 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             );
             if (st.status === "completed" && authUserIdRef.current && activeWorkspaceIdRef.current) {
               persistDocumentSelection(next, authUserIdRef.current, activeWorkspaceIdRef.current);
+              clearCachedDocumentSuggestionsForScope(
+                `auth:${authUserIdRef.current}:${activeWorkspaceIdRef.current}`
+              );
             }
             return next;
           });
@@ -1111,6 +1296,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       try {
         for (const file of fileList) {
           const uploaded = await guestUploadDocument(file, gid, chunkStrat);
+          clearCachedDocumentSuggestionsForScope(`guest:${gid}`);
           setDocuments((prev) => [
             {
               id: uploaded.document_id,
@@ -1140,23 +1326,31 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
 
     let firstError: Error | null = null;
     const uploadWorkspaceId = activeWorkspaceIdRef.current;
-    for (const file of fileList) {
-      try {
-        await uploadDocument(
-          file,
-          chunkStrat,
-          uploadWorkspaceId || undefined,
-          account?.preferences.default_chunk_size || 500,
-          true
-        );
-      } catch (err: any) {
-        const msg = err.message || `Upload failed for ${file.name}`;
-        setGlobalError(msg);
-        if (!firstError) firstError = err instanceof Error ? err : new Error(msg);
+    setAuthUploading(true);
+    try {
+      for (const file of fileList) {
+        try {
+          await uploadDocument(
+            file,
+            chunkStrat,
+            uploadWorkspaceId || undefined,
+            account?.preferences.default_chunk_size || 500,
+            true
+          );
+        } catch (err: any) {
+          const msg = err.message || `Upload failed for ${file.name}`;
+          setGlobalError(msg);
+          if (!firstError) firstError = err instanceof Error ? err : new Error(msg);
+        }
       }
-    }
-    if (uploadWorkspaceId) {
-      setLoadedDocuments(await listDocuments(uploadWorkspaceId), uploadWorkspaceId);
+      if (authUserIdRef.current && uploadWorkspaceId) {
+        clearCachedDocumentSuggestionsForScope(`auth:${authUserIdRef.current}:${uploadWorkspaceId}`);
+      }
+      if (uploadWorkspaceId) {
+        setLoadedDocuments(await listDocuments(uploadWorkspaceId), uploadWorkspaceId);
+      }
+    } finally {
+      setAuthUploading(false);
     }
     if (firstError && throwOnError) {
       throw firstError;
@@ -1166,12 +1360,19 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
 
   const handleDeleteDocument = async (docId: string) => {
     if (isGuest) {
-      await guestDeleteDocument(docId, getGuestSessionId());
+      const gid = getGuestSessionId();
+      await guestDeleteDocument(docId, gid);
+      clearCachedDocumentSuggestionsForScope(`guest:${gid}`);
       setDocuments((prev) => prev.filter((d) => d.id !== docId));
       return;
     }
     if (!isAuthenticated) return;
     await deleteDocument(docId);
+    if (authUserIdRef.current && activeWorkspaceIdRef.current) {
+      clearCachedDocumentSuggestionsForScope(
+        `auth:${authUserIdRef.current}:${activeWorkspaceIdRef.current}`
+      );
+    }
     setDocuments((prev) => {
       const next = prev.filter((d) => d.id !== docId);
       if (authUserIdRef.current && activeWorkspaceIdRef.current) persistDocumentSelection(next, authUserIdRef.current, activeWorkspaceIdRef.current);
@@ -1183,6 +1384,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     if (!isGuest) return;
     const gid = getGuestSessionId();
     await guestClearSession(gid);
+    clearCachedDocumentSuggestionsForScope(`guest:${gid}`);
     conversationCache.clearUser("guest");
     setSessions([]);
     setSearchSessions(null);
@@ -2297,6 +2499,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             documents={documents}
             documentsLoading={documentsLoading}
             onToggleDocument={toggleDocumentSelection}
+            suggestionMode={suggestionMode}
+            documentSuggestions={docSuggestions}
+            suggestionError={suggestionError}
+            onRetryDocumentSuggestions={handleRetryDocumentSuggestions}
             query={query}
             onChangeQuery={setQuery}
             onSubmitQuery={handleSubmitQuery}
@@ -2428,6 +2634,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                   for (const id of docIds) {
                     try {
                       await rechunkDocument(id, strat, true);
+                      if (authUserIdRef.current && activeWorkspaceIdRef.current) {
+                        clearCachedDocumentSuggestionsForScope(
+                          `auth:${authUserIdRef.current}:${activeWorkspaceIdRef.current}`
+                        );
+                      }
                       setDocuments((prev) =>
                         prev.map((d) =>
                           d.id === id
@@ -2450,6 +2661,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 defaultChunkStrategy={account?.preferences.default_chunking_strategy || "recursive"}
                 onRetryDocument={async (docId) => {
                   await retryDocument(docId, true);
+                  if (authUserIdRef.current && activeWorkspaceIdRef.current) {
+                    clearCachedDocumentSuggestionsForScope(
+                      `auth:${authUserIdRef.current}:${activeWorkspaceIdRef.current}`
+                    );
+                  }
                   setDocuments((prev) =>
                     prev.map((d) =>
                       d.id === docId ? { ...d, status: "queued", progressPct: 10, errorDetails: null } : d
