@@ -103,7 +103,7 @@ def test_progress_calculation_rules_and_no_retry_double_counting() -> None:
     assert p_mid["skipped_cases"] == 1
     assert p_mid["terminal_cases"] == 4
     assert p_mid["pending_cases"] == 4
-    assert p_mid["progress_percentage"] == 50.0
+    assert p_mid["progress_percentage"] == 25.0
     assert p_mid["estimated_remaining_seconds"] is not None
     assert p_mid["strategy_progress"]["dense"]["status"] == "completed"
     assert p_mid["strategy_progress"]["hybrid"]["status"] == "queued"
@@ -153,7 +153,7 @@ def test_cancel_queued_run_and_authorization_and_duplicate_checks(client: TestCl
     assert body1["status"] == "cancelled"
     assert body1["cancelled_at"] is not None
     assert body1["progress"]["cancelled_cases"] == 4
-    assert body1["progress"]["progress_percentage"] == 100.0
+    assert body1["progress"]["progress_percentage"] == 0.0
 
     # Claiming worker cannot claim cancelled run
     claimed = claim_next_run("worker-should-not-claim")
@@ -171,23 +171,39 @@ def test_cancel_queued_run_and_authorization_and_duplicate_checks(client: TestCl
     assert "event: progress" in sse_text
     assert "event: cancelled" in sse_text
 
-    # Resume then finish a run and ensure cancelling a completed run is rejected (409)
+    # Cancelled evaluations MUST NOT be resumed (409 Conflict)
+    resume_cancelled = base.post(f"/api/v1/evaluation/runs/{run_id}/resume", headers=headers_a)
+    assert resume_cancelled.status_code == 409
+
+    # Pause & Resume a fresh run, then complete and verify cancelling completed is rejected (409)
+    run2_resp = base.post(
+        f"/api/v1/evaluation/benchmark?workspace_id={ws_a}",
+        json=payload,
+        headers=headers_a,
+    )
+    assert run2_resp.status_code == 202
+    run2_id = run2_resp.json()["benchmark_id"]
+
+    pause_queued = base.post(f"/api/v1/evaluation/runs/{run2_id}/pause", headers=headers_a)
+    assert pause_queued.status_code == 200
+    assert pause_queued.json()["status"] == "paused"
+
     class InstantOrchestrator:
         async def ainvoke(self, _state):
             return {"answer": "grounded answer", "retrieved_chunks": []}
 
     test_eval = RAGEvaluator(InstantOrchestrator(), retriever=None, metrics_evaluator=_StubMetrics())
-    resumed = base.post(f"/api/v1/evaluation/runs/{run_id}/resume", headers=headers_a)
+    resumed = base.post(f"/api/v1/evaluation/runs/{run2_id}/resume", headers=headers_a)
     assert resumed.status_code == 202
     claimed_resume = claim_next_run("worker-resume")
-    assert claimed_resume is not None and claimed_resume[0] == run_id
+    assert claimed_resume is not None and claimed_resume[0] == run2_id
     asyncio.run(_execute_evaluation_run(*claimed_resume, test_eval, "worker-resume"))
 
-    completed_resp = base.get(f"/api/v1/evaluation/runs/{run_id}", headers=headers_a).json()
+    completed_resp = base.get(f"/api/v1/evaluation/runs/{run2_id}", headers=headers_a).json()
     assert completed_resp["status"] == "completed"
     assert completed_resp["progress"]["progress_percentage"] == 100.0
 
-    cancel_completed = base.post(f"/api/v1/evaluation/runs/{run_id}/cancel", headers=headers_a)
+    cancel_completed = base.post(f"/api/v1/evaluation/runs/{run2_id}/cancel", headers=headers_a)
     assert cancel_completed.status_code == 409
 
 

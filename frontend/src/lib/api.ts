@@ -1061,6 +1061,17 @@ export async function fetchEvaluationRun(
   return parseJsonOrThrow(res, "Failed to load evaluation run");
 }
 
+export async function pauseEvaluationRun(
+  runId: string,
+  workspaceId?: string
+): Promise<BenchmarkRunResponse> {
+  const qs = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : "";
+  const res = await apiFetch(`/evaluation/runs/${encodeURIComponent(runId)}/pause${qs}`, {
+    method: "POST",
+  });
+  return parseJsonOrThrow(res, "Failed to pause evaluation run");
+}
+
 export async function cancelEvaluationRun(
   runId: string,
   workspaceId?: string
@@ -1075,22 +1086,31 @@ export async function cancelEvaluationRun(
 export async function resumeEvaluationRun(
   runId: string,
   onProgress?: (run: BenchmarkRunResponse) => void,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; rerunCompleted?: boolean; rerunFailed?: boolean }
 ): Promise<BenchmarkRunResponse> {
   const res = await apiFetch(
     `/evaluation/runs/${encodeURIComponent(runId)}/resume`,
-    { method: "POST", signal: options?.signal }
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        rerun_completed: Boolean(options?.rerunCompleted),
+        rerun_failed: options?.rerunFailed ?? true,
+      }),
+      signal: options?.signal,
+    }
   );
   const queued: BenchmarkRunResponse = await parseJsonOrThrow(res, "Failed to resume evaluation run");
   onProgress?.(queued);
   return watchEvaluationRun(runId, onProgress, options);
 }
 
-const TERMINAL_EVAL_STATUSES = new Set([
+const WATCH_STOP_EVAL_STATUSES = new Set([
   "completed",
   "partially_completed",
   "failed",
   "cancelled",
+  "paused",
 ]);
 
 function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -1162,6 +1182,17 @@ async function streamEvaluationRunSSE(
         status: payload.status,
         is_partial: payload.is_partial,
         started_at: payload.started_at,
+        paused_at: payload.paused_at,
+        resumed_at: payload.resumed_at,
+        active_started_at: payload.active_started_at,
+        accumulated_active_ms: payload.accumulated_active_ms,
+        accumulated_paused_ms: payload.accumulated_paused_ms,
+        active_execution_seconds: payload.active_execution_seconds,
+        paused_duration_seconds: payload.paused_duration_seconds,
+        wall_clock_seconds: payload.wall_clock_seconds,
+        active_execution_time: payload.active_execution_time,
+        paused_duration_time: payload.paused_duration_time,
+        wall_clock_time: payload.wall_clock_time,
         cancel_requested_at: payload.cancel_requested_at,
         cancelled_at: payload.cancelled_at,
         completed_at: payload.completed_at,
@@ -1174,8 +1205,9 @@ async function streamEvaluationRunSSE(
       if (
         evtType === "complete" ||
         evtType === "cancelled" ||
+        evtType === "paused" ||
         evtType === "failed" ||
-        (merged.status && TERMINAL_EVAL_STATUSES.has(merged.status))
+        (merged.status && WATCH_STOP_EVAL_STATUSES.has(merged.status))
       ) {
         terminalReached = true;
       }
@@ -1264,7 +1296,7 @@ export async function watchEvaluationRun(
       const run = await fetchEvaluationRun(runId, { signal: options?.signal });
       consecutiveFailures = 0;
       onProgress?.(run);
-      if (run.status && TERMINAL_EVAL_STATUSES.has(run.status)) return run;
+      if (run.status && WATCH_STOP_EVAL_STATUSES.has(run.status)) return run;
       await abortableDelay(1500, options?.signal);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {

@@ -95,6 +95,7 @@ class RAGEvaluator:
         completed_results: Optional[Dict[str, SampleEvaluationResult]] = None,
         on_case_update: Optional[Callable[[str, str, Optional[SampleEvaluationResult], Optional[str], str], Awaitable[None]]] = None,
         cancel_event: Optional[asyncio.Event] = None,
+        pause_event: Optional[asyncio.Event] = None,
         run_id: Optional[str] = None,
     ) -> BenchmarkRunResponse:
         """Run full evaluation suite across requested strategies."""
@@ -132,6 +133,12 @@ class RAGEvaluator:
                 or (run_id is not None and run_control.is_cancelled(run_id))
             )
 
+        def is_paused() -> bool:
+            return bool(
+                (pause_event is not None and pause_event.is_set())
+                or (run_id is not None and run_control.is_pause_requested(run_id))
+            )
+
         async def update_case(case_key: str, status: str, result: Optional[SampleEvaluationResult], error: Optional[str], stage: str) -> None:
             case_stages[case_key] = stage
             case_statuses_local[case_key] = {"status": status, "stage": stage}
@@ -145,10 +152,14 @@ class RAGEvaluator:
             if is_cancelled():
                 await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
                 raise asyncio.CancelledError()
+            if is_paused() or pause_for_rate_limit.is_set():
+                return None
             async with concurrency:
                 if is_cancelled():
                     await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
                     raise asyncio.CancelledError()
+                if is_paused() or pause_for_rate_limit.is_set():
+                    return None
                 t0 = time.perf_counter()
                 graph_input = {
                     "query": sample.question,
@@ -281,13 +292,18 @@ class RAGEvaluator:
                     await update_case(case_key, "failed", None, error[:500], "Failed")
                     return None
 
-        pending_cases = [
-            (strat, sample)
-            for strat in request.strategies
-            for sample in samples
-            if f"{strat}:{sample.id}" not in completed_results
-        ]
+        pending_cases: List[tuple[str, GoldenSample]] = []
+        scheduled_keys: set[str] = set()
+        for strat in request.strategies:
+            for sample in samples:
+                ck = f"{strat}:{sample.id}"
+                if ck in completed_results or ck in scheduled_keys:
+                    continue
+                scheduled_keys.add(ck)
+                pending_cases.append((strat, sample))
+
         case_queue: asyncio.Queue[tuple[str, GoldenSample]] = asyncio.Queue()
+        claimed_keys: set[str] = set()
         for case in pending_cases:
             case_queue.put_nowait(case)
 
@@ -348,24 +364,29 @@ class RAGEvaluator:
         async def worker() -> List[Optional[SampleEvaluationResult]]:
             completed: List[Optional[SampleEvaluationResult]] = []
             while True:
-                if pause_for_rate_limit.is_set() or is_cancelled():
+                if pause_for_rate_limit.is_set() or is_paused() or is_cancelled():
                     return completed
                 try:
                     strat, sample = case_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     return completed
+                ck = f"{strat}:{sample.id}"
+                if ck in claimed_keys or ck in completed_results:
+                    case_queue.task_done()
+                    continue
+                claimed_keys.add(ck)
                 try:
                     completed.append(await execute_with_heartbeat(strat, sample))
                 finally:
                     case_queue.task_done()
 
-        worker_count = min(max_concurrency, len(pending_cases))
+        worker_count = min(max_concurrency, len(pending_cases)) if pending_cases else 0
         worker_tasks = [asyncio.create_task(worker()) for _ in range(worker_count)]
         if run_id:
             for wt in worker_tasks:
                 run_control.attach_task(run_id, wt)
         try:
-            worker_results = await asyncio.gather(*worker_tasks)
+            worker_results = await asyncio.gather(*worker_tasks) if worker_tasks else []
         except asyncio.CancelledError:
             for wt in worker_tasks:
                 if not wt.done():
@@ -381,16 +402,28 @@ class RAGEvaluator:
                     wt.cancel()
 
         evaluations = [result for group in worker_results for result in group]
-        all_sample_results = list(completed_results.values()) + [result for result in evaluations if result is not None]
-        final_status = "completed" if not failures else ("partially_completed" if all_sample_results else "failed")
+        dedup_results: Dict[str, SampleEvaluationResult] = dict(completed_results)
+        for result in evaluations:
+            if result is not None:
+                dedup_results[f"{result.retrieval_strategy}:{result.sample_id}"] = result
+        all_sample_results = list(dedup_results.values())
+        total_expected = len(request.strategies) * len(samples)
+        if is_paused() and len(all_sample_results) < total_expected:
+            final_status = "paused"
+        else:
+            final_status = "completed" if not failures else ("partially_completed" if all_sample_results else "failed")
+        now_utc = datetime.now(timezone.utc)
         progress_snapshot = compute_progress_snapshot(
             run_id=run_id or benchmark_id,
             run_status=final_status,
             strategies=request.strategies,
             sample_ids=[s.id for s in samples],
             case_statuses=case_statuses_local,
+            persisted_result_keys=set(dedup_results.keys()),
             started_at=started_at,
-            completed_at=datetime.now(timezone.utc),
+            paused_at=now_utc if final_status == "paused" else None,
+            completed_at=now_utc if final_status != "paused" else None,
+            now=now_utc,
         )
         strategy_summaries = aggregate_strategy_summaries(
             request.strategies,
@@ -417,7 +450,11 @@ class RAGEvaluator:
             status=final_status,
             is_partial=(final_status != "completed"),
             started_at=started_at.isoformat(),
-            completed_at=datetime.now(timezone.utc).isoformat(),
+            paused_at=now_utc.isoformat() if final_status == "paused" else None,
+            completed_at=now_utc.isoformat() if final_status != "paused" else None,
+            active_execution_seconds=float(progress_snapshot.get("active_execution_seconds") or 0.0),
+            paused_duration_seconds=float(progress_snapshot.get("paused_duration_seconds") or 0.0),
+            wall_clock_seconds=float(progress_snapshot.get("wall_clock_seconds") or 0.0),
             last_updated=progress_snapshot["last_updated"],
             failed_cases=failures,
             progress=progress_snapshot,

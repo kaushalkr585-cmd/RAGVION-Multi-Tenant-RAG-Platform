@@ -18,8 +18,35 @@ from app.schemas.evaluation import (
 logger = logging.getLogger(__name__)
 
 TERMINAL_CASE_STATUSES = frozenset({"completed", "failed", "skipped", "cancelled"})
-ACTIVE_RUN_STATUSES = frozenset({"queued", "running", "cancellation_requested"})
+ACTIVE_RUN_STATUSES = frozenset(
+    {"queued", "running", "pausing", "resuming", "cancelling", "cancellation_requested"}
+)
 TERMINAL_RUN_STATUSES = frozenset({"completed", "partially_completed", "failed", "cancelled"})
+PAUSABLE_RUN_STATUSES = frozenset({"queued", "running", "resuming"})
+RESUMABLE_RUN_STATUSES = frozenset({"paused", "partially_completed", "failed"})
+CANCELLABLE_RUN_STATUSES = frozenset({"queued", "running", "pausing", "paused", "resuming"})
+
+VALID_RUN_TRANSITIONS: Dict[str, Set[str]] = {
+    "queued": {"running", "pausing", "paused", "cancelling", "cancellation_requested", "cancelled", "failed"},
+    "running": {"pausing", "paused", "cancelling", "cancellation_requested", "cancelled", "completed", "partially_completed", "failed"},
+    "pausing": {"paused", "cancelling", "cancellation_requested", "cancelled", "completed", "partially_completed", "failed"},
+    "paused": {"resuming", "queued", "cancelling", "cancellation_requested", "cancelled"},
+    "resuming": {"running", "queued", "pausing", "paused", "cancelling", "cancellation_requested", "cancelled", "failed"},
+    "cancelling": {"cancelled"},
+    "cancellation_requested": {"cancelled"},
+    "partially_completed": {"resuming", "queued", "cancelled"},
+    "failed": {"resuming", "queued"},
+    "cancelled": set(),
+    "completed": set(),
+}
+
+
+def can_transition_run(current_status: str, target_status: str) -> bool:
+    """Return True if transitioning from `current_status` to `target_status` is permitted."""
+    if current_status == target_status:
+        return True
+    allowed = VALID_RUN_TRANSITIONS.get(current_status, set())
+    return target_status in allowed
 
 
 def format_duration_clock(seconds: Optional[float]) -> Optional[str]:
@@ -48,6 +75,58 @@ def _parse_iso(ts: Optional[Any]) -> Optional[datetime]:
     return None
 
 
+def compute_run_timings(
+    *,
+    run_status: str,
+    started_at: Optional[Any] = None,
+    active_started_at: Optional[Any] = None,
+    paused_at: Optional[Any] = None,
+    completed_at: Optional[Any] = None,
+    cancelled_at: Optional[Any] = None,
+    accumulated_active_ms: float = 0.0,
+    accumulated_paused_ms: float = 0.0,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Compute authoritative active execution, paused, and wall-clock durations cleanly."""
+    now_dt = now or datetime.now(timezone.utc)
+    started_dt = _parse_iso(started_at)
+    active_dt = _parse_iso(active_started_at)
+    paused_dt = _parse_iso(paused_at)
+    end_dt = _parse_iso(completed_at) or _parse_iso(cancelled_at)
+
+    active_ms = max(0.0, float(accumulated_active_ms or 0.0))
+    if run_status in {"running", "pausing", "resuming", "cancelling", "cancellation_requested"}:
+        slice_start = active_dt or (started_dt if active_ms == 0.0 and not paused_dt else None)
+        if slice_start is not None:
+            active_ms += max(0.0, (now_dt - slice_start).total_seconds() * 1000.0)
+    elif run_status in TERMINAL_RUN_STATUSES and active_ms == 0.0 and started_dt is not None and end_dt is not None and float(accumulated_paused_ms or 0.0) == 0.0:
+        # Backward compatibility for historical rows recorded prior to active/paused split
+        active_ms = max(0.0, (end_dt - started_dt).total_seconds() * 1000.0)
+
+    paused_ms = max(0.0, float(accumulated_paused_ms or 0.0))
+    if run_status == "paused" and paused_dt is not None:
+        paused_ms += max(0.0, (now_dt - paused_dt).total_seconds() * 1000.0)
+
+    if started_dt is not None:
+        wall_end = end_dt if (end_dt is not None and run_status in TERMINAL_RUN_STATUSES) else now_dt
+        wall_ms = max(active_ms + paused_ms, max(0.0, (wall_end - started_dt).total_seconds() * 1000.0))
+    else:
+        wall_ms = max(0.0, active_ms + paused_ms)
+
+    active_sec = round(active_ms / 1000.0, 1)
+    paused_sec = round(paused_ms / 1000.0, 1)
+    wall_sec = round(wall_ms / 1000.0, 1)
+
+    return {
+        "active_execution_seconds": active_sec,
+        "paused_duration_seconds": paused_sec,
+        "wall_clock_seconds": wall_sec,
+        "active_execution_time": format_duration_clock(active_sec) or "00:00",
+        "paused_duration_time": format_duration_clock(paused_sec) or "00:00",
+        "wall_clock_time": format_duration_clock(wall_sec) or "00:00",
+    }
+
+
 def compute_progress_snapshot(
     *,
     run_id: str,
@@ -55,13 +134,19 @@ def compute_progress_snapshot(
     strategies: Sequence[str],
     sample_ids: Sequence[str],
     case_statuses: Dict[str, Dict[str, Any]],
+    persisted_result_keys: Optional[Set[str]] = None,
     started_at: Optional[Any] = None,
+    active_started_at: Optional[Any] = None,
+    paused_at: Optional[Any] = None,
+    resumed_at: Optional[Any] = None,
     completed_at: Optional[Any] = None,
     cancelled_at: Optional[Any] = None,
+    accumulated_active_ms: float = 0.0,
+    accumulated_paused_ms: float = 0.0,
     stage: Optional[str] = None,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Compute exact, retry-safe progress counters, ETA, and per-strategy breakdown."""
+    """Compute exact, authoritative progress counters from persisted completed cases, timings, and ETA."""
     now_dt = now or datetime.now(timezone.utc)
     now_iso = now_dt.isoformat()
 
@@ -80,8 +165,12 @@ def compute_progress_snapshot(
     for key in valid_keys:
         entry = case_statuses.get(key) or {}
         st = entry.get("status", "pending")
-        if st == "completed":
+        if st == "completed" and (persisted_result_keys is None or key in persisted_result_keys):
             completed_cases += 1
+        elif st == "completed":
+            # Guard against unsynced status flags if detailed_result wasn't persisted yet
+            running_cases += 1
+            active_keys.append(key)
         elif st == "failed":
             failed_cases += 1
         elif st == "skipped":
@@ -93,24 +182,33 @@ def compute_progress_snapshot(
             active_keys.append(key)
 
     terminal_cases = completed_cases + failed_cases + skipped_cases + cancelled_cases
-    pending_cases = max(0, total_cases - terminal_cases - running_cases)
+    pending_cases = max(0, total_cases - completed_cases - running_cases - failed_cases - skipped_cases - cancelled_cases)
+    # Single authoritative progress formula: completed_cases / total_cases * 100
     progress_percentage = (
-        round((terminal_cases / total_cases) * 100.0, 1) if total_cases > 0 else 0.0
+        round((completed_cases / total_cases) * 100.0, 1) if total_cases > 0 else 0.0
     )
 
-    started_dt = _parse_iso(started_at)
-    end_dt = _parse_iso(completed_at) or _parse_iso(cancelled_at)
-    if started_dt is not None:
-        ref_dt = end_dt if (end_dt is not None and run_status in TERMINAL_RUN_STATUSES) else now_dt
-        elapsed_seconds = max(0.0, round((ref_dt - started_dt).total_seconds(), 1))
-    else:
-        elapsed_seconds = 0.0
+    timings = compute_run_timings(
+        run_status=run_status,
+        started_at=started_at,
+        active_started_at=active_started_at,
+        paused_at=paused_at,
+        completed_at=completed_at,
+        cancelled_at=cancelled_at,
+        accumulated_active_ms=accumulated_active_ms,
+        accumulated_paused_ms=accumulated_paused_ms,
+        now=now_dt,
+    )
+    active_seconds = float(timings["active_execution_seconds"])
+    elapsed_seconds = active_seconds
 
     remaining_work = pending_cases + running_cases
     if run_status in TERMINAL_RUN_STATUSES or (total_cases > 0 and remaining_work == 0):
         estimated_remaining_seconds: Optional[float] = 0.0
-    elif terminal_cases > 0 and remaining_work > 0 and elapsed_seconds > 0.0:
-        rate_per_case = elapsed_seconds / terminal_cases
+    elif run_status == "paused":
+        estimated_remaining_seconds = None
+    elif completed_cases > 0 and remaining_work > 0 and active_seconds > 0.0:
+        rate_per_case = active_seconds / completed_cases
         estimated_remaining_seconds = max(0.0, round(rate_per_case * remaining_work, 1))
     else:
         estimated_remaining_seconds = None
@@ -126,9 +224,12 @@ def compute_progress_snapshot(
         s_canc = 0
         s_run = 0
         for sid in sample_ids:
-            st = (case_statuses.get(f"{strat}:{sid}") or {}).get("status", "pending")
-            if st == "completed":
+            k = f"{strat}:{sid}"
+            st = (case_statuses.get(k) or {}).get("status", "pending")
+            if st == "completed" and (persisted_result_keys is None or k in persisted_result_keys):
                 s_comp += 1
+            elif st == "completed":
+                s_run += 1
             elif st == "failed":
                 s_fail += 1
             elif st == "skipped":
@@ -139,14 +240,16 @@ def compute_progress_snapshot(
                 s_run += 1
 
         s_term = s_comp + s_fail + s_skip + s_canc
-        s_pend = max(0, num_samples - s_term - s_run)
-        s_pct = round((s_term / num_samples) * 100.0, 1) if num_samples > 0 else 0.0
+        s_pend = max(0, num_samples - s_comp - s_run - s_fail - s_skip - s_canc)
+        s_pct = round((s_comp / num_samples) * 100.0, 1) if num_samples > 0 else 0.0
 
         if s_run > 0:
-            s_status = "running"
+            s_status = "pausing" if run_status == "pausing" else "running"
             active_strategies.append(strat)
+        elif num_samples > 0 and s_comp >= num_samples:
+            s_status = "completed"
         elif num_samples > 0 and s_term >= num_samples:
-            if s_canc > 0 and run_status in {"cancelled", "cancellation_requested"}:
+            if s_canc > 0 and run_status in {"cancelled", "cancelling", "cancellation_requested"}:
                 s_status = "cancelled"
             elif s_canc == num_samples:
                 s_status = "cancelled"
@@ -154,12 +257,21 @@ def compute_progress_snapshot(
                 s_status = "failed"
             else:
                 s_status = "completed"
+        elif run_status == "paused":
+            s_status = "paused"
         elif run_status == "cancelled":
             s_status = "cancelled"
         elif s_term > 0:
-            s_status = "running" if run_status == "running" else ("cancelled" if run_status == "cancellation_requested" else "queued")
+            if run_status in {"running", "resuming"}:
+                s_status = "running"
+            elif run_status == "pausing":
+                s_status = "pausing"
+            elif run_status in {"cancelling", "cancellation_requested"}:
+                s_status = "cancelled"
+            else:
+                s_status = "queued"
         else:
-            s_status = "cancelled" if run_status == "cancelled" else "queued"
+            s_status = "cancelled" if run_status == "cancelled" else ("paused" if run_status == "paused" else "queued")
 
         strategy_progress[strat] = {
             "strategy_name": strat,
@@ -182,10 +294,16 @@ def compute_progress_snapshot(
     active_entry = case_statuses.get(first_active) if first_active else None
     resolved_stage = stage
     if not resolved_stage:
-        if run_status == "cancellation_requested":
+        if run_status in {"cancelling", "cancellation_requested"}:
             resolved_stage = "Cancelling evaluation..."
         elif run_status == "cancelled":
             resolved_stage = "Cancelled"
+        elif run_status == "pausing":
+            resolved_stage = "Pausing evaluation..."
+        elif run_status == "paused":
+            resolved_stage = "Paused at checkpoint"
+        elif run_status == "resuming":
+            resolved_stage = "Resuming from checkpoint..."
         elif active_entry:
             resolved_stage = str(active_entry.get("stage") or "Running")
         elif run_status == "completed":
@@ -227,6 +345,12 @@ def compute_progress_snapshot(
         "progress_percentage": progress_percentage,
         "elapsed_seconds": elapsed_seconds,
         "elapsed_time": format_duration_clock(elapsed_seconds) or "00:00",
+        **timings,
+        "active_started_at": _parse_iso(active_started_at).isoformat() if _parse_iso(active_started_at) else None,
+        "paused_at": _parse_iso(paused_at).isoformat() if _parse_iso(paused_at) else None,
+        "resumed_at": _parse_iso(resumed_at).isoformat() if _parse_iso(resumed_at) else None,
+        "accumulated_active_ms": round(float(accumulated_active_ms or 0.0), 2),
+        "accumulated_paused_ms": round(float(accumulated_paused_ms or 0.0), 2),
         "estimated_remaining_seconds": estimated_remaining_seconds,
         "estimated_remaining_time": format_duration_clock(estimated_remaining_seconds),
         "current_case": first_active,
@@ -336,13 +460,15 @@ def build_markdown_summary(summaries: Sequence[StrategyBenchmarkSummary]) -> str
 class _RunControlState:
     def __init__(self) -> None:
         self.cancel_requested: bool = False
+        self.pause_requested: bool = False
         self.cancel_events: Set[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+        self.pause_events: Set[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
         self.tasks: Set[Tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = set()
         self.subscribers: Set[Tuple[asyncio.AbstractEventLoop, asyncio.Queue[Dict[str, Any]]]] = set()
 
 
 class RunControlRegistry:
-    """Thread-safe cooperative cancellation and real-time progress pub-sub registry."""
+    """Thread-safe cooperative pause, cancellation, and real-time progress pub-sub registry."""
 
     def __init__(self) -> None:
         self._lock = Lock()
@@ -356,7 +482,7 @@ class RunControlRegistry:
         return state
 
     def register_run(self, run_id: str) -> asyncio.Event:
-        """Create/attach an asyncio.Event for the current event loop and return it."""
+        """Create/attach an asyncio.Event for cancellation on the current loop and return it."""
         loop = asyncio.get_running_loop()
         event = asyncio.Event()
         with self._lock:
@@ -364,6 +490,17 @@ class RunControlRegistry:
             if state.cancel_requested:
                 event.set()
             state.cancel_events.add((loop, event))
+        return event
+
+    def register_pause(self, run_id: str) -> asyncio.Event:
+        """Create/attach an asyncio.Event for cooperative pausing on the current loop."""
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        with self._lock:
+            state = self._get_or_create(run_id)
+            if state.pause_requested:
+                event.set()
+            state.pause_events.add((loop, event))
         return event
 
     def attach_task(self, run_id: str, task: asyncio.Task[Any]) -> None:
@@ -386,6 +523,32 @@ class RunControlRegistry:
         with self._lock:
             state = self._runs.get(run_id)
             return bool(state and state.cancel_requested)
+
+    def is_pause_requested(self, run_id: str) -> bool:
+        with self._lock:
+            state = self._runs.get(run_id)
+            return bool(state and state.pause_requested)
+
+    def request_pause(self, run_id: str) -> bool:
+        """Signal cooperative pause without aborting currently executing cases."""
+        with self._lock:
+            state = self._get_or_create(run_id)
+            already = state.pause_requested
+            state.pause_requested = True
+            events = list(state.pause_events)
+
+        for loop, ev in events:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(ev.set)
+
+        return not already
+
+    def clear_pause(self, run_id: str) -> None:
+        with self._lock:
+            state = self._runs.get(run_id)
+            if state is not None:
+                state.pause_requested = False
+                state.pause_events.clear()
 
     def request_cancel(self, run_id: str) -> bool:
         """Signal cooperative cancellation and cancel every tracked in-process task."""
@@ -445,12 +608,14 @@ class RunControlRegistry:
             loop.call_soon_threadsafe(_put)
 
     def clear_cancel(self, run_id: str) -> None:
-        """Reset cancellation state when a run is explicitly resumed."""
+        """Reset pause/cancellation flags when a run is explicitly resumed."""
         with self._lock:
             state = self._runs.get(run_id)
             if state is not None:
                 state.cancel_requested = False
+                state.pause_requested = False
                 state.cancel_events.clear()
+                state.pause_events.clear()
                 state.tasks.clear()
 
     def cleanup_run(self, run_id: str) -> None:
@@ -458,6 +623,7 @@ class RunControlRegistry:
             state = self._runs.get(run_id)
             if state is not None:
                 state.cancel_events.clear()
+                state.pause_events.clear()
                 state.tasks.clear()
                 if not state.subscribers:
                     self._runs.pop(run_id, None)

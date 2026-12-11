@@ -338,6 +338,10 @@ export interface StrategyBenchmarkSummary {
 export type EvaluationRunStatus =
   | "queued"
   | "running"
+  | "pausing"
+  | "paused"
+  | "resuming"
+  | "cancelling"
   | "cancellation_requested"
   | "completed"
   | "partially_completed"
@@ -354,6 +358,17 @@ export interface BenchmarkRunResponse {
   status?: EvaluationRunStatus;
   is_partial?: boolean;
   started_at?: string | null;
+  paused_at?: string | null;
+  resumed_at?: string | null;
+  active_started_at?: string | null;
+  accumulated_active_ms?: number | null;
+  accumulated_paused_ms?: number | null;
+  active_execution_seconds?: number | null;
+  paused_duration_seconds?: number | null;
+  wall_clock_seconds?: number | null;
+  active_execution_time?: string | null;
+  paused_duration_time?: string | null;
+  wall_clock_time?: string | null;
   cancel_requested_at?: string | null;
   cancelled_at?: string | null;
   completed_at?: string | null;
@@ -375,7 +390,7 @@ export interface StrategyProgressEntry {
   pending: number;
   terminal?: number;
   progress_percentage?: number;
-  status?: "queued" | "running" | "completed" | "failed" | "cancelled";
+  status?: "queued" | "running" | "pausing" | "paused" | "resuming" | "cancelling" | "completed" | "failed" | "cancelled";
 }
 
 export interface EvaluationProgress {
@@ -399,6 +414,12 @@ export interface EvaluationProgress {
   progress_percentage?: number;
   elapsed_seconds?: number;
   elapsed_time?: string;
+  active_execution_seconds?: number;
+  active_execution_time?: string;
+  paused_duration_seconds?: number;
+  paused_duration_time?: string;
+  wall_clock_seconds?: number;
+  wall_clock_time?: string;
   estimated_remaining_seconds?: number | null;
   estimated_remaining_time?: string | null;
   current_case?: string | null;
@@ -444,6 +465,11 @@ export interface EvaluationRunSummary {
   strategy_summaries: StrategyBenchmarkSummary[];
   progress?: EvaluationProgress;
   started_at?: string | null;
+  paused_at?: string | null;
+  resumed_at?: string | null;
+  active_execution_seconds?: number | null;
+  paused_duration_seconds?: number | null;
+  wall_clock_seconds?: number | null;
   cancel_requested_at?: string | null;
   cancelled_at?: string | null;
   completed_at?: string | null;

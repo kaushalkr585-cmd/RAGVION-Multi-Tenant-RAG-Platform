@@ -8,9 +8,10 @@ import logging
 import math
 import statistics
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional
+import threading
+from typing import Any, AsyncIterator, Dict, List, Optional, Set
 from uuid import uuid4
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import update
@@ -26,6 +27,9 @@ from app.evaluation.evaluator import RAGEvaluator
 from app.evaluation.metrics import RAGMetricsEvaluator
 from app.evaluation.progress import (
     ACTIVE_RUN_STATUSES,
+    CANCELLABLE_RUN_STATUSES,
+    PAUSABLE_RUN_STATUSES,
+    RESUMABLE_RUN_STATUSES,
     TERMINAL_RUN_STATUSES,
     aggregate_strategy_summaries,
     build_markdown_summary,
@@ -37,6 +41,7 @@ from app.schemas.evaluation import (
     BenchmarkRunResponse,
     GoldenSample,
     MetricScore,
+    ResumeEvaluationRequest,
     SampleEvaluationResult,
     StrategyBenchmarkSummary,
 )
@@ -101,10 +106,60 @@ class EvaluationRunSummaryOut(BaseModel):
     configuration: Dict[str, Any] = Field(default_factory=dict)
     progress: Dict[str, Any] = Field(default_factory=dict)
     started_at: Optional[str] = None
+    paused_at: Optional[str] = None
+    resumed_at: Optional[str] = None
+    active_execution_seconds: float = 0.0
+    paused_duration_seconds: float = 0.0
+    wall_clock_seconds: float = 0.0
     cancel_requested_at: Optional[str] = None
     cancelled_at: Optional[str] = None
     completed_at: Optional[str] = None
     created_at: str
+
+
+_RUN_LOCKS_GUARD = threading.Lock()
+_RUN_MUTATION_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_run_lock(run_id: str) -> threading.Lock:
+    with _RUN_LOCKS_GUARD:
+        lock = _RUN_MUTATION_LOCKS.get(run_id)
+        if lock is None:
+            lock = threading.Lock()
+            _RUN_MUTATION_LOCKS[run_id] = lock
+        return lock
+
+
+def _query_run_for_update(
+    db: Session,
+    run_id: str,
+    owner_id: Optional[str] = None,
+) -> Optional[EvaluationRunRecord]:
+    q = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.id == run_id)
+    if owner_id is not None:
+        q = q.filter(EvaluationRunRecord.owner_id == owner_id)
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name != "sqlite":
+        q = q.with_for_update()
+    return q.first()
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _flush_active_slice(row: EvaluationRunRecord, now_dt: datetime) -> None:
+    if row.active_started_at is not None:
+        delta_ms = max(0.0, (now_dt - _ensure_utc(row.active_started_at)).total_seconds() * 1000.0)
+        row.accumulated_active_ms = round(float(row.accumulated_active_ms or 0.0) + delta_ms, 2)
+        row.active_started_at = None
+
+
+def _flush_paused_slice(row: EvaluationRunRecord, now_dt: datetime) -> None:
+    if row.paused_at is not None:
+        delta_ms = max(0.0, (now_dt - _ensure_utc(row.paused_at)).total_seconds() * 1000.0)
+        row.accumulated_paused_ms = round(float(row.accumulated_paused_ms or 0.0) + delta_ms, 2)
+        row.paused_at = None
 
 
 class EvaluationHistoryStatsOut(BaseModel):
@@ -123,6 +178,14 @@ def _iso(dt: Optional[datetime]) -> Optional[str]:
     return dt.isoformat()
 
 
+def _persisted_result_keys(metrics: Dict[str, Any]) -> Set[str]:
+    return {
+        f"{item['retrieval_strategy']}:{item['sample_id']}"
+        for item in (metrics.get("detailed_results") or [])
+        if isinstance(item, dict) and item.get("retrieval_strategy") and item.get("sample_id")
+    }
+
+
 def _normalized_progress(row: EvaluationRunRecord) -> Dict[str, Any]:
     metrics = row.metrics_json or {}
     config = row.configuration_json or {}
@@ -138,9 +201,15 @@ def _normalized_progress(row: EvaluationRunRecord) -> Dict[str, Any]:
             strategies=strategies,
             sample_ids=sample_ids,
             case_statuses=dict(metrics.get("case_statuses") or {}),
+            persisted_result_keys=_persisted_result_keys(metrics),
             started_at=row.started_at,
+            active_started_at=getattr(row, "active_started_at", None),
+            paused_at=getattr(row, "paused_at", None),
+            resumed_at=getattr(row, "resumed_at", None),
             completed_at=row.completed_at,
             cancelled_at=row.cancelled_at,
+            accumulated_active_ms=float(getattr(row, "accumulated_active_ms", 0.0) or 0.0),
+            accumulated_paused_ms=float(getattr(row, "accumulated_paused_ms", 0.0) or 0.0),
             stage=stored.get("stage"),
         )
     return {
@@ -158,7 +227,7 @@ def _lightweight_stream_payload(row: EvaluationRunRecord) -> Dict[str, Any]:
         "evaluation_run_id": row.id,
         "benchmark_id": row.id,
         "status": row.status,
-        "is_partial": row.status in {"cancelled", "partially_completed", "running", "cancellation_requested"},
+        "is_partial": row.status in {"paused", "pausing", "cancelled", "partially_completed", "running", "resuming", "cancelling", "cancellation_requested"},
         "total_test_samples": int(config.get("total_samples", 0)),
         "recommended_strategy": row.recommended_strategy or "",
         "strategy_summaries": row.summary_json or [],
@@ -166,11 +235,103 @@ def _lightweight_stream_payload(row: EvaluationRunRecord) -> Dict[str, Any]:
         "progress": progress,
         "error_details": row.error_details,
         "started_at": _iso(row.started_at),
+        "paused_at": _iso(getattr(row, "paused_at", None)),
+        "resumed_at": _iso(getattr(row, "resumed_at", None)),
+        "active_execution_seconds": float(progress.get("active_execution_seconds") or 0.0),
+        "paused_duration_seconds": float(progress.get("paused_duration_seconds") or 0.0),
+        "wall_clock_seconds": float(progress.get("wall_clock_seconds") or 0.0),
         "cancel_requested_at": _iso(row.cancel_requested_at),
         "cancelled_at": _iso(row.cancelled_at),
         "completed_at": _iso(row.completed_at),
         "last_updated": progress.get("last_updated") or _iso(getattr(row, "updated_at", None)) or _iso(row.created_at),
     }
+
+
+def _finalize_paused_row(
+    row: EvaluationRunRecord,
+    *,
+    error_message: str = "Evaluation paused at checkpoint. Completed cases and metrics are preserved.",
+) -> None:
+    """Persist durable PAUSED checkpoint cleanly while freezing active execution time."""
+    if row.status in TERMINAL_RUN_STATUSES or row.status == "paused":
+        return
+
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    _flush_active_slice(row, now_dt)
+    row.paused_at = now_dt
+
+    state = dict(row.metrics_json or {})
+    config = dict(row.configuration_json or {})
+    statuses = dict(state.get("case_statuses") or {})
+    samples_raw = state.get("samples_snapshot") or []
+    request_raw = config.get("request") or {}
+    strategies = list(request_raw.get("strategies") or [])
+    sample_ids = [s.get("id") for s in samples_raw if isinstance(s, dict) and s.get("id")]
+
+    completed_raw = list(state.get("detailed_results") or [])
+    dedup_results: Dict[str, SampleEvaluationResult] = {}
+    for item in completed_raw:
+        try:
+            parsed = SampleEvaluationResult.model_validate(item)
+            dedup_results[f"{parsed.retrieval_strategy}:{parsed.sample_id}"] = parsed
+        except Exception:
+            continue
+    state["detailed_results"] = [r.model_dump(mode="json") for r in dedup_results.values()]
+
+    for key, entry in list(statuses.items()):
+        if isinstance(entry, dict):
+            if key in dedup_results:
+                statuses[key] = {**entry, "status": "completed", "stage": "Completed"}
+            elif entry.get("status") == "running":
+                statuses[key] = {
+                    **entry,
+                    "status": "pending",
+                    "stage": "Paused at checkpoint",
+                    "updated_at": now_iso,
+                }
+    state["case_statuses"] = statuses
+
+    row.status = "paused"
+    row.worker_id = None
+    row.heartbeat_at = now_dt
+    row.error_details = error_message
+
+    progress = compute_progress_snapshot(
+        run_id=row.id,
+        run_status="paused",
+        strategies=strategies,
+        sample_ids=sample_ids,
+        case_statuses=statuses,
+        persisted_result_keys=set(dedup_results.keys()),
+        started_at=row.started_at,
+        active_started_at=row.active_started_at,
+        paused_at=row.paused_at,
+        resumed_at=row.resumed_at,
+        accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
+        accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
+        stage="Paused at checkpoint",
+        now=now_dt,
+    )
+    state["progress"] = progress
+
+    if strategies and request_raw and dedup_results:
+        try:
+            req_model = BenchmarkRunRequest.model_validate(request_raw)
+            partial_summaries = aggregate_strategy_summaries(
+                strategies,
+                list(dedup_results.values()),
+                req_model,
+                strategy_progress=progress.get("strategy_progress"),
+                is_partial=True,
+            )
+            row.summary_json = [s.model_dump(mode="json") for s in partial_summaries]
+            row.recommended_strategy = partial_summaries[0].strategy_name if partial_summaries else None
+            state["summary_markdown_table"] = build_markdown_summary(partial_summaries)
+        except Exception:
+            pass
+
+    row.metrics_json = state
 
 
 def _finalize_cancelled_row(
@@ -184,6 +345,9 @@ def _finalize_cancelled_row(
 
     now_dt = datetime.now(timezone.utc)
     now_iso = now_dt.isoformat()
+    _flush_active_slice(row, now_dt)
+    _flush_paused_slice(row, now_dt)
+
     state = dict(row.metrics_json or {})
     config = dict(row.configuration_json or {})
     statuses = dict(state.get("case_statuses") or {})
@@ -219,11 +383,17 @@ def _finalize_cancelled_row(
     state["case_statuses"] = statuses
     completed_raw = list(state.get("detailed_results") or [])
     parsed_results: List[SampleEvaluationResult] = []
+    seen_res: Set[str] = set()
     for item in completed_raw:
         try:
-            parsed_results.append(SampleEvaluationResult.model_validate(item))
+            parsed = SampleEvaluationResult.model_validate(item)
+            k = f"{parsed.retrieval_strategy}:{parsed.sample_id}"
+            if k not in seen_res:
+                seen_res.add(k)
+                parsed_results.append(parsed)
         except Exception:
             continue
+    state["detailed_results"] = [r.model_dump(mode="json") for r in parsed_results]
 
     row.status = "cancelled"
     row.worker_id = None
@@ -239,9 +409,15 @@ def _finalize_cancelled_row(
         strategies=strategies,
         sample_ids=sample_ids,
         case_statuses=statuses,
+        persisted_result_keys=seen_res,
         started_at=row.started_at,
+        active_started_at=row.active_started_at,
+        paused_at=row.paused_at,
+        resumed_at=row.resumed_at,
         completed_at=row.completed_at,
         cancelled_at=row.cancelled_at,
+        accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
+        accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
         stage="Cancelled",
         now=now_dt,
     )
@@ -280,8 +456,13 @@ def _run_report(row: EvaluationRunRecord) -> BenchmarkRunResponse:
         recommended_strategy=row.recommended_strategy or "",
         summary_markdown_table=metrics.get("summary_markdown_table", ""),
         status=row.status,
-        is_partial=row.status in {"cancelled", "partially_completed", "running", "cancellation_requested"},
+        is_partial=row.status in {"paused", "pausing", "cancelled", "partially_completed", "running", "resuming", "cancelling", "cancellation_requested"},
         started_at=_iso(row.started_at),
+        paused_at=_iso(getattr(row, "paused_at", None)),
+        resumed_at=_iso(getattr(row, "resumed_at", None)),
+        active_execution_seconds=float(progress.get("active_execution_seconds") or 0.0),
+        paused_duration_seconds=float(progress.get("paused_duration_seconds") or 0.0),
+        wall_clock_seconds=float(progress.get("wall_clock_seconds") or 0.0),
         cancel_requested_at=_iso(row.cancel_requested_at),
         cancelled_at=_iso(row.cancelled_at),
         completed_at=_iso(row.completed_at),
@@ -302,26 +483,30 @@ async def _execute_evaluation_run(
     """Execute a claimed durable run and persist every case in its own transaction."""
     execution_started = time.monotonic()
     cancel_event = run_control.register_run(run_id)
+    pause_event = run_control.register_pause(run_id)
     current_task = asyncio.current_task()
     if current_task is not None:
         run_control.attach_task(run_id, current_task)
-    cancel_watcher_task: Optional[asyncio.Task[None]] = None
+    control_watcher_task: Optional[asyncio.Task[None]] = None
 
-    async def _watch_db_cancel() -> None:
+    async def _watch_db_control() -> None:
         while not cancel_event.is_set():
             try:
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.30)
                 with SessionLocal() as check_db:
                     status_val = (
                         check_db.query(EvaluationRunRecord.status)
                         .filter(EvaluationRunRecord.id == run_id)
                         .scalar()
                     )
-                    if status_val in {"cancellation_requested", "cancelled"}:
+                    if status_val in {"cancelling", "cancellation_requested", "cancelled"}:
                         cancel_event.set()
                         run_control.request_cancel(run_id)
                         return
-                    if status_val in {"completed", "failed", None}:
+                    if status_val in {"pausing", "paused"}:
+                        pause_event.set()
+                        run_control.request_pause(run_id)
+                    if status_val in {"completed", "failed", "partially_completed", None}:
                         return
             except asyncio.CancelledError:
                 raise
@@ -329,141 +514,174 @@ async def _execute_evaluation_run(
                 pass
 
     try:
-        with SessionLocal() as db:
-            row = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.id == run_id).first()
-            if not row:
-                return
-            if row.status in {"cancellation_requested", "cancelled"}:
-                cancel_event.set()
-                _finalize_cancelled_row(row)
-                db.commit()
-                run_control.publish(run_id, _lightweight_stream_payload(row))
-                return
-            if row.status in {"completed", "failed"}:
-                return
-
-            now_dt = datetime.now(timezone.utc)
-            dataset_id = row.dataset_id
-            row.status = "running"
-            row.worker_id = worker_id
-            row.started_at = row.started_at or now_dt
-            row.heartbeat_at = now_dt
-            configuration = dict(row.configuration_json or {})
-            state = dict(row.metrics_json or {})
-            samples = [GoldenSample.model_validate(item) for item in state.get("samples_snapshot", [])]
-            existing = {
-                f"{item['retrieval_strategy']}:{item['sample_id']}": SampleEvaluationResult.model_validate(item)
-                for item in state.get("detailed_results", [])
-            }
-            request = BenchmarkRunRequest.model_validate(configuration["request"])
-            sample_ids = [s.id for s in samples]
-            state["progress"] = compute_progress_snapshot(
-                run_id=run_id,
-                run_status="running",
-                strategies=request.strategies,
-                sample_ids=sample_ids,
-                case_statuses=dict(state.get("case_statuses") or {}),
-                started_at=row.started_at,
-                stage="Initializing",
-                now=now_dt,
-            )
-            row.metrics_json = state
-            db.commit()
-            run_control.publish(run_id, _lightweight_stream_payload(row))
-
-        cancel_watcher_task = asyncio.create_task(_watch_db_cancel())
-
-        def persist_case(case_key: str, case_status: str, result: Optional[SampleEvaluationResult], error: Optional[str], stage: str) -> None:
+        with _get_run_lock(run_id):
             with SessionLocal() as db:
-                row = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.id == run_id).first()
+                row = _query_run_for_update(db, run_id)
                 if not row:
                     return
-                if row.status in {"completed", "failed", "cancelled"}:
-                    if row.status == "cancelled" and case_status != "cancelled":
-                        cancel_event.set()
-                        raise asyncio.CancelledError()
-                    return
-                if row.status == "cancellation_requested" and case_status != "cancelled":
+                if row.status in {"cancelling", "cancellation_requested", "cancelled"}:
                     cancel_event.set()
-                    raise asyncio.CancelledError()
-
-                state = dict(row.metrics_json or {})
-                statuses = dict(state.get("case_statuses") or {})
-                now_dt = datetime.now(timezone.utc)
-                now = now_dt.isoformat()
-                previous = dict(statuses.get(case_key) or {})
-                starting_attempt = case_status == "running" and stage.startswith("Retrieving and generating answer")
-                # Prevent overwriting already completed case on retry/cancel overlap
-                if previous.get("status") == "completed" and case_status == "cancelled":
+                    _finalize_cancelled_row(row)
+                    db.commit()
+                    run_control.publish(run_id, _lightweight_stream_payload(row))
                     return
-                statuses[case_key] = {
-                    **previous,
-                    "status": case_status,
-                    "error": error,
-                    "stage": stage,
-                    "started_at": now if starting_attempt else previous.get("started_at", now),
-                    "last_heartbeat_at": now if case_status == "running" else previous.get("last_heartbeat_at"),
-                    "attempt_count": int(previous.get("attempt_count", 0)) + (1 if starting_attempt else 0),
-                    "completed_at": now if case_status in {"completed", "failed", "skipped", "cancelled"} else None,
-                    "updated_at": now,
-                }
-                state["case_statuses"] = statuses
-                results = {f"{item['retrieval_strategy']}:{item['sample_id']}": item for item in (state.get("detailed_results") or [])}
-                if result is not None:
-                    results[case_key] = result.model_dump(mode="json")
-                state["detailed_results"] = list(results.values())
-                if case_status == "failed":
-                    failures = {f"{item['strategy']}:{item['case_id']}": item for item in (state.get("failed_cases") or [])}
-                    strategy, sample_id = case_key.split(":", 1)
-                    failures[case_key] = {"case_id": sample_id, "strategy": strategy, "error": error or "Case failed."}
-                    state["failed_cases"] = list(failures.values())
-                elif case_status == "completed":
-                    state["failed_cases"] = [item for item in (state.get("failed_cases") or []) if f"{item['strategy']}:{item['case_id']}" != case_key]
+                if row.status in {"pausing", "paused"}:
+                    pause_event.set()
+                    _finalize_paused_row(row)
+                    db.commit()
+                    run_control.publish(run_id, _lightweight_stream_payload(row))
+                    return
+                if row.status in TERMINAL_RUN_STATUSES:
+                    return
 
-                progress = compute_progress_snapshot(
+                now_dt = datetime.now(timezone.utc)
+                dataset_id = row.dataset_id
+                was_resuming = row.status == "resuming" or getattr(row, "paused_at", None) is not None
+                _flush_paused_slice(row, now_dt)
+                row.status = "running"
+                row.worker_id = worker_id
+                row.started_at = row.started_at or now_dt
+                row.active_started_at = row.active_started_at or now_dt
+                if was_resuming:
+                    row.resumed_at = row.resumed_at or now_dt
+                row.heartbeat_at = now_dt
+                configuration = dict(row.configuration_json or {})
+                state = dict(row.metrics_json or {})
+                samples = [GoldenSample.model_validate(item) for item in state.get("samples_snapshot", [])]
+                existing = {
+                    f"{item['retrieval_strategy']}:{item['sample_id']}": SampleEvaluationResult.model_validate(item)
+                    for item in state.get("detailed_results", [])
+                }
+                request = BenchmarkRunRequest.model_validate(configuration["request"])
+                sample_ids = [s.id for s in samples]
+                state["progress"] = compute_progress_snapshot(
                     run_id=run_id,
-                    run_status=row.status,
+                    run_status="running",
                     strategies=request.strategies,
                     sample_ids=sample_ids,
-                    case_statuses=statuses,
+                    case_statuses=dict(state.get("case_statuses") or {}),
+                    persisted_result_keys=set(existing.keys()),
                     started_at=row.started_at,
+                    active_started_at=row.active_started_at,
+                    paused_at=row.paused_at,
+                    resumed_at=row.resumed_at,
+                    accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
+                    accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
+                    stage="Resuming execution" if was_resuming else "Initializing",
                     now=now_dt,
                 )
-                state["progress"] = progress
-
-                if case_status in {"completed", "failed"} and results:
-                    parsed_res = []
-                    for item in results.values():
-                        try:
-                            parsed_res.append(SampleEvaluationResult.model_validate(item))
-                        except Exception:
-                            continue
-                    if parsed_res:
-                        partial_summaries = aggregate_strategy_summaries(
-                            request.strategies,
-                            parsed_res,
-                            request,
-                            strategy_progress=progress.get("strategy_progress"),
-                            is_partial=True,
-                        )
-                        row.summary_json = [s.model_dump(mode="json") for s in partial_summaries]
-                        row.recommended_strategy = partial_summaries[0].strategy_name if partial_summaries else None
-
                 row.metrics_json = state
-                row.heartbeat_at = now_dt
                 db.commit()
                 run_control.publish(run_id, _lightweight_stream_payload(row))
-                if case_status in {"completed", "failed", "cancelled"} or starting_attempt:
-                    logger.info(
-                        "Evaluation case state changed",
-                        extra={
-                            "evaluation_run_id": run_id,
-                            "case_id": case_key.split(":", 1)[1],
-                            "dataset_id": dataset_id,
-                            "worker_id": worker_id,
-                            "case_status": case_status,
-                        },
+
+        control_watcher_task = asyncio.create_task(_watch_db_control())
+
+        def persist_case(case_key: str, case_status: str, result: Optional[SampleEvaluationResult], error: Optional[str], stage: str) -> None:
+            with _get_run_lock(run_id):
+                with SessionLocal() as db:
+                    row = _query_run_for_update(db, run_id)
+                    if not row:
+                        return
+                    if row.status in {"completed", "failed", "cancelled"}:
+                        if row.status == "cancelled" and case_status != "cancelled":
+                            cancel_event.set()
+                            raise asyncio.CancelledError()
+                        return
+                    if row.status in {"cancelling", "cancellation_requested"} and case_status != "cancelled":
+                        cancel_event.set()
+                        raise asyncio.CancelledError()
+
+                    state = dict(row.metrics_json or {})
+                    statuses = dict(state.get("case_statuses") or {})
+                    now_dt = datetime.now(timezone.utc)
+                    now = now_dt.isoformat()
+                    previous = dict(statuses.get(case_key) or {})
+                    starting_attempt = case_status == "running" and stage.startswith("Retrieving and generating answer")
+
+                    # Prevent starting new cases once pause was requested, while letting in-flight completions persist
+                    if row.status in {"pausing", "paused"} and case_status == "running":
+                        pause_event.set()
+                        if starting_attempt:
+                            return
+
+                    # Never downgrade or overwrite already completed case
+                    if previous.get("status") == "completed" and case_status != "completed":
+                        return
+
+                    statuses[case_key] = {
+                        **previous,
+                        "status": case_status,
+                        "error": error,
+                        "stage": stage,
+                        "started_at": now if starting_attempt else previous.get("started_at", now),
+                        "last_heartbeat_at": now if case_status == "running" else previous.get("last_heartbeat_at"),
+                        "attempt_count": int(previous.get("attempt_count", 0)) + (1 if starting_attempt else 0),
+                        "completed_at": now if case_status in {"completed", "failed", "skipped", "cancelled"} else None,
+                        "updated_at": now,
+                    }
+                    state["case_statuses"] = statuses
+                    results = {f"{item['retrieval_strategy']}:{item['sample_id']}": item for item in (state.get("detailed_results") or [])}
+                    if result is not None and case_status == "completed":
+                        results[case_key] = result.model_dump(mode="json")
+                    state["detailed_results"] = list(results.values())
+                    if case_status == "failed":
+                        failures = {f"{item['strategy']}:{item['case_id']}": item for item in (state.get("failed_cases") or [])}
+                        strategy, sample_id = case_key.split(":", 1)
+                        failures[case_key] = {"case_id": sample_id, "strategy": strategy, "error": error or "Case failed."}
+                        state["failed_cases"] = list(failures.values())
+                    elif case_status == "completed":
+                        state["failed_cases"] = [item for item in (state.get("failed_cases") or []) if f"{item['strategy']}:{item['case_id']}" != case_key]
+
+                    progress = compute_progress_snapshot(
+                        run_id=run_id,
+                        run_status=row.status,
+                        strategies=request.strategies,
+                        sample_ids=sample_ids,
+                        case_statuses=statuses,
+                        persisted_result_keys=set(results.keys()),
+                        started_at=row.started_at,
+                        active_started_at=row.active_started_at,
+                        paused_at=row.paused_at,
+                        resumed_at=row.resumed_at,
+                        accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
+                        accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
+                        now=now_dt,
                     )
+                    state["progress"] = progress
+
+                    if case_status in {"completed", "failed"} and results:
+                        parsed_res = []
+                        for item in results.values():
+                            try:
+                                parsed_res.append(SampleEvaluationResult.model_validate(item))
+                            except Exception:
+                                continue
+                        if parsed_res:
+                            partial_summaries = aggregate_strategy_summaries(
+                                request.strategies,
+                                parsed_res,
+                                request,
+                                strategy_progress=progress.get("strategy_progress"),
+                                is_partial=True,
+                            )
+                            row.summary_json = [s.model_dump(mode="json") for s in partial_summaries]
+                            row.recommended_strategy = partial_summaries[0].strategy_name if partial_summaries else None
+
+                    row.metrics_json = state
+                    row.heartbeat_at = now_dt
+                    db.commit()
+                    run_control.publish(run_id, _lightweight_stream_payload(row))
+                    if case_status in {"completed", "failed", "cancelled"} or starting_attempt:
+                        logger.info(
+                            "Evaluation case state changed",
+                            extra={
+                                "evaluation_run_id": run_id,
+                                "case_id": case_key.split(":", 1)[1],
+                                "dataset_id": dataset_id,
+                                "worker_id": worker_id,
+                                "case_status": case_status,
+                            },
+                        )
 
         async def on_case_update(case_key: str, case_status: str, result: Optional[SampleEvaluationResult], error: Optional[str], stage: str) -> None:
             persist_case(case_key, case_status, result, error, stage)
@@ -472,6 +690,8 @@ async def _execute_evaluation_run(
         extra_kwargs: Dict[str, Any] = {}
         if "cancel_event" in run_sig.parameters:
             extra_kwargs["cancel_event"] = cancel_event
+        if "pause_event" in run_sig.parameters:
+            extra_kwargs["pause_event"] = pause_event
         if "run_id" in run_sig.parameters:
             extra_kwargs["run_id"] = run_id
 
@@ -484,167 +704,204 @@ async def _execute_evaluation_run(
             on_case_update=on_case_update,
             **extra_kwargs,
         )
-        with SessionLocal() as db:
-            row = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.id == run_id).first()
-            if row:
-                if row.status in {"cancellation_requested", "cancelled"} or cancel_event.is_set():
-                    # Merge any newly finished completed cases before finalizing cancellation
-                    state = dict(row.metrics_json or {})
-                    existing_map = {f"{item['retrieval_strategy']}:{item['sample_id']}": item for item in (state.get("detailed_results") or [])}
-                    for item in report.detailed_results:
-                        existing_map[f"{item.retrieval_strategy}:{item.sample_id}"] = item.model_dump(mode="json")
-                    state["detailed_results"] = list(existing_map.values())
-                    row.metrics_json = state
-                    _finalize_cancelled_row(row)
-                    db.commit()
-                    run_control.publish(run_id, _lightweight_stream_payload(row))
-                    return
+        with _get_run_lock(run_id):
+            with SessionLocal() as db:
+                row = _query_run_for_update(db, run_id)
+                if row:
+                    if row.status in {"cancelling", "cancellation_requested", "cancelled"} or cancel_event.is_set():
+                        # Merge any newly finished completed cases before finalizing cancellation
+                        state = dict(row.metrics_json or {})
+                        existing_map = {f"{item['retrieval_strategy']}:{item['sample_id']}": item for item in (state.get("detailed_results") or [])}
+                        for item in report.detailed_results:
+                            existing_map[f"{item.retrieval_strategy}:{item.sample_id}"] = item.model_dump(mode="json")
+                        state["detailed_results"] = list(existing_map.values())
+                        row.metrics_json = state
+                        _finalize_cancelled_row(row)
+                        db.commit()
+                        run_control.publish(run_id, _lightweight_stream_payload(row))
+                        return
 
-                if row.status in TERMINAL_RUN_STATUSES:
-                    return
+                    if row.status in {"pausing", "paused"} or pause_event.is_set() or report.status == "paused":
+                        state = dict(row.metrics_json or {})
+                        existing_map = {f"{item['retrieval_strategy']}:{item['sample_id']}": item for item in (state.get("detailed_results") or [])}
+                        for item in report.detailed_results:
+                            existing_map[f"{item.retrieval_strategy}:{item.sample_id}"] = item.model_dump(mode="json")
+                        state["detailed_results"] = list(existing_map.values())
+                        row.metrics_json = state
+                        _finalize_paused_row(row)
+                        db.commit()
+                        run_control.publish(run_id, _lightweight_stream_payload(row))
+                        return
 
-                now_dt = datetime.now(timezone.utc)
-                state = dict(row.metrics_json or {})
-                statuses = dict(state.get("case_statuses") or {})
-                for item in report.detailed_results:
-                    k = f"{item.retrieval_strategy}:{item.sample_id}"
-                    if (statuses.get(k) or {}).get("status") != "completed":
-                        statuses[k] = {
-                            **(statuses.get(k) or {}),
-                            "status": "completed",
-                            "stage": "Completed",
-                            "completed_at": now_dt.isoformat(),
-                            "updated_at": now_dt.isoformat(),
-                        }
-                state["case_statuses"] = statuses
-                state["detailed_results"] = [item.model_dump(mode="json") for item in report.detailed_results]
-                failures_map = {
-                    f"{item['strategy']}:{item['case_id']}": item
-                    for item in (state.get("failed_cases") or [])
-                    if isinstance(item, dict) and "strategy" in item and "case_id" in item
-                }
-                for item in report.failed_cases:
-                    failures_map[f"{item['strategy']}:{item['case_id']}"] = item
-                for item in report.detailed_results:
-                    failures_map.pop(f"{item.retrieval_strategy}:{item.sample_id}", None)
-                state["failed_cases"] = list(failures_map.values())
-                state["summary_markdown_table"] = report.summary_markdown_table
+                    if row.status in TERMINAL_RUN_STATUSES:
+                        return
 
-                case_latencies = sorted(
-                    result.latency_ms for result in report.detailed_results if result.latency_ms >= 0
-                )
-                if case_latencies:
-                    state["performance"] = {
-                        "execution_duration_ms": round((time.monotonic() - execution_started) * 1000, 2),
-                        "average_case_latency_ms": round(sum(case_latencies) / len(case_latencies), 2),
-                        "median_case_latency_ms": round(statistics.median(case_latencies), 2),
-                        "p95_case_latency_ms": round(case_latencies[max(0, math.ceil(0.95 * len(case_latencies)) - 1)], 2),
-                        "completed_case_measurements": len(case_latencies),
-                    }
-                row.completed_at = now_dt
-                row.status = report.status
-                row.worker_id = None
-                row.heartbeat_at = now_dt
-                progress = compute_progress_snapshot(
-                    run_id=run_id,
-                    run_status=report.status,
-                    strategies=request.strategies,
-                    sample_ids=sample_ids,
-                    case_statuses=statuses,
-                    started_at=row.started_at,
-                    completed_at=now_dt,
-                    stage=("Completed" if report.status == "completed" else ("Failed" if report.status == "failed" else "Partially completed")),
-                    now=now_dt,
-                )
-                progress["performance"] = state.get("performance", {})
-                state["progress"] = progress
-                row.metrics_json = state
-                is_partial = report.status != "completed"
-                summaries = aggregate_strategy_summaries(
-                    request.strategies,
-                    report.detailed_results,
-                    request,
-                    strategy_progress=progress.get("strategy_progress"),
-                    is_partial=is_partial,
-                )
-                row.summary_json = [item.model_dump(mode="json") for item in summaries]
-                row.recommended_strategy = (summaries[0].strategy_name if summaries else report.recommended_strategy) or None
-                first_error = state["failed_cases"][0].get("error") if state["failed_cases"] else None
-                row.error_details = None if report.status == "completed" else (
-                    f"{len(state['failed_cases'])} evaluation case(s) failed. {first_error or 'Completed cases are preserved.'} Resume to retry failed cases."
-                )
-                db.commit()
-                run_control.publish(run_id, _lightweight_stream_payload(row))
-                logger.info(
-                    "Evaluation run finished",
-                    extra={
-                        "evaluation_run_id": run_id,
-                        "dataset_id": dataset_id,
-                        "worker_id": worker_id,
-                        "run_status": row.status,
-                        "execution_duration_ms": round((time.monotonic() - execution_started) * 1000, 2),
-                    },
-                )
-    except asyncio.CancelledError:
-        with SessionLocal() as db:
-            row = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.id == run_id).first()
-            if row and row.status not in {"completed", "failed"}:
-                _finalize_cancelled_row(row)
-                db.commit()
-                run_control.publish(run_id, _lightweight_stream_payload(row))
-    except Exception:
-        logger.exception("Evaluation run %s failed", run_id)
-        with SessionLocal() as db:
-            row = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.id == run_id).first()
-            if row and row.status not in TERMINAL_RUN_STATUSES:
-                if row.status == "cancellation_requested" or cancel_event.is_set():
-                    _finalize_cancelled_row(row)
-                else:
                     now_dt = datetime.now(timezone.utc)
-                    row.status = "partially_completed" if (row.metrics_json or {}).get("detailed_results") else "failed"
+                    _flush_active_slice(row, now_dt)
+                    state = dict(row.metrics_json or {})
+                    statuses = dict(state.get("case_statuses") or {})
+                    dedup_report = {
+                        f"{item.retrieval_strategy}:{item.sample_id}": item
+                        for item in report.detailed_results
+                    }
+                    for k, item in dedup_report.items():
+                        if (statuses.get(k) or {}).get("status") != "completed":
+                            statuses[k] = {
+                                **(statuses.get(k) or {}),
+                                "status": "completed",
+                                "stage": "Completed",
+                                "completed_at": now_dt.isoformat(),
+                                "updated_at": now_dt.isoformat(),
+                            }
+                    state["case_statuses"] = statuses
+                    state["detailed_results"] = [item.model_dump(mode="json") for item in dedup_report.values()]
+                    failures_map = {
+                        f"{item['strategy']}:{item['case_id']}": item
+                        for item in (state.get("failed_cases") or [])
+                        if isinstance(item, dict) and "strategy" in item and "case_id" in item
+                    }
+                    for item in report.failed_cases:
+                        failures_map[f"{item['strategy']}:{item['case_id']}"] = item
+                    for k in dedup_report.keys():
+                        failures_map.pop(k, None)
+                    state["failed_cases"] = list(failures_map.values())
+                    state["summary_markdown_table"] = report.summary_markdown_table
+
+                    case_latencies = sorted(
+                        result.latency_ms for result in dedup_report.values() if result.latency_ms >= 0
+                    )
+                    if case_latencies:
+                        state["performance"] = {
+                            "execution_duration_ms": round(float(row.accumulated_active_ms or 0.0), 2),
+                            "average_case_latency_ms": round(sum(case_latencies) / len(case_latencies), 2),
+                            "median_case_latency_ms": round(statistics.median(case_latencies), 2),
+                            "p95_case_latency_ms": round(case_latencies[max(0, math.ceil(0.95 * len(case_latencies)) - 1)], 2),
+                            "completed_case_measurements": len(case_latencies),
+                        }
+                    row.completed_at = now_dt
+                    row.status = report.status
                     row.worker_id = None
                     row.heartbeat_at = now_dt
-                    row.completed_at = now_dt
-                    row.error_details = "Evaluation worker failed. Completed cases were saved; resume to retry remaining cases."
-                    state = dict(row.metrics_json or {})
-                    config = dict(row.configuration_json or {})
-                    req_raw = config.get("request") or {}
-                    strats = list(req_raw.get("strategies") or [])
-                    s_ids = [s.get("id") for s in (state.get("samples_snapshot") or []) if isinstance(s, dict) and s.get("id")]
-                    if strats and s_ids:
-                        progress = compute_progress_snapshot(
-                            run_id=row.id,
-                            run_status=row.status,
-                            strategies=strats,
-                            sample_ids=s_ids,
-                            case_statuses=dict(state.get("case_statuses") or {}),
-                            started_at=row.started_at,
-                            completed_at=now_dt,
-                            stage=("Partially completed" if row.status == "partially_completed" else "Failed"),
-                            now=now_dt,
-                        )
-                        state["progress"] = progress
-                        row.metrics_json = state
-                        if row.status == "partially_completed" and state.get("detailed_results"):
-                            parsed_res = [
-                                SampleEvaluationResult.model_validate(item)
-                                for item in state.get("detailed_results", [])
-                            ]
-                            partial_sums = aggregate_strategy_summaries(
-                                strats,
-                                parsed_res,
-                                BenchmarkRunRequest.model_validate(req_raw),
-                                strategy_progress=progress.get("strategy_progress"),
-                                is_partial=True,
+                    progress = compute_progress_snapshot(
+                        run_id=run_id,
+                        run_status=report.status,
+                        strategies=request.strategies,
+                        sample_ids=sample_ids,
+                        case_statuses=statuses,
+                        persisted_result_keys=set(dedup_report.keys()),
+                        started_at=row.started_at,
+                        active_started_at=row.active_started_at,
+                        paused_at=row.paused_at,
+                        resumed_at=row.resumed_at,
+                        completed_at=now_dt,
+                        accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
+                        accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
+                        stage=("Completed" if report.status == "completed" else ("Failed" if report.status == "failed" else "Partially completed")),
+                        now=now_dt,
+                    )
+                    progress["performance"] = state.get("performance", {})
+                    state["progress"] = progress
+                    row.metrics_json = state
+                    is_partial = report.status != "completed"
+                    summaries = aggregate_strategy_summaries(
+                        request.strategies,
+                        list(dedup_report.values()),
+                        request,
+                        strategy_progress=progress.get("strategy_progress"),
+                        is_partial=is_partial,
+                    )
+                    row.summary_json = [item.model_dump(mode="json") for item in summaries]
+                    row.recommended_strategy = (summaries[0].strategy_name if summaries else report.recommended_strategy) or None
+                    first_error = state["failed_cases"][0].get("error") if state["failed_cases"] else None
+                    row.error_details = None if report.status == "completed" else (
+                        f"{len(state['failed_cases'])} evaluation case(s) failed. {first_error or 'Completed cases are preserved.'} Resume to retry failed cases."
+                    )
+                    db.commit()
+                    run_control.publish(run_id, _lightweight_stream_payload(row))
+                    logger.info(
+                        "Evaluation run finished",
+                        extra={
+                            "evaluation_run_id": run_id,
+                            "dataset_id": dataset_id,
+                            "worker_id": worker_id,
+                            "run_status": row.status,
+                            "execution_duration_ms": round((time.monotonic() - execution_started) * 1000, 2),
+                        },
+                    )
+    except asyncio.CancelledError:
+        with _get_run_lock(run_id):
+            with SessionLocal() as db:
+                row = _query_run_for_update(db, run_id)
+                if row and row.status not in {"completed", "failed"}:
+                    if row.status in {"pausing", "paused"} or (pause_event.is_set() and not cancel_event.is_set()):
+                        _finalize_paused_row(row)
+                    else:
+                        _finalize_cancelled_row(row)
+                    db.commit()
+                    run_control.publish(run_id, _lightweight_stream_payload(row))
+    except Exception:
+        logger.exception("Evaluation run %s failed", run_id)
+        with _get_run_lock(run_id):
+            with SessionLocal() as db:
+                row = _query_run_for_update(db, run_id)
+                if row and row.status not in TERMINAL_RUN_STATUSES:
+                    if row.status in {"cancelling", "cancellation_requested"} or cancel_event.is_set():
+                        _finalize_cancelled_row(row)
+                    elif row.status in {"pausing", "paused"} or pause_event.is_set():
+                        _finalize_paused_row(row)
+                    else:
+                        now_dt = datetime.now(timezone.utc)
+                        _flush_active_slice(row, now_dt)
+                        row.status = "partially_completed" if (row.metrics_json or {}).get("detailed_results") else "failed"
+                        row.worker_id = None
+                        row.heartbeat_at = now_dt
+                        row.completed_at = now_dt
+                        row.error_details = "Evaluation worker failed. Completed cases were saved; resume to retry remaining cases."
+                        state = dict(row.metrics_json or {})
+                        config = dict(row.configuration_json or {})
+                        req_raw = config.get("request") or {}
+                        strats = list(req_raw.get("strategies") or [])
+                        s_ids = [s.get("id") for s in (state.get("samples_snapshot") or []) if isinstance(s, dict) and s.get("id")]
+                        if strats and s_ids:
+                            progress = compute_progress_snapshot(
+                                run_id=row.id,
+                                run_status=row.status,
+                                strategies=strats,
+                                sample_ids=s_ids,
+                                case_statuses=dict(state.get("case_statuses") or {}),
+                                persisted_result_keys=_persisted_result_keys(state),
+                                started_at=row.started_at,
+                                active_started_at=row.active_started_at,
+                                paused_at=row.paused_at,
+                                resumed_at=row.resumed_at,
+                                completed_at=now_dt,
+                                accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
+                                accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
+                                stage=("Partially completed" if row.status == "partially_completed" else "Failed"),
+                                now=now_dt,
                             )
-                            row.summary_json = [s.model_dump(mode="json") for s in partial_sums]
-                            row.recommended_strategy = partial_sums[0].strategy_name if partial_sums else None
-                db.commit()
-                run_control.publish(run_id, _lightweight_stream_payload(row))
+                            state["progress"] = progress
+                            row.metrics_json = state
+                            if row.status == "partially_completed" and state.get("detailed_results"):
+                                parsed_res = [
+                                    SampleEvaluationResult.model_validate(item)
+                                    for item in state.get("detailed_results", [])
+                                ]
+                                partial_sums = aggregate_strategy_summaries(
+                                    strats,
+                                    parsed_res,
+                                    BenchmarkRunRequest.model_validate(req_raw),
+                                    strategy_progress=progress.get("strategy_progress"),
+                                    is_partial=True,
+                                )
+                                row.summary_json = [s.model_dump(mode="json") for s in partial_sums]
+                                row.recommended_strategy = partial_sums[0].strategy_name if partial_sums else None
+                    db.commit()
+                    run_control.publish(run_id, _lightweight_stream_payload(row))
     finally:
-        if cancel_watcher_task is not None:
-            cancel_watcher_task.cancel()
-            await asyncio.gather(cancel_watcher_task, return_exceptions=True)
+        if control_watcher_task is not None:
+            control_watcher_task.cancel()
+            await asyncio.gather(control_watcher_task, return_exceptions=True)
         if current_task is not None:
             run_control.detach_task(run_id, current_task)
         run_control.cleanup_run(run_id)
@@ -818,25 +1075,33 @@ async def list_evaluation_runs(
         .limit(limit)
         .all()
     )
-    return [
-        EvaluationRunSummaryOut(
-            id=r.id,
-            dataset_id=r.dataset_id,
-            recommended_strategy=r.recommended_strategy,
-            status=r.status,
-            is_partial=r.status in {"cancelled", "partially_completed", "running", "cancellation_requested"},
-            error_details=r.error_details,
-            strategy_summaries=r.summary_json or [],
-            configuration=r.configuration_json or {},
-            progress=_normalized_progress(r),
-            started_at=_iso(r.started_at),
-            cancel_requested_at=_iso(r.cancel_requested_at),
-            cancelled_at=_iso(r.cancelled_at),
-            completed_at=_iso(r.completed_at),
-            created_at=r.created_at.isoformat(),
+    out: List[EvaluationRunSummaryOut] = []
+    for r in rows:
+        prog = _normalized_progress(r)
+        out.append(
+            EvaluationRunSummaryOut(
+                id=r.id,
+                dataset_id=r.dataset_id,
+                recommended_strategy=r.recommended_strategy,
+                status=r.status,
+                is_partial=r.status in {"paused", "pausing", "cancelled", "partially_completed", "running", "resuming", "cancelling", "cancellation_requested"},
+                error_details=r.error_details,
+                strategy_summaries=r.summary_json or [],
+                configuration=r.configuration_json or {},
+                progress=prog,
+                started_at=_iso(r.started_at),
+                paused_at=_iso(getattr(r, "paused_at", None)),
+                resumed_at=_iso(getattr(r, "resumed_at", None)),
+                active_execution_seconds=float(prog.get("active_execution_seconds") or 0.0),
+                paused_duration_seconds=float(prog.get("paused_duration_seconds") or 0.0),
+                wall_clock_seconds=float(prog.get("wall_clock_seconds") or 0.0),
+                cancel_requested_at=_iso(r.cancel_requested_at),
+                cancelled_at=_iso(r.cancelled_at),
+                completed_at=_iso(r.completed_at),
+                created_at=r.created_at.isoformat(),
+            )
         )
-        for r in rows
-    ]
+    return out
 
 
 @router.get("/stats", response_model=EvaluationHistoryStatsOut, summary="Summarize persisted evaluation run history")
@@ -983,8 +1248,12 @@ async def stream_evaluation_run(
             last_sig: Optional[str] = None
             first_status = str(initial_payload.get("status") or "")
             yield _format_evt("progress", initial_payload)
-            if first_status in TERMINAL_RUN_STATUSES:
-                term_evt = "cancelled" if first_status == "cancelled" else ("failed" if first_status == "failed" else "complete")
+            if first_status in TERMINAL_RUN_STATUSES or first_status == "paused":
+                term_evt = (
+                    "paused"
+                    if first_status == "paused"
+                    else ("cancelled" if first_status == "cancelled" else ("failed" if first_status == "failed" else "complete"))
+                )
                 yield _format_evt(term_evt, initial_payload)
                 return
 
@@ -1022,8 +1291,12 @@ async def stream_evaluation_run(
                     yield ": keepalive\n\n"
                     last_keepalive = time.monotonic()
 
-                if st in TERMINAL_RUN_STATUSES:
-                    term_evt = "cancelled" if st == "cancelled" else ("failed" if st == "failed" else "complete")
+                if st in TERMINAL_RUN_STATUSES or st == "paused":
+                    term_evt = (
+                        "paused"
+                        if st == "paused"
+                        else ("cancelled" if st == "cancelled" else ("failed" if st == "failed" else "complete"))
+                    )
                     yield _format_evt(term_evt, pushed)
                     return
         finally:
@@ -1040,162 +1313,299 @@ async def stream_evaluation_run(
     )
 
 
-@router.post("/runs/{run_id}/cancel", response_model=BenchmarkRunResponse, summary="Cancel an active evaluation run")
+@router.post("/runs/{run_id}/pause", response_model=BenchmarkRunResponse, summary="Pause an active evaluation run at a durable checkpoint")
+async def pause_evaluation_run(
+    run_id: str,
+    workspace_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> BenchmarkRunResponse:
+    with _get_run_lock(run_id):
+        row = _query_run_for_update(db, run_id, owner_id=current_user.id)
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evaluation run not found.")
+
+        run_workspace = (row.configuration_json or {}).get("workspace_id")
+        if workspace_id is not None:
+            ws = db.query(Workspace).filter(Workspace.id == workspace_id, Workspace.owner_id == current_user.id).first()
+            if not ws or (run_workspace is not None and run_workspace != workspace_id):
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found for this evaluation run.")
+
+        if row.status in TERMINAL_RUN_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Evaluation run has already finished with status '{row.status}' and cannot be paused.",
+            )
+        if row.status in {"cancelling", "cancellation_requested"}:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Evaluation run is currently cancelling and cannot be paused.",
+            )
+        if row.status in {"paused", "pausing"}:
+            run_control.request_pause(run_id)
+            return _run_report(row)
+
+        now_dt = datetime.now(timezone.utc)
+        if row.status == "queued":
+            updated = db.execute(
+                update(EvaluationRunRecord)
+                .where(EvaluationRunRecord.id == run_id, EvaluationRunRecord.status == "queued")
+                .values(status="paused", paused_at=now_dt, worker_id=None)
+            )
+            if updated.rowcount == 1:
+                db.commit()
+                db.refresh(row)
+                _finalize_paused_row(row)
+                db.commit()
+                run_control.request_pause(run_id)
+                run_control.publish(run_id, _lightweight_stream_payload(row))
+                return _run_report(row)
+            db.rollback()
+            db.refresh(row)
+
+        if row.status in {"running", "resuming"}:
+            updated = db.execute(
+                update(EvaluationRunRecord)
+                .where(
+                    EvaluationRunRecord.id == run_id,
+                    EvaluationRunRecord.status.in_(["running", "resuming"]),
+                )
+                .values(status="pausing")
+            )
+            if updated.rowcount == 1:
+                db.commit()
+                db.refresh(row)
+                state = dict(row.metrics_json or {})
+                config = dict(row.configuration_json or {})
+                req_raw = config.get("request") or {}
+                strats = list(req_raw.get("strategies") or [])
+                s_ids = [s.get("id") for s in (state.get("samples_snapshot") or []) if isinstance(s, dict) and s.get("id")]
+                state["progress"] = compute_progress_snapshot(
+                    run_id=row.id,
+                    run_status="pausing",
+                    strategies=strats,
+                    sample_ids=s_ids,
+                    case_statuses=dict(state.get("case_statuses") or {}),
+                    persisted_result_keys=_persisted_result_keys(state),
+                    started_at=row.started_at,
+                    active_started_at=row.active_started_at,
+                    paused_at=row.paused_at,
+                    resumed_at=row.resumed_at,
+                    accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
+                    accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
+                    stage="Pausing evaluation...",
+                    now=now_dt,
+                )
+                row.metrics_json = state
+                row.error_details = "Pausing evaluation after in-flight cases..."
+                db.commit()
+                run_control.request_pause(run_id)
+                run_control.publish(run_id, _lightweight_stream_payload(row))
+                await asyncio.sleep(0.05)
+                db.expire_all()
+                refreshed = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.id == run_id).first()
+                if refreshed:
+                    return _run_report(refreshed)
+
+        db.refresh(row)
+        return _run_report(row)
+
+
+@router.post("/runs/{run_id}/cancel", response_model=BenchmarkRunResponse, summary="Cancel an active or paused evaluation run")
 async def cancel_evaluation_run(
     run_id: str,
     workspace_id: Optional[str] = Query(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> BenchmarkRunResponse:
-    row = db.query(EvaluationRunRecord).filter(
-        EvaluationRunRecord.id == run_id,
-        EvaluationRunRecord.owner_id == current_user.id,
-    ).first()
-    if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evaluation run not found.")
+    with _get_run_lock(run_id):
+        row = _query_run_for_update(db, run_id, owner_id=current_user.id)
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evaluation run not found.")
 
-    run_workspace = (row.configuration_json or {}).get("workspace_id")
-    if workspace_id is not None:
-        ws = db.query(Workspace).filter(Workspace.id == workspace_id, Workspace.owner_id == current_user.id).first()
-        if not ws or (run_workspace is not None and run_workspace != workspace_id):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found for this evaluation run.")
+        run_workspace = (row.configuration_json or {}).get("workspace_id")
+        if workspace_id is not None:
+            ws = db.query(Workspace).filter(Workspace.id == workspace_id, Workspace.owner_id == current_user.id).first()
+            if not ws or (run_workspace is not None and run_workspace != workspace_id):
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found for this evaluation run.")
 
-    if row.status in {"completed", "partially_completed", "failed"}:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Evaluation run has already finished with status '{row.status}' and cannot be cancelled.",
-        )
-
-    if row.status == "cancelled":
-        run_control.request_cancel(run_id)
-        return _run_report(row)
-
-    if row.status == "cancellation_requested":
-        run_control.request_cancel(run_id)
-        return _run_report(row)
-
-    now_dt = datetime.now(timezone.utc)
-    if row.status == "queued":
-        updated = db.execute(
-            update(EvaluationRunRecord)
-            .where(EvaluationRunRecord.id == run_id, EvaluationRunRecord.status == "queued")
-            .values(status="cancelled", cancel_requested_at=now_dt, cancelled_at=now_dt, completed_at=now_dt, worker_id=None)
-        )
-        if updated.rowcount == 1:
-            db.commit()
-            db.refresh(row)
-            _finalize_cancelled_row(row)
-            db.commit()
-            run_control.request_cancel(run_id)
-            run_control.publish(run_id, _lightweight_stream_payload(row))
-            return _run_report(row)
-        db.rollback()
-        db.refresh(row)
-
-    if row.status == "running":
-        updated = db.execute(
-            update(EvaluationRunRecord)
-            .where(EvaluationRunRecord.id == run_id, EvaluationRunRecord.status == "running")
-            .values(status="cancellation_requested", cancel_requested_at=now_dt)
-        )
-        if updated.rowcount == 1:
-            db.commit()
-            db.refresh(row)
-            state = dict(row.metrics_json or {})
-            config = dict(row.configuration_json or {})
-            req_raw = config.get("request") or {}
-            strats = list(req_raw.get("strategies") or [])
-            s_ids = [s.get("id") for s in (state.get("samples_snapshot") or []) if isinstance(s, dict) and s.get("id")]
-            state["progress"] = compute_progress_snapshot(
-                run_id=row.id,
-                run_status="cancellation_requested",
-                strategies=strats,
-                sample_ids=s_ids,
-                case_statuses=dict(state.get("case_statuses") or {}),
-                started_at=row.started_at,
-                stage="Cancelling evaluation...",
-                now=now_dt,
+        if row.status in {"completed", "partially_completed", "failed"}:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Evaluation run has already finished with status '{row.status}' and cannot be cancelled.",
             )
-            row.metrics_json = state
-            row.error_details = "Cancelling evaluation..."
-            db.commit()
+
+        if row.status in {"cancelled", "cancelling", "cancellation_requested"}:
             run_control.request_cancel(run_id)
-            run_control.publish(run_id, _lightweight_stream_payload(row))
-            await asyncio.sleep(0.05)
-            db.expire_all()
-            refreshed = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.id == run_id).first()
-            if refreshed:
-                return _run_report(refreshed)
+            return _run_report(row)
 
-    db.refresh(row)
-    return _run_report(row)
+        now_dt = datetime.now(timezone.utc)
+        if row.status in {"queued", "paused"}:
+            prev_status = row.status
+            updated = db.execute(
+                update(EvaluationRunRecord)
+                .where(EvaluationRunRecord.id == run_id, EvaluationRunRecord.status == prev_status)
+                .values(status="cancelled", cancel_requested_at=now_dt, cancelled_at=now_dt, completed_at=now_dt, worker_id=None)
+            )
+            if updated.rowcount == 1:
+                db.commit()
+                db.refresh(row)
+                _finalize_cancelled_row(row)
+                db.commit()
+                run_control.request_cancel(run_id)
+                run_control.publish(run_id, _lightweight_stream_payload(row))
+                return _run_report(row)
+            db.rollback()
+            db.refresh(row)
+
+        if row.status in {"running", "pausing", "resuming"}:
+            updated = db.execute(
+                update(EvaluationRunRecord)
+                .where(
+                    EvaluationRunRecord.id == run_id,
+                    EvaluationRunRecord.status.in_(["running", "pausing", "resuming"]),
+                )
+                .values(status="cancelling", cancel_requested_at=now_dt)
+            )
+            if updated.rowcount == 1:
+                db.commit()
+                db.refresh(row)
+                state = dict(row.metrics_json or {})
+                config = dict(row.configuration_json or {})
+                req_raw = config.get("request") or {}
+                strats = list(req_raw.get("strategies") or [])
+                s_ids = [s.get("id") for s in (state.get("samples_snapshot") or []) if isinstance(s, dict) and s.get("id")]
+                state["progress"] = compute_progress_snapshot(
+                    run_id=row.id,
+                    run_status="cancelling",
+                    strategies=strats,
+                    sample_ids=s_ids,
+                    case_statuses=dict(state.get("case_statuses") or {}),
+                    persisted_result_keys=_persisted_result_keys(state),
+                    started_at=row.started_at,
+                    active_started_at=row.active_started_at,
+                    paused_at=row.paused_at,
+                    resumed_at=row.resumed_at,
+                    accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
+                    accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
+                    stage="Cancelling evaluation...",
+                    now=now_dt,
+                )
+                row.metrics_json = state
+                row.error_details = "Cancelling evaluation..."
+                db.commit()
+                run_control.request_cancel(run_id)
+                run_control.publish(run_id, _lightweight_stream_payload(row))
+                await asyncio.sleep(0.05)
+                db.expire_all()
+                refreshed = db.query(EvaluationRunRecord).filter(EvaluationRunRecord.id == run_id).first()
+                if refreshed:
+                    return _run_report(refreshed)
+
+        db.refresh(row)
+        return _run_report(row)
 
 
-@router.post("/runs/{run_id}/resume", response_model=BenchmarkRunResponse, status_code=status.HTTP_202_ACCEPTED, summary="Resume failed or interrupted evaluation cases")
+@router.post("/runs/{run_id}/resume", response_model=BenchmarkRunResponse, status_code=status.HTTP_202_ACCEPTED, summary="Resume a paused or failed evaluation run from its checkpoint")
 async def resume_evaluation_run(
     run_id: str,
+    payload: Optional[ResumeEvaluationRequest] = Body(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> BenchmarkRunResponse:
-    row = db.query(EvaluationRunRecord).filter(
-        EvaluationRunRecord.id == run_id,
-        EvaluationRunRecord.owner_id == current_user.id,
-    ).first()
-    if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evaluation run not found.")
-    if row.status in ACTIVE_RUN_STATUSES:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This evaluation run is already active.")
-    other_active = db.query(EvaluationRunRecord).filter(
-        EvaluationRunRecord.owner_id == current_user.id,
-        EvaluationRunRecord.id != run_id,
-        EvaluationRunRecord.status.in_(list(ACTIVE_RUN_STATUSES)),
-    ).first()
-    if other_active:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Evaluation run {other_active.id} is already in progress.")
+    opts = payload or ResumeEvaluationRequest()
+    with _get_run_lock(run_id):
+        row = _query_run_for_update(db, run_id, owner_id=current_user.id)
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evaluation run not found.")
+        if row.status in ACTIVE_RUN_STATUSES:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This evaluation run is already active.")
+        if row.status == "completed":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Evaluation run has already completed and cannot be resumed.",
+            )
+        if row.status == "cancelled":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cancelled evaluation runs cannot be resumed. Start a new evaluation run instead.",
+            )
+        if row.status not in {"paused", "partially_completed", "failed"}:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Evaluation run in status '{row.status}' cannot be resumed.",
+            )
 
-    configuration = dict(row.configuration_json or {})
-    if not configuration.get("request") or not (row.metrics_json or {}).get("samples_snapshot"):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This run predates resumable case persistence and cannot be resumed.")
+        other_active = db.query(EvaluationRunRecord).filter(
+            EvaluationRunRecord.owner_id == current_user.id,
+            EvaluationRunRecord.id != run_id,
+            EvaluationRunRecord.status.in_(list(ACTIVE_RUN_STATUSES)),
+        ).first()
+        if other_active:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Evaluation run {other_active.id} is already in progress.")
 
-    state = dict(row.metrics_json or {})
-    statuses = dict(state.get("case_statuses") or {})
-    for key, entry in list(statuses.items()):
-        if isinstance(entry, dict) and entry.get("status") in {"cancelled", "failed", "running"}:
-            statuses[key] = {**entry, "status": "pending", "error": None, "stage": "Queued to resume", "completed_at": None}
-    state["case_statuses"] = statuses
+        configuration = dict(row.configuration_json or {})
+        if not configuration.get("request") or not (row.metrics_json or {}).get("samples_snapshot"):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This run predates resumable case persistence and cannot be resumed.")
 
-    req_raw = configuration.get("request") or {}
-    strats = list(req_raw.get("strategies") or [])
-    s_ids = [s.get("id") for s in (state.get("samples_snapshot") or []) if isinstance(s, dict) and s.get("id")]
+        now_dt = datetime.now(timezone.utc)
+        state = dict(row.metrics_json or {})
+        statuses = dict(state.get("case_statuses") or {})
+        if opts.rerun_completed:
+            state["detailed_results"] = []
+            state["failed_cases"] = []
+            statuses = {}
+        else:
+            reset_statuses = {"running"}
+            if opts.rerun_failed:
+                reset_statuses.add("failed")
+                state["failed_cases"] = []
+            for key, entry in list(statuses.items()):
+                if isinstance(entry, dict) and entry.get("status") in reset_statuses:
+                    statuses[key] = {**entry, "status": "pending", "error": None, "stage": "Resuming from checkpoint", "completed_at": None}
+        state["case_statuses"] = statuses
 
-    row.status = "queued"
-    row.worker_id = None
-    row.heartbeat_at = None
-    row.cancel_requested_at = None
-    row.cancelled_at = None
-    row.completed_at = None
-    row.error_details = None
-    state["progress"] = compute_progress_snapshot(
-        run_id=row.id,
-        run_status="queued",
-        strategies=strats,
-        sample_ids=s_ids,
-        case_statuses=statuses,
-        started_at=row.started_at,
-        stage="Queued to resume",
-    )
-    row.metrics_json = state
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Another evaluation run is already active for this account.",
-        ) from exc
-    run_control.clear_cancel(run_id)
-    run_control.publish(run_id, _lightweight_stream_payload(row))
-    return _run_report(row)
+        req_raw = configuration.get("request") or {}
+        strats = list(req_raw.get("strategies") or [])
+        s_ids = [s.get("id") for s in (state.get("samples_snapshot") or []) if isinstance(s, dict) and s.get("id")]
+
+        _flush_paused_slice(row, now_dt)
+        row.status = "resuming"
+        row.worker_id = None
+        row.heartbeat_at = None
+        row.resumed_at = now_dt
+        row.cancel_requested_at = None
+        row.cancelled_at = None
+        row.completed_at = None
+        row.error_details = None
+        state["progress"] = compute_progress_snapshot(
+            run_id=row.id,
+            run_status="resuming",
+            strategies=strats,
+            sample_ids=s_ids,
+            case_statuses=statuses,
+            persisted_result_keys=_persisted_result_keys(state),
+            started_at=row.started_at,
+            active_started_at=row.active_started_at,
+            paused_at=row.paused_at,
+            resumed_at=row.resumed_at,
+            accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
+            accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
+            stage="Resuming from checkpoint",
+            now=now_dt,
+        )
+        row.metrics_json = state
+        try:
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Another evaluation run is already active for this account.",
+            ) from exc
+        run_control.clear_cancel(run_id)
+        run_control.publish(run_id, _lightweight_stream_payload(row))
+        return _run_report(row)
 
 
 @router.post(

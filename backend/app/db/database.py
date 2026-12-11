@@ -76,6 +76,11 @@ def init_db() -> None:
         col_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name != "sqlite" else "DATETIME"
         additive_cols = [
             ("started_at", col_type),
+            ("paused_at", col_type),
+            ("resumed_at", col_type),
+            ("active_started_at", col_type),
+            ("accumulated_active_ms", "DOUBLE PRECISION DEFAULT 0.0" if engine.dialect.name != "sqlite" else "FLOAT DEFAULT 0.0"),
+            ("accumulated_paused_ms", "DOUBLE PRECISION DEFAULT 0.0" if engine.dialect.name != "sqlite" else "FLOAT DEFAULT 0.0"),
             ("cancel_requested_at", col_type),
             ("cancelled_at", col_type),
             ("completed_at", col_type),

@@ -119,6 +119,19 @@ class BenchmarkRunRequest(BaseModel):
     recall_threshold: float = Field(default=0.6, ge=0.0, le=1.0)
 
 
+class ResumeEvaluationRequest(BaseModel):
+    """Optional configuration when resuming a paused, failed, or cancelled evaluation run."""
+
+    rerun_completed: bool = Field(
+        default=False,
+        description="Whether to explicitly re-execute already completed cases (default False preserves checkpoints).",
+    )
+    rerun_failed: bool = Field(
+        default=True,
+        description="Whether to retry previously failed cases on resume.",
+    )
+
+
 class BenchmarkRunResponse(BaseModel):
     """Full evaluation benchmark report comparing multiple strategies."""
 
@@ -132,6 +145,10 @@ class BenchmarkRunResponse(BaseModel):
     status: Literal[
         "queued",
         "running",
+        "pausing",
+        "paused",
+        "resuming",
+        "cancelling",
         "cancellation_requested",
         "completed",
         "partially_completed",
@@ -140,6 +157,11 @@ class BenchmarkRunResponse(BaseModel):
     ] = "completed"
     is_partial: bool = False
     started_at: Optional[str] = None
+    paused_at: Optional[str] = None
+    resumed_at: Optional[str] = None
+    active_execution_seconds: float = 0.0
+    paused_duration_seconds: float = 0.0
+    wall_clock_seconds: float = 0.0
     cancel_requested_at: Optional[str] = None
     cancelled_at: Optional[str] = None
     completed_at: Optional[str] = None

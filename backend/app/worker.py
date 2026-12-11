@@ -12,7 +12,15 @@ from uuid import uuid4
 from sqlalchemy import or_, select, update
 
 from app.api.deps import build_rag_evaluator
-from app.api.v1.evaluation import _execute_evaluation_run, _finalize_cancelled_row
+from app.api.v1.evaluation import (
+    _ensure_utc,
+    _execute_evaluation_run,
+    _finalize_cancelled_row,
+    _finalize_paused_row,
+    _flush_active_slice,
+    _flush_paused_slice,
+    _persisted_result_keys,
+)
 from app.core.config import get_settings
 from app.core.logging import setup_logging
 from app.db.database import SessionLocal, init_db
@@ -35,7 +43,9 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
         rows = (
             db.query(EvaluationRunRecord)
             .filter(
-                EvaluationRunRecord.status.in_(["running", "cancellation_requested"]),
+                EvaluationRunRecord.status.in_(
+                    ["running", "pausing", "cancelling", "cancellation_requested"]
+                ),
                 or_(
                     EvaluationRunRecord.heartbeat_at < stale_before,
                     (
@@ -47,14 +57,22 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
             .all()
         )
         for row in rows:
-            if row.status == "cancellation_requested":
+            if row.status in {"cancelling", "cancellation_requested"}:
                 _finalize_cancelled_row(
                     row,
                     error_message="Evaluation cancelled after worker lease expired. Completed cases were preserved.",
                 )
                 recovered += 1
                 continue
+            if row.status == "pausing":
+                _finalize_paused_row(
+                    row,
+                    error_message="Evaluation paused after worker lease expired. Completed cases were preserved.",
+                )
+                recovered += 1
+                continue
 
+            _flush_active_slice(row, _ensure_utc(row.heartbeat_at) if row.heartbeat_at else now)
             state = dict(row.metrics_json or {})
             config = dict(row.configuration_json or {})
             statuses = dict(state.get("case_statuses") or {})
@@ -72,7 +90,13 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
                     strategies=strats,
                     sample_ids=s_ids,
                     case_statuses=statuses,
+                    persisted_result_keys=_persisted_result_keys(state),
                     started_at=row.started_at,
+                    active_started_at=row.active_started_at,
+                    paused_at=row.paused_at,
+                    resumed_at=row.resumed_at,
+                    accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
+                    accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
                     stage="Recovered after worker restart",
                     now=now,
                 )
@@ -104,6 +128,8 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
                     status="queued",
                     worker_id=None,
                     heartbeat_at=None,
+                    active_started_at=None,
+                    accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
                     error_details="Worker lease expired. Completed cases are preserved; remaining cases were requeued.",
                 )
             )
@@ -117,28 +143,45 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
 
 
 def claim_next_run(worker_id: str) -> Optional[tuple[str, str, Optional[str]]]:
-    """Atomically claim one queued run using a conditional database update."""
+    """Atomically claim one queued or resuming run using a conditional database update."""
     with SessionLocal() as db:
         candidate = db.execute(
             select(EvaluationRunRecord.id)
-            .where(EvaluationRunRecord.status == "queued")
+            .where(EvaluationRunRecord.status.in_(["queued", "resuming"]))
             .order_by(EvaluationRunRecord.created_at.asc())
             .limit(1)
         ).scalar_one_or_none()
         if candidate is None:
             return None
+        row = db.get(EvaluationRunRecord, candidate)
+        if row is None or row.status not in {"queued", "resuming"}:
+            return None
+        prev_status = row.status
         now = datetime.now(timezone.utc)
+        _flush_paused_slice(row, now)
+        values_dict = {
+            "status": "running",
+            "worker_id": worker_id,
+            "heartbeat_at": now,
+            "started_at": row.started_at or now,
+            "active_started_at": now,
+            "paused_at": None,
+            "accumulated_paused_ms": float(row.accumulated_paused_ms or 0.0),
+        }
+        if prev_status == "resuming":
+            values_dict["resumed_at"] = now
         result = db.execute(
             update(EvaluationRunRecord)
             .where(
                 EvaluationRunRecord.id == candidate,
-                EvaluationRunRecord.status == "queued",
+                EvaluationRunRecord.status == prev_status,
             )
-            .values(status="running", worker_id=worker_id, heartbeat_at=now)
+            .values(**values_dict)
         )
         if result.rowcount != 1:
             db.rollback()
             return None
+        db.expire(row)
         row = db.get(EvaluationRunRecord, candidate)
         if row is None:
             db.rollback()

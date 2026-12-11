@@ -63,6 +63,7 @@ import {
   fetchDocumentSuggestions,
   fetchEvaluationHistoryStats,
   cancelEvaluationRun,
+  pauseEvaluationRun,
   resumeEvaluationRun,
   fetchGuestDocumentSuggestions,
   fetchGuestEvalDataset,
@@ -376,6 +377,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [benchmarkProgress, setBenchmarkProgress] = useState<BenchmarkRunResponse | null>(null);
   const [activeEvaluationRunId, setActiveEvaluationRunId] = useState<string | null>(null);
   const [benchmarkLoading, setBenchmarkLoading] = useState(false);
+  const [pausingBenchmark, setPausingBenchmark] = useState(false);
   const [cancellingBenchmark, setCancellingBenchmark] = useState(false);
   const benchmarkWatchAbortRef = useRef<AbortController | null>(null);
   const evalTabLoadedRef = useRef<boolean>(false);
@@ -1216,9 +1218,39 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   useEffect(() => {
     if (!isAuthenticated || activeTab !== "eval" || benchmarkLoading) return;
     const activeRun = runs.find((run) =>
-      run.status === "queued" || run.status === "running" || run.status === "cancellation_requested"
+      ["queued", "running", "pausing", "resuming", "cancelling", "cancellation_requested"].includes(run.status)
     );
-    if (!activeRun || activeEvaluationRunId === activeRun.id) return;
+    if (!activeRun) {
+      const pausedRun = !benchmarkProgress && !benchmarkReport && runs[0]?.status === "paused" ? runs[0] : null;
+      if (pausedRun && activeEvaluationRunId !== pausedRun.id) {
+        setActiveEvaluationRunId(pausedRun.id);
+        setPausingBenchmark(false);
+        setCancellingBenchmark(false);
+        setBenchmarkProgress({
+          benchmark_id: pausedRun.id,
+          timestamp: pausedRun.started_at || pausedRun.created_at,
+          total_test_samples: Number((pausedRun as any).configuration?.total_samples || pausedRun.progress?.total_cases || 0),
+          strategy_summaries: pausedRun.strategy_summaries || [],
+          recommended_strategy: pausedRun.recommended_strategy || "",
+          summary_markdown_table: "",
+          status: "paused",
+          is_partial: pausedRun.is_partial ?? true,
+          started_at: pausedRun.started_at,
+          paused_at: pausedRun.paused_at,
+          resumed_at: pausedRun.resumed_at,
+          active_execution_seconds: pausedRun.active_execution_seconds,
+          paused_duration_seconds: pausedRun.paused_duration_seconds,
+          wall_clock_seconds: pausedRun.wall_clock_seconds,
+          cancel_requested_at: pausedRun.cancel_requested_at,
+          cancelled_at: pausedRun.cancelled_at,
+          completed_at: pausedRun.completed_at,
+          progress: pausedRun.progress,
+          error_details: pausedRun.error_details,
+        });
+      }
+      return;
+    }
+    if (activeEvaluationRunId === activeRun.id) return;
 
     benchmarkWatchAbortRef.current?.abort();
     const controller = new AbortController();
@@ -1226,7 +1258,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
 
     setBenchmarkLoading(true);
     setActiveEvaluationRunId(activeRun.id);
-    setCancellingBenchmark(activeRun.status === "cancellation_requested");
+    setPausingBenchmark(activeRun.status === "pausing");
+    setCancellingBenchmark(
+      activeRun.status === "cancelling" || activeRun.status === "cancellation_requested"
+    );
     setBenchmarkProgress({
       benchmark_id: activeRun.id,
       timestamp: activeRun.started_at || activeRun.created_at,
@@ -1237,6 +1272,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       status: activeRun.status as BenchmarkRunResponse["status"],
       is_partial: activeRun.is_partial,
       started_at: activeRun.started_at,
+      paused_at: activeRun.paused_at,
+      resumed_at: activeRun.resumed_at,
+      active_execution_seconds: activeRun.active_execution_seconds,
+      paused_duration_seconds: activeRun.paused_duration_seconds,
+      wall_clock_seconds: activeRun.wall_clock_seconds,
       cancel_requested_at: activeRun.cancel_requested_at,
       cancelled_at: activeRun.cancelled_at,
       completed_at: activeRun.completed_at,
@@ -1248,20 +1288,31 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       activeRun.id,
       (progress) => {
         setBenchmarkProgress(progress);
-        if (progress.status === "cancellation_requested") {
+        if (progress.status === "pausing") {
+          setPausingBenchmark(true);
+        } else if (progress.status === "paused" || progress.status === "running" || progress.status === "resuming") {
+          setPausingBenchmark(false);
+        }
+        if (progress.status === "cancelling" || progress.status === "cancellation_requested") {
           setCancellingBenchmark(true);
         }
       },
       { signal: controller.signal }
     ).then(async (report) => {
-      setBenchmarkReport(report);
       setBenchmarkProgress(report);
-      setActiveEvaluationRunId(null);
+      setPausingBenchmark(false);
       setCancellingBenchmark(false);
+      if (report.status === "paused") {
+        setActiveEvaluationRunId(report.benchmark_id);
+      } else {
+        setBenchmarkReport(report);
+        setActiveEvaluationRunId(null);
+      }
       await loadTelemetry();
     }).catch((err: any) => {
       if (err instanceof DOMException && err.name === "AbortError") return;
       setActiveEvaluationRunId(null);
+      setPausingBenchmark(false);
       setCancellingBenchmark(false);
       setGlobalError(err?.message || "Could not reconnect to the evaluation run.");
     }).finally(() => {
@@ -1274,7 +1325,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     return () => {
       controller.abort();
     };
-  }, [activeEvaluationRunId, activeTab, benchmarkLoading, isAuthenticated, loadTelemetry, runs]);
+  }, [activeEvaluationRunId, activeTab, benchmarkLoading, benchmarkProgress, benchmarkReport, isAuthenticated, loadTelemetry, runs]);
 
   const handleSelectTab = useCallback((tab: ActiveTab) => {
     setActiveTab(tab);
@@ -2868,9 +2919,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               sessionEvaluations={sessionEvaluationsMemo}
               benchmarkReport={benchmarkReport}
               benchmarkProgress={benchmarkProgress}
+              pausingBenchmark={pausingBenchmark}
               cancellingBenchmark={cancellingBenchmark}
               onRunBenchmark={async (dsId) => {
                 setGlobalError(null);
+                setPausingBenchmark(false);
                 setCancellingBenchmark(false);
                 benchmarkWatchAbortRef.current?.abort();
                 const controller = new AbortController();
@@ -2889,20 +2942,37 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                         if (
                           progress.status === "queued" ||
                           progress.status === "running" ||
+                          progress.status === "pausing" ||
+                          progress.status === "paused" ||
+                          progress.status === "resuming" ||
+                          progress.status === "cancelling" ||
                           progress.status === "cancellation_requested"
                         ) {
                           setActiveEvaluationRunId(progress.benchmark_id);
                         }
-                        if (progress.status === "cancellation_requested") {
+                        if (progress.status === "pausing") {
+                          setPausingBenchmark(true);
+                        } else if (progress.status === "paused" || progress.status === "running" || progress.status === "resuming") {
+                          setPausingBenchmark(false);
+                        }
+                        if (
+                          progress.status === "cancelling" ||
+                          progress.status === "cancellation_requested"
+                        ) {
                           setCancellingBenchmark(true);
                         }
                       },
                       { signal: controller.signal }
                     );
-                    setBenchmarkReport(rep);
                     setBenchmarkProgress(rep);
-                    setActiveEvaluationRunId(null);
+                    setPausingBenchmark(false);
                     setCancellingBenchmark(false);
+                    if (rep.status === "paused") {
+                      setActiveEvaluationRunId(rep.benchmark_id);
+                    } else {
+                      setBenchmarkReport(rep);
+                      setActiveEvaluationRunId(null);
+                    }
                     await loadTelemetry();
                     if (rep.status === "failed") {
                       setGlobalError(`Evaluation failed: ${rep.error_details || "No cases completed."}`);
@@ -2911,6 +2981,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 } catch (err: any) {
                   if (!(err instanceof DOMException && err.name === "AbortError")) {
                     setActiveEvaluationRunId(null);
+                    setPausingBenchmark(false);
                     setCancellingBenchmark(false);
                     setGlobalError(err?.message || "Evaluation benchmark failed");
                   }
@@ -2918,13 +2989,33 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                   if (benchmarkWatchAbortRef.current === controller) {
                     benchmarkWatchAbortRef.current = null;
                   }
+                  setPausingBenchmark(false);
                   setCancellingBenchmark(false);
                   setBenchmarkLoading(false);
                 }
               }}
+              onPauseBenchmark={activeEvaluationRunId ? async () => {
+                if (pausingBenchmark || cancellingBenchmark || !activeEvaluationRunId) return;
+                setGlobalError(null);
+                setPausingBenchmark(true);
+                try {
+                  const res = await pauseEvaluationRun(activeEvaluationRunId, activeWorkspaceId || undefined);
+                  setBenchmarkProgress(res);
+                  if (res.status === "paused") {
+                    benchmarkWatchAbortRef.current?.abort();
+                    setPausingBenchmark(false);
+                    setBenchmarkLoading(false);
+                    await loadTelemetry();
+                  }
+                } catch (err: any) {
+                  setPausingBenchmark(false);
+                  setGlobalError(err?.message || "Could not pause evaluation run.");
+                }
+              } : undefined}
               onCancelBenchmark={activeEvaluationRunId ? async () => {
                 if (cancellingBenchmark || !activeEvaluationRunId) return;
                 setGlobalError(null);
+                setPausingBenchmark(false);
                 setCancellingBenchmark(true);
                 try {
                   const res = await cancelEvaluationRun(activeEvaluationRunId, activeWorkspaceId || undefined);
@@ -2944,6 +3035,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               } : undefined}
               onResumeBenchmark={async (runId) => {
                 setGlobalError(null);
+                setPausingBenchmark(false);
                 setCancellingBenchmark(false);
                 benchmarkWatchAbortRef.current?.abort();
                 const controller = new AbortController();
@@ -2958,24 +3050,42 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                       if (
                         progress.status === "queued" ||
                         progress.status === "running" ||
+                        progress.status === "pausing" ||
+                        progress.status === "paused" ||
+                        progress.status === "resuming" ||
+                        progress.status === "cancelling" ||
                         progress.status === "cancellation_requested"
                       ) {
                         setActiveEvaluationRunId(runId);
                       }
-                      if (progress.status === "cancellation_requested") {
+                      if (progress.status === "pausing") {
+                        setPausingBenchmark(true);
+                      } else if (progress.status === "paused" || progress.status === "running" || progress.status === "resuming") {
+                        setPausingBenchmark(false);
+                      }
+                      if (
+                        progress.status === "cancelling" ||
+                        progress.status === "cancellation_requested"
+                      ) {
                         setCancellingBenchmark(true);
                       }
                     },
                     { signal: controller.signal }
                   );
-                  setBenchmarkReport(report);
                   setBenchmarkProgress(report);
-                  setActiveEvaluationRunId(null);
+                  setPausingBenchmark(false);
                   setCancellingBenchmark(false);
+                  if (report.status === "paused") {
+                    setActiveEvaluationRunId(report.benchmark_id);
+                  } else {
+                    setBenchmarkReport(report);
+                    setActiveEvaluationRunId(null);
+                  }
                   await loadTelemetry();
                 } catch (err: any) {
                   if (!(err instanceof DOMException && err.name === "AbortError")) {
                     setActiveEvaluationRunId(null);
+                    setPausingBenchmark(false);
                     setCancellingBenchmark(false);
                     setGlobalError(err?.message || "Could not resume evaluation run.");
                   }
@@ -2983,6 +3093,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                   if (benchmarkWatchAbortRef.current === controller) {
                     benchmarkWatchAbortRef.current = null;
                   }
+                  setPausingBenchmark(false);
                   setCancellingBenchmark(false);
                   setBenchmarkLoading(false);
                 }

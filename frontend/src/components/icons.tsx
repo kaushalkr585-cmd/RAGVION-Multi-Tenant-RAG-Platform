@@ -73,6 +73,7 @@ export const Palette = createIcon("palette");
 export const PanelLeft = createIcon("view_sidebar");
 export const PanelRight = createIcon("right_panel_open");
 export const Paperclip = createIcon("attach_file");
+export const Pause = createIcon("pause");
 export const Pencil = createIcon("edit");
 export const Pin = createIcon("push_pin");
 export const Play = createIcon("play_arrow");

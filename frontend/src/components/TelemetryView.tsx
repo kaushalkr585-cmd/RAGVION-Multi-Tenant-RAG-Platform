@@ -9,6 +9,7 @@ import {
   ChevronRight,
   FileText,
   Loader2,
+  Pause,
   Play,
   Plus,
   Pencil,
@@ -50,8 +51,10 @@ interface TelemetryViewProps {
   sessionEvaluations?: SessionQueryEvaluation[];
   benchmarkReport: BenchmarkRunResponse | null;
   benchmarkProgress?: BenchmarkRunResponse | null;
+  pausingBenchmark?: boolean;
   cancellingBenchmark?: boolean;
   onRunBenchmark: (datasetId?: string) => Promise<void>;
+  onPauseBenchmark?: () => Promise<void> | void;
   onCancelBenchmark?: () => Promise<void> | void;
   onResumeBenchmark?: (runId: string) => Promise<void>;
   onCreateDataset: (payload: {
@@ -248,8 +251,10 @@ export function TelemetryView({
   sessionEvaluations = [],
   benchmarkReport,
   benchmarkProgress,
+  pausingBenchmark = false,
   cancellingBenchmark = false,
   onRunBenchmark,
+  onPauseBenchmark,
   onCancelBenchmark,
   onResumeBenchmark,
   onCreateDataset,
@@ -263,10 +268,11 @@ export function TelemetryView({
   const [clockNow, setClockNow] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!benchmarkLoading) return;
+    const isPausedRun = benchmarkProgress?.status === "paused";
+    if (!benchmarkLoading && !isPausedRun) return;
     const timer = window.setInterval(() => setClockNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [benchmarkLoading]);
+  }, [benchmarkLoading, benchmarkProgress?.status]);
   const [selectedTraceId, setSelectedTraceId] = useState<string>("");
   const [expandedSpanId, setExpandedSpanId] = useState<string | null>(null);
   const [expandedQueryId, setExpandedQueryId] = useState<string | null>(null);
@@ -305,7 +311,7 @@ export function TelemetryView({
   const displayedStatus = displayedRun?.status || latestRun?.status || "";
   const isDisplayedPartial = Boolean(
     (useCurrentReport ? benchmarkReport?.is_partial : latestRun?.is_partial) ||
-    ["running", "cancellation_requested", "cancelled", "partially_completed"].includes(displayedStatus)
+    ["running", "pausing", "paused", "resuming", "cancelling", "cancellation_requested", "cancelled", "partially_completed"].includes(displayedStatus)
   );
   const recommendedStrategy =
     (useCurrentReport ? benchmarkReport?.recommended_strategy : latestRun?.recommended_strategy) || "";
@@ -322,9 +328,9 @@ export function TelemetryView({
   const topStrategyDisplay = recommendedStrategy || "Not yet evaluated";
   const displayedRunId = useCurrentReport ? (benchmarkReport?.benchmark_id || benchmarkProgress?.benchmark_id) : latestRun?.id;
   const newestRun = runs[0];
-  const recoveryRun = newestRun && ["partially_completed", "failed", "cancelled"].includes(newestRun.status)
+  const recoveryRun = newestRun && ["paused", "partially_completed", "failed"].includes(newestRun.status)
     ? { id: newestRun.id, status: newestRun.status, error: newestRun.error_details, progress: newestRun.progress }
-    : !newestRun && benchmarkReport && ["partially_completed", "failed", "cancelled"].includes(benchmarkReport.status || "")
+    : !newestRun && benchmarkReport && ["paused", "partially_completed", "failed"].includes(benchmarkReport.status || "")
       ? { id: benchmarkReport.benchmark_id, status: benchmarkReport.status || "failed", error: benchmarkReport.error_details, progress: benchmarkReport.progress }
       : null;
 
@@ -520,35 +526,41 @@ export function TelemetryView({
 
         const prog = progressSnapshot.progress || {};
         const runStatus = progressSnapshot.status || (benchmarkLoading ? "running" : "completed");
-        const isCancelling = cancellingBenchmark || runStatus === "cancellation_requested";
+        const isPausing = pausingBenchmark || runStatus === "pausing";
+        const isPaused = runStatus === "paused";
+        const isResuming = runStatus === "resuming";
+        const isCancelling =
+          cancellingBenchmark ||
+          runStatus === "cancelling" ||
+          runStatus === "cancellation_requested";
         const isCancelled = runStatus === "cancelled";
         const isCompleted = runStatus === "completed";
         const isFailed = runStatus === "failed";
         const isPartialDone = runStatus === "partially_completed";
         const isActive =
-          benchmarkLoading ||
-          runStatus === "queued" ||
-          runStatus === "running" ||
-          runStatus === "cancellation_requested";
+          !isPaused &&
+          !isCancelled &&
+          !isCompleted &&
+          !isFailed &&
+          !isPartialDone &&
+          (benchmarkLoading ||
+            ["queued", "running", "pausing", "resuming", "cancelling", "cancellation_requested"].includes(runStatus));
 
         const totalCases = Number(prog.total_cases ?? prog.total ?? progressSnapshot.total_test_samples ?? 0);
         const completedCases = Number(prog.completed_cases ?? prog.completed ?? 0);
         const failedCases = Number(prog.failed_cases ?? prog.failed ?? 0);
-        const skippedCases = Number(prog.skipped_cases ?? prog.skipped ?? 0);
         const cancelledCases = Number(prog.cancelled_cases ?? prog.cancelled ?? 0);
         const runningCases = Number(prog.running_cases ?? prog.running ?? 0);
-        const terminalCases = Number(
-          prog.terminal_cases ?? (completedCases + failedCases + skippedCases + cancelledCases)
-        );
         const pendingCases = Number(
-          prog.pending_cases ?? prog.pending ?? Math.max(0, totalCases - terminalCases - runningCases)
+          prog.pending_cases ??
+            prog.pending ??
+            Math.max(0, totalCases - completedCases - runningCases - failedCases - cancelledCases)
         );
         const progressPct =
-          typeof prog.progress_percentage === "number"
-            ? Math.min(100, Math.max(0, prog.progress_percentage))
-            : totalCases > 0
-            ? Math.min(100, Math.round(((terminalCases / totalCases) * 1000)) / 10)
+          totalCases > 0
+            ? Math.min(100, Math.round((completedCases / totalCases) * 1000) / 10)
             : 0;
+        const progressPctLabel = `${progressPct.toFixed(1).replace(/\.0$/, "")}%`;
 
         const formatClock = (seconds: number) => {
           const totalSec = Math.max(0, Math.floor(seconds));
@@ -560,23 +572,45 @@ export function TelemetryView({
         };
 
         const startedRef = progressSnapshot.started_at || progressSnapshot.timestamp;
-        const liveElapsedSec =
-          typeof prog.elapsed_seconds === "number" && !isActive
-            ? prog.elapsed_seconds
-            : startedRef
+        const accActiveSec =
+          typeof progressSnapshot.accumulated_active_ms === "number"
+            ? progressSnapshot.accumulated_active_ms / 1000
+            : null;
+        const activeSeconds =
+          isActive && progressSnapshot.active_started_at
+            ? (accActiveSec ?? 0) + Math.max(0, (clockNow - new Date(progressSnapshot.active_started_at).getTime()) / 1000)
+            : typeof prog.active_execution_seconds === "number" || typeof progressSnapshot.active_execution_seconds === "number"
+            ? Number(prog.active_execution_seconds ?? progressSnapshot.active_execution_seconds ?? 0)
+            : isActive && startedRef && runStatus !== "queued"
             ? Math.max(0, (clockNow - new Date(startedRef).getTime()) / 1000)
             : Number(prog.elapsed_seconds ?? 0);
-        const elapsedFormatted =
-          !isActive && prog.elapsed_time ? prog.elapsed_time : formatClock(liveElapsedSec);
+
+        const accPausedSec =
+          typeof progressSnapshot.accumulated_paused_ms === "number"
+            ? progressSnapshot.accumulated_paused_ms / 1000
+            : null;
+        const pausedSeconds =
+          isPaused && progressSnapshot.paused_at && accPausedSec !== null
+            ? accPausedSec + Math.max(0, (clockNow - new Date(progressSnapshot.paused_at).getTime()) / 1000)
+            : Number(prog.paused_duration_seconds ?? progressSnapshot.paused_duration_seconds ?? 0);
+
+        const wallClockSeconds =
+          (isActive || isPaused) && startedRef
+            ? Math.max(activeSeconds + pausedSeconds, (clockNow - new Date(startedRef).getTime()) / 1000)
+            : Number(prog.wall_clock_seconds ?? progressSnapshot.wall_clock_seconds ?? activeSeconds + pausedSeconds);
+
+        const activeTimeFormatted = formatClock(activeSeconds);
+        const pausedTimeFormatted = formatClock(pausedSeconds);
+        const wallClockFormatted = formatClock(wallClockSeconds);
 
         const etaSeconds =
-          typeof prog.estimated_remaining_seconds === "number"
+          completedCases > 0 && pendingCases + runningCases > 0 && activeSeconds > 0
+            ? (activeSeconds / completedCases) * (pendingCases + runningCases)
+            : typeof prog.estimated_remaining_seconds === "number"
             ? prog.estimated_remaining_seconds
-            : terminalCases > 0 && pendingCases + runningCases > 0 && liveElapsedSec > 0
-            ? (liveElapsedSec / terminalCases) * (pendingCases + runningCases)
             : null;
         const etaFormatted =
-          isCancelled || isCompleted || isFailed || isPartialDone
+          isPaused || isCancelled || isCompleted || isFailed || isPartialDone
             ? null
             : prog.estimated_remaining_time || (etaSeconds !== null ? formatClock(etaSeconds) : "Calculating...");
 
@@ -584,6 +618,12 @@ export function TelemetryView({
           ? "Cancelling evaluation..."
           : isCancelled
           ? "Evaluation cancelled"
+          : isPausing
+          ? "Pausing evaluation..."
+          : isPaused
+          ? "Evaluation paused"
+          : isResuming
+          ? "Resuming evaluation..."
           : isCompleted
           ? "Evaluation completed successfully"
           : isFailed
@@ -608,16 +648,22 @@ export function TelemetryView({
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   {isActive && <Loader2 className="w-3.5 h-3.5 animate-spin text-ink/80 shrink-0" />}
+                  {isPaused && <Pause className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
                   {isCompleted && <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0" />}
                   {isCancelled && <XCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
                   {isFailed && <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />}
                   <span className="text-xs font-semibold text-ink uppercase tracking-[0.04em]">
                     {statusHeading}
                   </span>
+                  {isPaused && (
+                    <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 text-[10px] font-mono font-semibold uppercase tracking-[0.06em]">
+                      PAUSED
+                    </span>
+                  )}
                   <span className="text-xs font-mono font-semibold tabular-nums text-ink">
-                    {progressPct.toFixed(0)}%
+                    {progressPctLabel}
                   </span>
-                  {prog.current_strategy && isActive && !isCancelling && (
+                  {prog.current_strategy && isActive && !isCancelling && !isPausing && (
                     <span className="px-2 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.08] text-[10.5px] font-mono text-secondary">
                       Strategy: {strategyLabels[prog.current_strategy] || prog.current_strategy}
                     </span>
@@ -631,9 +677,11 @@ export function TelemetryView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted mt-1 font-mono tabular-nums">
-                  <span>Elapsed: {elapsedFormatted}</span>
+                  <span>Active: {activeTimeFormatted}{isPaused ? " (frozen)" : ""}</span>
+                  {(pausedSeconds > 0 || isPaused) && <span>Paused: {pausedTimeFormatted}</span>}
+                  <span>Wall-clock: {wallClockFormatted}</span>
                   {etaFormatted !== null && <span>Estimated remaining: {etaFormatted}</span>}
-                  {prog.stage && isActive && (
+                  {prog.stage && (isActive || isPaused) && (
                     <span className="font-sans text-muted/90 truncate max-w-[340px]">
                       {prog.stage}
                     </span>
@@ -642,7 +690,29 @@ export function TelemetryView({
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
-                {isActive && onCancelBenchmark && (
+                {isActive && !isCancelling && onPauseBenchmark && (
+                  <button
+                    type="button"
+                    onClick={() => void onPauseBenchmark()}
+                    disabled={isPausing}
+                    className="h-7 px-3 rounded-lg border border-black/[0.14] dark:border-white/[0.16] text-[11px] font-medium text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.07] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    {isPausing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Pause className="w-3 h-3" />}
+                    <span>{isPausing ? "Pausing..." : "Pause"}</span>
+                  </button>
+                )}
+                {isPaused && onResumeBenchmark && progressSnapshot.benchmark_id && (
+                  <button
+                    type="button"
+                    onClick={() => void onResumeBenchmark(progressSnapshot.benchmark_id)}
+                    disabled={benchmarkLoading}
+                    className="h-7 px-3 rounded-lg bg-obsidian hover:opacity-90 text-alabaster text-[11px] font-medium disabled:opacity-50 inline-flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    <Play className="w-3 h-3" />
+                    <span>Resume</span>
+                  </button>
+                )}
+                {(isActive || isPaused) && onCancelBenchmark && (
                   <button
                     type="button"
                     onClick={() => void onCancelBenchmark()}
@@ -653,7 +723,7 @@ export function TelemetryView({
                     <span>{isCancelling ? "Cancelling..." : "Cancel"}</span>
                   </button>
                 )}
-                {(isCancelled || isFailed || isPartialDone) && onResumeBenchmark && progressSnapshot.benchmark_id && (
+                {(isFailed || isPartialDone) && onResumeBenchmark && progressSnapshot.benchmark_id && (
                   <button
                     type="button"
                     onClick={() => void onResumeBenchmark(progressSnapshot.benchmark_id)}
@@ -669,7 +739,7 @@ export function TelemetryView({
             <div className="h-2 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
               <div
                 className={`h-full rounded-full transition-[width] duration-300 ${
-                  isCancelled
+                  isPaused || isCancelled
                     ? "bg-amber-400"
                     : isFailed
                     ? "bg-red-500"
@@ -684,17 +754,29 @@ export function TelemetryView({
             {strategyEntries.length > 0 && (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-0.5">
                 {strategyEntries.map(([strategy, sp]) => {
-                  const st = sp.status || (sp.running > 0 ? "running" : sp.completed + sp.failed + (sp.cancelled || 0) >= sp.total ? "completed" : "queued");
+                  const st =
+                    sp.status ||
+                    (sp.running > 0
+                      ? "running"
+                      : sp.completed >= sp.total
+                      ? "completed"
+                      : "queued");
                   const doneCount = sp.completed;
                   const pct =
-                    typeof sp.progress_percentage === "number"
-                      ? sp.progress_percentage
-                      : sp.total > 0
-                      ? Math.round(((sp.completed + sp.failed + (sp.cancelled || 0)) / sp.total) * 100)
+                    sp.total > 0
+                      ? Math.min(100, Math.round((sp.completed / sp.total) * 1000) / 10)
                       : 0;
                   const stLabel =
                     st === "running"
                       ? "Running"
+                      : st === "pausing"
+                      ? "Pausing"
+                      : st === "paused"
+                      ? "Paused"
+                      : st === "resuming"
+                      ? "Resuming"
+                      : st === "cancelling"
+                      ? "Cancelling"
                       : st === "completed"
                       ? "Completed"
                       : st === "failed"
@@ -718,7 +800,7 @@ export function TelemetryView({
                       <div className="mt-1.5 h-1 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
                         <div
                           className={`h-full rounded-full transition-[width] duration-300 ${
-                            st === "cancelled"
+                            st === "paused" || st === "cancelled"
                               ? "bg-amber-400"
                               : st === "failed"
                               ? "bg-red-500"
@@ -735,6 +817,11 @@ export function TelemetryView({
               </div>
             )}
 
+            {isPaused && (
+              <p className="text-[11px] text-muted m-0">
+                Evaluation paused at checkpoint — {completedCases} completed cases saved. Resume continues from remaining pending cases; active execution timer is frozen.
+              </p>
+            )}
             {isCancelled && (
               <p className="text-[11px] text-muted m-0">
                 Incomplete evaluation — {completedCases} completed results preserved cleanly; unfinished cases marked cancelled.
@@ -762,11 +849,11 @@ export function TelemetryView({
         );
       })()}
 
-      {recoveryRun && !benchmarkLoading && (
+      {recoveryRun && !benchmarkLoading && benchmarkProgress?.benchmark_id !== recoveryRun.id && (
         <div role="status" className="px-3.5 py-2.5 rounded-lg border border-amber-500/25 bg-amber-500/[0.04] text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between gap-3">
           <span>{recoveryRun.error || `Benchmark ${recoveryRun.status.replaceAll("_", " ")}. Completed cases and failures are saved.`}</span>
           {onResumeBenchmark && recoveryRun.id && (
-            <button type="button" onClick={() => void onResumeBenchmark(recoveryRun.id)} disabled={benchmarkLoading} className="shrink-0 underline underline-offset-2 disabled:opacity-50">Resume failed cases</button>
+            <button type="button" onClick={() => void onResumeBenchmark(recoveryRun.id)} disabled={benchmarkLoading} className="shrink-0 underline underline-offset-2 disabled:opacity-50">{recoveryRun.status === "paused" ? "Resume benchmark" : "Resume failed cases"}</button>
           )}
         </div>
       )}
@@ -1451,8 +1538,8 @@ export function TelemetryView({
                     </td>
                     <td className="py-2.5 px-4 text-right text-muted tabular-nums">
                       <div>{new Date(r.created_at).toLocaleString()}</div>
-                      {onResumeBenchmark && ["failed", "partially_completed", "cancelled"].includes(r.status) && (
-                        <button type="button" onClick={() => void onResumeBenchmark(r.id)} disabled={benchmarkLoading} className="mt-1 text-[11px] text-ink/80 hover:text-ink underline underline-offset-2 disabled:opacity-50">Resume failed cases</button>
+                      {onResumeBenchmark && ["paused", "failed", "partially_completed"].includes(r.status) && (
+                        <button type="button" onClick={() => void onResumeBenchmark(r.id)} disabled={benchmarkLoading} className="mt-1 text-[11px] text-ink/80 hover:text-ink underline underline-offset-2 disabled:opacity-50">{r.status === "paused" ? "Resume benchmark" : "Resume failed cases"}</button>
                       )}
                     </td>
                   </tr>
@@ -1471,8 +1558,8 @@ export function TelemetryView({
                   <span className="min-w-0 truncate">{r.recommended_strategy ? `Recommended · ${r.recommended_strategy}` : "No recommendation"}</span>
                   <span className="shrink-0 tabular-nums">{new Date(r.created_at).toLocaleDateString()}</span>
                 </div>
-                {onResumeBenchmark && ["failed", "partially_completed", "cancelled"].includes(r.status) && (
-                  <button type="button" onClick={() => void onResumeBenchmark(r.id)} disabled={benchmarkLoading} className="mt-2 min-h-9 text-[11px] text-ink/80 underline underline-offset-2 disabled:opacity-50">Resume failed cases</button>
+                {onResumeBenchmark && ["paused", "failed", "partially_completed"].includes(r.status) && (
+                  <button type="button" onClick={() => void onResumeBenchmark(r.id)} disabled={benchmarkLoading} className="mt-2 min-h-9 text-[11px] text-ink/80 underline underline-offset-2 disabled:opacity-50">{r.status === "paused" ? "Resume benchmark" : "Resume failed cases"}</button>
                 )}
               </article>
             ))}

@@ -495,8 +495,12 @@ class EvaluationRunRecord(Base):
             "uq_evaluation_run_active_owner",
             "owner_id",
             unique=True,
-            postgresql_where=text("status IN ('queued', 'running', 'cancellation_requested')"),
-            sqlite_where=text("status IN ('queued', 'running', 'cancellation_requested')"),
+            postgresql_where=text(
+                "status IN ('queued', 'running', 'pausing', 'resuming', 'cancelling', 'cancellation_requested')"
+            ),
+            sqlite_where=text(
+                "status IN ('queued', 'running', 'pausing', 'resuming', 'cancelling', 'cancellation_requested')"
+            ),
         ),
     )
 
@@ -523,6 +527,11 @@ class EvaluationRunRecord(Base):
     worker_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
     heartbeat_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    paused_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    resumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    active_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    accumulated_active_ms: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    accumulated_paused_ms: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     cancel_requested_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     cancelled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
