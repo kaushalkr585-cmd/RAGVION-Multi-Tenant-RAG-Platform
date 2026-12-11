@@ -124,6 +124,27 @@ def _user_has_documents(
         return q.with_entities(DocumentRecord.id).first() is not None
 
 
+def _list_checked_filenames(
+    owner_id: str,
+    workspace_id: str,
+    document_id: Optional[str],
+    limit: int = 8,
+) -> List[str]:
+    """Return active uploaded filenames checked during retrieval."""
+    with SessionLocal() as bg_db:
+        q = bg_db.query(DocumentRecord.filename).filter(
+            DocumentRecord.owner_id == owner_id,
+            DocumentRecord.is_deleted.is_(False),
+            DocumentRecord.status == "completed",
+        )
+        if document_id:
+            q = q.filter(DocumentRecord.id == document_id)
+        elif workspace_id:
+            q = q.filter(DocumentRecord.workspace_id == workspace_id)
+        rows = q.limit(limit).all()
+        return [r[0] for r in rows if r and r[0]]
+
+
 def _diagnose_empty_retrieval(
     owner_id: str,
     workspace_id: str,
@@ -1243,6 +1264,7 @@ async def chat_stream(
                     input_safe=True,
                     unsupported_question=False,
                     is_grounded=True,
+                    response_mode="GENERAL_KNOWLEDGE",
                     hallucination_risk="low",
                     grounding_score=1.0,
                     warnings=["mode:general_chat"],
@@ -1516,7 +1538,7 @@ async def chat_stream(
                         yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
                     gap_answer = "".join(gap_parts)
                     workflow.memory.add_turn(conv_id, sanitized_query, gap_answer)
-                    workflow.memory.set_last_mode(conv_id, "general_chat")
+                    workflow.memory.set_last_mode(conv_id, "rag")
                 else:
                     gap_answer = UNSUPPORTED_REFUSAL_MESSAGE
                     yield f"event: token\ndata: {json.dumps({'delta': gap_answer})}\n\n"
@@ -1525,12 +1547,13 @@ async def chat_stream(
                     input_safe=True,
                     unsupported_question=True,
                     is_grounded=False,
+                    response_mode="INSUFFICIENT_EVIDENCE",
                     hallucination_risk="low",
                     warnings=[gap_reason],
                     tenant_user_id=active_user_id,
                 )
                 dur = (time.perf_counter() - start_time) * 1000.0
-                gap_mode = "general_chat" if llm.is_live else "rag"
+                gap_mode = "rag"
                 source_types = resolve_source_types(
                     conversation_mode=gap_mode,
                     answer=gap_answer,
@@ -1596,8 +1619,11 @@ async def chat_stream(
                     active_user_id, conv_ws_id, request.document_id
                 )
                 if diag_code == "no_matching_passages" and llm.is_live:
+                    checked_files = _list_checked_filenames(
+                        active_user_id, conv_ws_id, request.document_id
+                    )
                     async for sse_evt in _finish_conversational_gap(
-                        "no_matching_passages"
+                        "no_matching_passages", avail_files=checked_files or None
                     ):
                         yield sse_evt
                     return
@@ -1823,24 +1849,28 @@ async def chat_stream(
                 f"9.grounding_validated:risk={output_val.hallucination_risk}:score={output_val.grounding_score}"
             )
 
-            is_refusal = (
-                not output_val.is_grounded
+            is_honest_insufficiency = (
+                (not output_val.is_grounded and output_val.hallucination_risk == "low")
                 or "do not have enough relevant information" in complete_answer.lower()
                 or UNSUPPORTED_REFUSAL_MESSAGE.lower() in complete_answer.lower()
+            )
+            response_mode = (
+                "INSUFFICIENT_EVIDENCE" if is_honest_insufficiency else "DOCUMENT_GROUNDED"
             )
 
             guardrail_report = GuardrailReport(
                 input_safe=True,
-                unsupported_question=is_refusal,
-                is_grounded=output_val.is_grounded and not is_refusal,
+                unsupported_question=is_honest_insufficiency,
+                is_grounded=output_val.is_grounded and not is_honest_insufficiency,
+                response_mode=response_mode,
                 hallucination_risk=output_val.hallucination_risk,
-                grounding_score=output_val.grounding_score if not is_refusal else 0.0,
+                grounding_score=output_val.grounding_score if not is_honest_insufficiency else 1.0,
                 warnings=output_val.warnings,
                 tenant_user_id=active_user_id,
             )
 
             follow_ups: List[str] = []
-            if is_refusal:
+            if is_honest_insufficiency:
                 if rag_followup_task and not rag_followup_task.done():
                     rag_followup_task.cancel()
             elif rag_followup_task is not None:

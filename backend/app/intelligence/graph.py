@@ -64,6 +64,7 @@ class RAGGraphState(TypedDict):
 
     # Retrieved & Gated Context
     retrieved_chunks: List[RetrievedChunk]
+    candidate_filenames: List[str]
     unsupported_question: bool
     unsupported_reason: Optional[str]
 
@@ -330,12 +331,14 @@ class RAGWorkflowOrchestrator:
                 query=generation_query, history=response_history
             )
 
-        follow_ups = await self.memory.suggest_follow_ups(
-            query=query,
-            answer=answer,
-            context_chunks=[],
-            llm_client=generation_llm,
-        )
+        follow_ups: List[str] = []
+        if not state.get("skip_follow_up_generation", False):
+            follow_ups = await self.memory.suggest_follow_ups(
+                query=query,
+                answer=answer,
+                context_chunks=[],
+                llm_client=generation_llm,
+            )
 
         self.memory.add_turn(
             conversation_id=conv_id, user_message=query, assistant_message=answer
@@ -346,6 +349,7 @@ class RAGWorkflowOrchestrator:
             input_safe=state.get("input_safe", True),
             unsupported_question=False,
             is_grounded=True,
+            response_mode="GENERAL_KNOWLEDGE",
             hallucination_risk="low",
             grounding_score=1.0,
             violations=state.get("violations", []),
@@ -550,16 +554,20 @@ class RAGWorkflowOrchestrator:
                 score_threshold=state.get("score_threshold"),
             )
 
+        candidate_filenames = list(
+            dict.fromkeys(c.filename for c in chunks if getattr(c, "filename", None))
+        )
         trace.append(f"relevance_gate:{'supported' if is_supported else 'unsupported'}")
         return {
             "retrieved_chunks": surviving,
+            "candidate_filenames": candidate_filenames,
             "unsupported_question": not is_supported,
             "unsupported_reason": reason,
             "execution_trace": trace,
         }
 
     async def _node_unsupported_refusal(self, state: RAGGraphState) -> Dict[str, Any]:
-        """Handle unsupported document queries conversationally in live mode or strictly in offline testing."""
+        """Handle unsupported document queries with explicit insufficient-evidence reporting."""
         query = state.get("sanitized_query") or state["query"]
         conv_id = state.get("conversation_id", "default")
         tid = state.get("trace_id")
@@ -576,6 +584,7 @@ class RAGWorkflowOrchestrator:
         generation_query = build_selected_context_query(
             query, state.get("selected_context")
         )
+        candidate_filenames = state.get("candidate_filenames") or []
         if generation_llm.is_live:
             if state.get("has_user_documents", False):
                 if tid:
@@ -583,14 +592,17 @@ class RAGWorkflowOrchestrator:
                         answer = await generation_llm.generate_conversational_gap(
                             query=generation_query,
                             history=response_history,
+                            available_filenames=candidate_filenames or None,
                         )
                 else:
                     answer = await generation_llm.generate_conversational_gap(
                         query=generation_query,
                         history=response_history,
+                        available_filenames=candidate_filenames or None,
                     )
                 self.memory.add_turn(conv_id, query, answer)
-                self.memory.set_last_mode(conv_id, "general_chat")
+                # Preserve RAG mode so subsequent document follow-ups continue querying documents
+                self.memory.set_last_mode(conv_id, "rag")
             else:
                 answer = (
                     "It looks like there aren't any documents uploaded in this workspace yet. "
@@ -603,6 +615,7 @@ class RAGWorkflowOrchestrator:
             input_safe=True,
             unsupported_question=True,
             is_grounded=False,
+            response_mode="INSUFFICIENT_EVIDENCE",
             hallucination_risk="low",
             grounding_score=1.0,
             violations=[],
@@ -611,9 +624,7 @@ class RAGWorkflowOrchestrator:
         )
         return {
             "answer": answer,
-            "conversation_mode": "general_chat"
-            if generation_llm.is_live and state.get("has_user_documents", False)
-            else "rag",
+            "conversation_mode": "rag",
             "uses_conversation_context": state.get("uses_conversation_context", False),
             "citations": [],
             "guardrail_report": report,
@@ -696,10 +707,14 @@ class RAGWorkflowOrchestrator:
 
         trace.append(f"output_guard:risk={output_val.hallucination_risk}")
 
+        is_insufficient = (
+            not output_val.is_grounded and output_val.hallucination_risk == "low"
+        )
         report = GuardrailReport(
             input_safe=state.get("input_safe", True),
-            unsupported_question=False,
+            unsupported_question=is_insufficient,
             is_grounded=output_val.is_grounded,
+            response_mode="INSUFFICIENT_EVIDENCE" if is_insufficient else "DOCUMENT_GROUNDED",
             hallucination_risk=output_val.hallucination_risk,
             grounding_score=output_val.grounding_score,
             violations=state.get("violations", []),
@@ -720,6 +735,7 @@ class RAGWorkflowOrchestrator:
             input_state["history"] = self.memory.get_history(conv_id)
 
         input_state.setdefault("execution_trace", [])
+        input_state.setdefault("candidate_filenames", [])
         input_state.setdefault("user_id", "default")
         input_state.setdefault("enable_guardrails", True)
         input_state.setdefault("has_user_documents", False)

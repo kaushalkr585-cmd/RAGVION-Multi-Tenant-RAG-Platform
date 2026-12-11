@@ -8,6 +8,11 @@ from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
+ResponseModeType = Literal[
+    "DOCUMENT_GROUNDED", "GENERAL_KNOWLEDGE", "INSUFFICIENT_EVIDENCE"
+]
+
+
 class CitationItem(BaseModel):
     """Structured clickable citation bound to a retrieved source passage."""
 
@@ -48,6 +53,15 @@ class OutputValidationResult(BaseModel):
     invalid_citation_indices: List[int] = Field(
         default_factory=list, description="Phantom citation indices cited by LLM that do not exist"
     )
+    page_mismatch_indices: List[int] = Field(
+        default_factory=list, description="Citation indices whose stated page number disagreed with retrieved metadata"
+    )
+    claim_attribution_warnings: List[str] = Field(
+        default_factory=list, description="Warnings when cited sentences lack support in the target chunk"
+    )
+    unverified_numbers: List[str] = Field(
+        default_factory=list, description="Numbers present in document claims that were absent from retrieved passages"
+    )
     warnings: List[str] = Field(default_factory=list, description="Non-fatal output quality or safety warnings")
     leakage_detected: bool = Field(default=False, description="True if internal system instructions leaked")
 
@@ -58,6 +72,7 @@ class GuardrailReport(BaseModel):
     input_safe: bool = Field(default=True)
     unsupported_question: bool = Field(default=False)
     is_grounded: bool = Field(default=True)
+    response_mode: ResponseModeType = Field(default="DOCUMENT_GROUNDED")
     hallucination_risk: Literal["low", "medium", "high"] = Field(default="low")
     grounding_score: float = Field(default=1.0, ge=0.0, le=1.0)
     violations: List[str] = Field(default_factory=list)

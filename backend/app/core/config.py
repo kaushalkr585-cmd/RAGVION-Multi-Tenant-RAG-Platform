@@ -122,6 +122,10 @@ class Settings(BaseSettings):
     EVALUATION_RETRY_LIMIT: int = Field(default=2, ge=0, le=8)
     EVALUATION_MAX_CONCURRENCY: int = Field(default=2, ge=1, le=16)
     EVALUATION_WORKER_COUNT: int = Field(default=1, ge=1, le=16)
+    EVALUATION_EMBEDDED_WORKER: bool = Field(
+        default=True,
+        description="Run lightweight in-process evaluation worker during API lifespan when not in testing mode.",
+    )
     EVALUATION_QUEUE_POLL_SECONDS: float = Field(default=2.0, ge=0.2, le=60.0)
     EVALUATION_WORKER_LEASE_SECONDS: int = Field(default=90, ge=30, le=3600)
     EVALUATION_CASE_TIMEOUT_SECONDS: float = Field(default=180.0, ge=10.0, le=3600.0)
@@ -230,7 +234,7 @@ class Settings(BaseSettings):
         description="Minimum BM25 score required to consider lexical retrieval grounded.",
     )
     MIN_RRF_RELEVANCE_SCORE: float = Field(
-        default=0.005,
+        default=0.015,
         ge=0.0,
         description="Minimum RRF score required to consider hybrid retrieval grounded.",
     )

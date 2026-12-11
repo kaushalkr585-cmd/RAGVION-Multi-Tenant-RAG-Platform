@@ -42,17 +42,27 @@ def reciprocal_rank_fusion(
             f"Weights count ({len(weights)}) must match ranked lists count ({len(ranked_lists)})."
         )
 
-    # Accumulate RRF score per chunk_id and store best chunk metadata representation
+    # Accumulate RRF score per chunk_id and store best chunk metadata + dense score
     scores: Dict[str, float] = {}
     chunk_store: Dict[str, RetrievedChunk] = {}
+    dense_scores: Dict[str, float] = {}
 
     for system_idx, candidate_list in enumerate(ranked_lists):
         weight = weights[system_idx]
         for rank_0, chunk in enumerate(candidate_list):
             rank_1 = rank_0 + 1  # 1-based rank
             rrf_contribution = weight / (k + rank_1)
-            
+
             scores[chunk.chunk_id] = scores.get(chunk.chunk_id, 0.0) + rrf_contribution
+
+            if chunk.dense_score is not None:
+                prev_dense = dense_scores.get(chunk.chunk_id)
+                if prev_dense is None or chunk.dense_score > prev_dense:
+                    dense_scores[chunk.chunk_id] = chunk.dense_score
+            elif chunk.retrieval_method == "dense":
+                prev_dense = dense_scores.get(chunk.chunk_id)
+                if prev_dense is None or chunk.score > prev_dense:
+                    dense_scores[chunk.chunk_id] = chunk.score
 
             # Keep candidate reference (prefer earlier / higher scoring metadata)
             if chunk.chunk_id not in chunk_store:
@@ -69,6 +79,7 @@ def reciprocal_rank_fusion(
             document_id=original.document_id,
             text=original.text,
             score=round(fused_score, 6),
+            dense_score=dense_scores.get(chunk_id),
             filename=original.filename,
             page_number=original.page_number,
             chunk_index=original.chunk_index,

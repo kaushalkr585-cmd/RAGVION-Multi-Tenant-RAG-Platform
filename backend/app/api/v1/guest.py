@@ -702,11 +702,14 @@ async def guest_chat_stream(
                 trace_steps.append("generation:general_chat")
                 t_gen0 = time.perf_counter()
                 gen_parts: List[str] = []
+                guest_history = (
+                    request.history if route_decision.uses_conversation_context else []
+                )
                 async for tok in llm.generate_general_stream(
                     query=build_selected_context_query(
                         sanitized_query, request.selected_context
                     ),
-                    history=request.history,
+                    history=guest_history,
                 ):
                     if await http_request.is_disconnected():
                         return
@@ -728,6 +731,7 @@ async def guest_chat_stream(
                     input_safe=True,
                     unsupported_question=False,
                     is_grounded=True,
+                    response_mode="GENERAL_KNOWLEDGE",
                     hallucination_risk="low",
                     grounding_score=1.0,
                     warnings=["mode:general_chat"],
@@ -750,9 +754,12 @@ async def guest_chat_stream(
             yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Analyzing query context...', 'request_id': request_id})}\n\n"
             t_qt0 = time.perf_counter()
             transformed_query = sanitized_query
+            guest_history = (
+                request.history if route_decision.uses_conversation_context else []
+            )
             if request.query_mode == "rewrite":
                 transformed_query = await transformer.rewrite_query(
-                    sanitized_query, request.history
+                    sanitized_query, guest_history
                 )
             qt_ms = (time.perf_counter() - t_qt0) * 1000.0
             trace_steps.append(f"query:{request.query_mode}")
@@ -842,13 +849,13 @@ async def guest_chat_stream(
                     trace_steps.append(f"conversational_gap:{gap_reason}")
                     async for tok in llm.generate_conversational_gap_stream(
                         query=sanitized_query,
-                        history=request.history,
+                        history=guest_history,
                         available_filenames=avail_files,
                     ):
                         if await http_request.is_disconnected():
                             return
                         yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
-                    _GUEST_LAST_MODE[gid] = "general_chat"
+                    _GUEST_LAST_MODE[gid] = "rag"
                 else:
                     yield f"event: token\ndata: {json.dumps({'delta': UNSUPPORTED_REFUSAL_MESSAGE})}\n\n"
 
@@ -856,6 +863,7 @@ async def guest_chat_stream(
                     input_safe=True,
                     unsupported_question=True,
                     is_grounded=False,
+                    response_mode="INSUFFICIENT_EVIDENCE",
                     hallucination_risk="low",
                     warnings=[gap_reason],
                     tenant_user_id="guest",
@@ -884,16 +892,23 @@ async def guest_chat_stream(
                     is_unsupported = False
                 elif request.document_id and is_doc_indexed:
                     if llm.is_live:
+                        meta_entry = (_GUEST_DOC_META.get(gid) or {}).get(request.document_id) or {}
+                        avail = [meta_entry["filename"]] if meta_entry.get("filename") else None
                         async for sse_evt in _finish_guest_conversational_gap(
-                            "no_matching_vectors"
+                            "no_matching_vectors", avail_files=avail
                         ):
                             yield sse_evt
                         return
                     doc_hint = UNSUPPORTED_REFUSAL_MESSAGE
                     is_unsupported = True
                 elif has_guest_docs and llm.is_live:
+                    avail = [
+                        m["filename"]
+                        for m in (_GUEST_DOC_META.get(gid) or {}).values()
+                        if isinstance(m, dict) and m.get("filename")
+                    ]
                     async for sse_evt in _finish_guest_conversational_gap(
-                        "no_matching_vectors"
+                        "no_matching_vectors", avail_files=avail or None
                     ):
                         yield sse_evt
                     return
@@ -991,7 +1006,7 @@ async def guest_chat_stream(
                     sanitized_query, request.selected_context
                 ),
                 context_chunks=retrieved_chunks,
-                history=request.history,
+                history=guest_history,
             ):
                 if await http_request.is_disconnected():
                     return
@@ -1010,18 +1025,22 @@ async def guest_chat_stream(
                 f"9.grounding_validated:risk={out_val.hallucination_risk}:score={out_val.grounding_score}"
             )
 
-            is_refusal = (
-                not out_val.is_grounded
+            is_honest_insufficiency = (
+                (not out_val.is_grounded and out_val.hallucination_risk == "low")
                 or "do not have enough relevant information" in complete.lower()
                 or UNSUPPORTED_REFUSAL_MESSAGE.lower() in complete.lower()
+            )
+            response_mode = (
+                "INSUFFICIENT_EVIDENCE" if is_honest_insufficiency else "DOCUMENT_GROUNDED"
             )
 
             guard_report = GuardrailReport(
                 input_safe=True,
-                unsupported_question=is_refusal,
-                is_grounded=out_val.is_grounded and not is_refusal,
+                unsupported_question=is_honest_insufficiency,
+                is_grounded=out_val.is_grounded and not is_honest_insufficiency,
+                response_mode=response_mode,
                 hallucination_risk=out_val.hallucination_risk,
-                grounding_score=out_val.grounding_score if not is_refusal else 0.0,
+                grounding_score=out_val.grounding_score if not is_honest_insufficiency else 1.0,
                 warnings=out_val.warnings,
                 tenant_user_id="guest",
             )

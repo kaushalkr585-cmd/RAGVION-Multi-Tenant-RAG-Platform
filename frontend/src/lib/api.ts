@@ -1043,45 +1043,234 @@ export async function fetchEvaluationHistoryStats(): Promise<EvaluationHistorySt
   return parseJsonOrThrow(res, "Failed to load evaluation history stats");
 }
 
-export async function fetchEvaluationRun(runId: string): Promise<BenchmarkRunResponse> {
-  const res = await apiFetch(`/evaluation/runs/${encodeURIComponent(runId)}`);
+export async function fetchEvaluationRun(
+  runId: string,
+  options?: { signal?: AbortSignal }
+): Promise<BenchmarkRunResponse> {
+  const res = await apiFetch(`/evaluation/runs/${encodeURIComponent(runId)}`, {
+    signal: options?.signal,
+  });
   return parseJsonOrThrow(res, "Failed to load evaluation run");
 }
 
-export async function cancelEvaluationRun(runId: string): Promise<BenchmarkRunResponse> {
-  const res = await apiFetch(`/evaluation/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+export async function cancelEvaluationRun(
+  runId: string,
+  workspaceId?: string
+): Promise<BenchmarkRunResponse> {
+  const qs = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : "";
+  const res = await apiFetch(`/evaluation/runs/${encodeURIComponent(runId)}/cancel${qs}`, {
+    method: "POST",
+  });
   return parseJsonOrThrow(res, "Failed to cancel evaluation run");
 }
 
 export async function resumeEvaluationRun(
   runId: string,
-  onProgress?: (run: BenchmarkRunResponse) => void
+  onProgress?: (run: BenchmarkRunResponse) => void,
+  options?: { signal?: AbortSignal }
 ): Promise<BenchmarkRunResponse> {
-  const res = await apiFetch(`/evaluation/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" });
+  const res = await apiFetch(
+    `/evaluation/runs/${encodeURIComponent(runId)}/resume`,
+    { method: "POST", signal: options?.signal }
+  );
   const queued: BenchmarkRunResponse = await parseJsonOrThrow(res, "Failed to resume evaluation run");
   onProgress?.(queued);
-  return watchEvaluationRun(runId, onProgress);
+  return watchEvaluationRun(runId, onProgress, options);
+}
+
+const TERMINAL_EVAL_STATUSES = new Set([
+  "completed",
+  "partially_completed",
+  "failed",
+  "cancelled",
+]);
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => window.setTimeout(resolve, ms));
+  }
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      reject(new DOMException("The operation was aborted.", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function streamEvaluationRunSSE(
+  runId: string,
+  onProgress?: (run: BenchmarkRunResponse) => void,
+  signal?: AbortSignal
+): Promise<BenchmarkRunResponse | null> {
+  const res = await apiFetch(
+    `/evaluation/runs/${encodeURIComponent(runId)}/stream`,
+    {
+      headers: { Accept: "text/event-stream" },
+      signal,
+    },
+    true,
+    0
+  );
+  if (!res.ok || !res.body) {
+    return null;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let currentEvent = "message";
+  let dataLines: string[] = [];
+  let terminalReached = false;
+
+  const flushEvent = () => {
+    if (dataLines.length === 0) {
+      currentEvent = "message";
+      return;
+    }
+    const raw = dataLines.join("\n").trim();
+    dataLines = [];
+    const evtType = currentEvent;
+    currentEvent = "message";
+    if (!raw) return;
+
+    try {
+      const payload = JSON.parse(raw) as Partial<BenchmarkRunResponse>;
+      const merged: BenchmarkRunResponse = {
+        benchmark_id: payload.benchmark_id || runId,
+        timestamp: payload.started_at || payload.last_updated || new Date().toISOString(),
+        total_test_samples: payload.total_test_samples ?? 0,
+        strategy_summaries: payload.strategy_summaries || [],
+        recommended_strategy: payload.recommended_strategy || "",
+        summary_markdown_table: payload.summary_markdown_table || "",
+        status: payload.status,
+        is_partial: payload.is_partial,
+        started_at: payload.started_at,
+        cancel_requested_at: payload.cancel_requested_at,
+        cancelled_at: payload.cancelled_at,
+        completed_at: payload.completed_at,
+        last_updated: payload.last_updated,
+        failed_cases: payload.failed_cases || [],
+        progress: payload.progress || {},
+        error_details: payload.error_details,
+      };
+      onProgress?.(merged);
+      if (
+        evtType === "complete" ||
+        evtType === "cancelled" ||
+        evtType === "failed" ||
+        (merged.status && TERMINAL_EVAL_STATUSES.has(merged.status))
+      ) {
+        terminalReached = true;
+      }
+    } catch {
+      // Ignore malformed SSE tick
+    }
+  };
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      const { done, value } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const rawLine of lines) {
+        const line = rawLine.replace(/\r$/, "");
+        if (!line) {
+          flushEvent();
+          if (terminalReached) {
+            return await fetchEvaluationRun(runId, { signal });
+          }
+          continue;
+        }
+        if (line.startsWith(":")) continue;
+        if (line.startsWith("event:")) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+    }
+    if (buffer.trim()) {
+      for (const line of buffer.split("\n")) {
+        const clean = line.replace(/\r$/, "");
+        if (clean.startsWith("data:")) dataLines.push(clean.slice(5).trimStart());
+        else if (clean.startsWith("event:")) currentEvent = clean.slice(6).trim();
+      }
+    }
+    flushEvent();
+    if (terminalReached) {
+      return await fetchEvaluationRun(runId, { signal });
+    }
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 export async function watchEvaluationRun(
   runId: string,
-  onProgress?: (run: BenchmarkRunResponse) => void
+  onProgress?: (run: BenchmarkRunResponse) => void,
+  options?: { signal?: AbortSignal }
 ): Promise<BenchmarkRunResponse> {
-  const terminal = new Set(["completed", "partially_completed", "failed", "cancelled"]);
   let consecutiveFailures = 0;
+  let sseAttempted = false;
+
   while (true) {
+    if (options?.signal?.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
+
+    if (!sseAttempted) {
+      sseAttempted = true;
+      try {
+        const sseResult = await streamEvaluationRunSSE(runId, onProgress, options?.signal);
+        if (sseResult) {
+          onProgress?.(sseResult);
+          return sseResult;
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          throw err;
+        }
+        // Cleanly fall back to bounded polling if SSE stream ends or fails
+      }
+    }
+
     try {
-      const run = await fetchEvaluationRun(runId);
+      const run = await fetchEvaluationRun(runId, { signal: options?.signal });
       consecutiveFailures = 0;
       onProgress?.(run);
-      if (run.status && terminal.has(run.status)) return run;
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 1800));
+      if (run.status && TERMINAL_EVAL_STATUSES.has(run.status)) return run;
+      await abortableDelay(1500, options?.signal);
     } catch (error) {
-      const retryable = !(error instanceof ApiError) || error.status === 408 || error.status === 429 || error.status >= 500;
+      if (error instanceof DOMException && error.name === "AbortError") {
+        throw error;
+      }
+      const retryable =
+        !(error instanceof ApiError) ||
+        error.status === 408 ||
+        error.status === 429 ||
+        error.status >= 500;
       if (!retryable) throw error;
       consecutiveFailures += 1;
-      const delay = Math.min(10000, 1800 * 2 ** Math.min(consecutiveFailures, 3));
-      await new Promise<void>((resolve) => window.setTimeout(resolve, delay));
+      const delay = Math.min(10000, 1500 * 2 ** Math.min(consecutiveFailures, 3));
+      await abortableDelay(delay, options?.signal);
     }
   }
 }
@@ -1089,7 +1278,8 @@ export async function watchEvaluationRun(
 export async function runEvaluationBenchmark(
   datasetId?: string,
   workspaceId?: string,
-  onProgress?: (run: BenchmarkRunResponse) => void
+  onProgress?: (run: BenchmarkRunResponse) => void,
+  options?: { signal?: AbortSignal }
 ): Promise<BenchmarkRunResponse> {
   const params = new URLSearchParams();
   if (datasetId) params.set("dataset_id", datasetId);
@@ -1098,6 +1288,7 @@ export async function runEvaluationBenchmark(
   const res = await apiFetch(`/evaluation/benchmark${qs}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    signal: options?.signal,
     body: JSON.stringify({
       strategies: ["dense", "bm25", "hybrid", "hybrid_rerank"],
       top_k: 3,
@@ -1105,7 +1296,7 @@ export async function runEvaluationBenchmark(
   });
   const queued: BenchmarkRunResponse = await parseJsonOrThrow(res, "Evaluation benchmark failed");
   onProgress?.(queued);
-  return watchEvaluationRun(queued.benchmark_id, onProgress);
+  return watchEvaluationRun(queued.benchmark_id, onProgress, options);
 }
 
 export async function fetchExperimentReport(experimentId = "rag_retrieval_v1"): Promise<ExperimentReport> {

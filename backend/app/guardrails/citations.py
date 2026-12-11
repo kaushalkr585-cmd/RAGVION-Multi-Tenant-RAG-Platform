@@ -5,20 +5,114 @@ to structured, frontend-clickable CitationItem objects with page numbers and quo
 """
 
 import re
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 from app.ingestion.cleaner import TextCleaner
 from app.schemas.chat import RetrievedChunk
 from app.schemas.guardrails import CitationItem
 
-# Matches [Source 1], [Source 2, Page 4], [1], or 【1】
+# Matches explicit [Source 1], [Source 1, Page 4], [Source 1, 2], [Source 1, Source 2], or small standalone [1] / 【1】
+SOURCE_BLOCK_PATTERN = re.compile(
+    r"[\[\【]([^\]\】]{1,64})[\]\】]",
+    flags=re.IGNORECASE,
+)
+EXPLICIT_SOURCE_ITEM_PATTERN = re.compile(
+    r"source\s*(\d+)(?:\s*(?:,|at|on)?\s*(?:page|p\.?)\s*(\d+))?",
+    flags=re.IGNORECASE,
+)
+# Keep backward-compatible regex export for callers inspecting single refs
 SOURCE_REF_PATTERN = re.compile(
     r"[\[\【](?:Source\s*)?(\d+)(?:\s*,\s*(?:Page|p\.?)\s*\d+)?[\]\】]",
     flags=re.IGNORECASE,
 )
 
 
+def _extract_refs_from_block(block: str, max_chunks: int) -> List[Tuple[int, Optional[int]]]:
+    """Parse one bracketed citation block into (1-based index, optional cited page) pairs."""
+    text = block.strip()
+    if not text:
+        return []
+
+    explicit_matches = EXPLICIT_SOURCE_ITEM_PATTERN.findall(text)
+    if explicit_matches:
+        pairs: List[Tuple[int, Optional[int]]] = []
+        for idx_str, page_str in explicit_matches:
+            pairs.append((int(idx_str), int(page_str) if page_str else None))
+        # Also parse trailing list indices in "[Source 1, 2, 3]" when no "Page" keyword follows
+        if not re.search(r"\b(?:page|p\.?)\b", text, flags=re.IGNORECASE):
+            extra_nums = [int(n) for n in re.findall(r"\b(\d+)\b", text)]
+            seen_idxs = {idx for idx, _ in pairs}
+            for num in extra_nums:
+                if num not in seen_idxs:
+                    pairs.append((num, None))
+                    seen_idxs.add(num)
+        return pairs
+
+    # Bare [1], [1, 2], 【1】 — guard against matching years [2024] or huge numbers unrelated to chunks
+    if re.fullmatch(r"\d+(?:\s*,\s*\d+)*", text):
+        nums = [int(n) for n in re.findall(r"\d+", text)]
+        ceiling = max(max_chunks, 25)
+        if all(1 <= n <= ceiling for n in nums):
+            return [(n, None) for n in nums]
+    return []
+
+
 class CitationExtractor:
     """Extracts and validates inline citations against retrieved context passages."""
+
+    @staticmethod
+    def extract_citations_detailed(
+        answer: str,
+        chunks: List[RetrievedChunk],
+        snippet_length: int = 180,
+    ) -> Tuple[List[CitationItem], List[int], List[int], List[int]]:
+        """Parse citation markers with page-number verification against retrieved chunk metadata."""
+        if not answer or not chunks:
+            return [], [], [], []
+
+        seen_valid: Dict[int, CitationItem] = {}
+        invalid_indices: List[int] = []
+        page_mismatches: List[int] = []
+
+        for block in SOURCE_BLOCK_PATTERN.findall(answer):
+            refs = _extract_refs_from_block(block, max_chunks=len(chunks))
+            for idx, cited_page in refs:
+                if 1 <= idx <= len(chunks):
+                    chunk = chunks[idx - 1]
+                    if (
+                        cited_page is not None
+                        and chunk.page_number is not None
+                        and cited_page != chunk.page_number
+                        and idx not in page_mismatches
+                    ):
+                        page_mismatches.append(idx)
+
+                    if idx not in seen_valid:
+                        snippet = TextCleaner.clean(chunk.text or "")
+                        if len(snippet) > snippet_length:
+                            cut = snippet[:snippet_length].rstrip()
+                            word_boundary = cut.rsplit(" ", 1)[0] if " " in cut else cut
+                            snippet = (
+                                (word_boundary if len(word_boundary) > snippet_length // 2 else cut).rstrip(".,;:- ")
+                                + "..."
+                            )
+
+                        seen_valid[idx] = CitationItem(
+                            citation_index=idx,
+                            chunk_id=chunk.chunk_id,
+                            document_id=chunk.document_id,
+                            filename=chunk.filename,
+                            page_number=chunk.page_number,
+                            quote_snippet=snippet,
+                            score=chunk.score,
+                            retrieval_method=chunk.retrieval_method,
+                        )
+                else:
+                    if idx not in invalid_indices:
+                        invalid_indices.append(idx)
+
+        valid_indices = sorted(seen_valid.keys())
+        citations = [seen_valid[i] for i in valid_indices]
+        return citations, valid_indices, sorted(invalid_indices), sorted(page_mismatches)
 
     @staticmethod
     def extract_citations(
@@ -26,55 +120,10 @@ class CitationExtractor:
         chunks: List[RetrievedChunk],
         snippet_length: int = 180,
     ) -> Tuple[List[CitationItem], List[int], List[int]]:
-        """Parse citation markers in answer and match against retrieved chunks.
-        
-        Args:
-            answer: Synthesized LLM text response.
-            chunks: Ordered list of RetrievedChunk objects supplied in prompt context.
-            snippet_length: Character length for clickable UI quote preview.
-            
-        Returns:
-            Tuple of:
-                - citations: Ordered list of verified clickable CitationItem objects.
-                - valid_indices: List of 1-based source numbers that exist in chunks.
-                - invalid_indices: List of phantom source numbers cited by LLM that do not exist.
-        """
-        if not answer or not chunks:
-            return [], [], []
-
-        raw_matches = SOURCE_REF_PATTERN.findall(answer)
-        seen_valid: Dict[int, CitationItem] = {}
-        invalid_indices: List[int] = []
-
-        for match in raw_matches:
-            try:
-                idx = int(match)
-            except ValueError:
-                continue
-
-            if 1 <= idx <= len(chunks):
-                if idx not in seen_valid:
-                    chunk = chunks[idx - 1]
-                    snippet = TextCleaner.clean(chunk.text or "")
-                    if len(snippet) > snippet_length:
-                        cut = snippet[:snippet_length].rstrip()
-                        word_boundary = cut.rsplit(" ", 1)[0] if " " in cut else cut
-                        snippet = (word_boundary if len(word_boundary) > snippet_length // 2 else cut).rstrip(".,;:- ") + "..."
-
-                    seen_valid[idx] = CitationItem(
-                        citation_index=idx,
-                        chunk_id=chunk.chunk_id,
-                        document_id=chunk.document_id,
-                        filename=chunk.filename,
-                        page_number=chunk.page_number,
-                        quote_snippet=snippet,
-                        score=chunk.score,
-                        retrieval_method=chunk.retrieval_method,
-                    )
-            else:
-                if idx not in invalid_indices:
-                    invalid_indices.append(idx)
-
-        valid_indices = sorted(seen_valid.keys())
-        citations = [seen_valid[i] for i in valid_indices]
-        return citations, valid_indices, sorted(invalid_indices)
+        """Parse citation markers in answer and match against retrieved chunks."""
+        citations, valid_indices, invalid_indices, _ = CitationExtractor.extract_citations_detailed(
+            answer=answer,
+            chunks=chunks,
+            snippet_length=snippet_length,
+        )
+        return citations, valid_indices, invalid_indices

@@ -216,8 +216,12 @@ class ConversationMemoryManager:
                 if overlap or answer_overlap:
                     relevance /= max(1, len(query_terms))
                 elif query_has_memory_cue:
-                    relevance = 0.1
+                    relevance = 0.05
                 score = relevance + recency * 0.1
+                if not overlap and not answer_overlap and score < 0.2:
+                    continue
+                if score < 0.25:
+                    continue
                 ranked.append(
                     (
                         score,
@@ -375,16 +379,22 @@ class ConversationMemoryManager:
             return []
 
         context_snippet = (
-            " ".join([c.text[:120] for c in context_chunks[:2]])
+            " ".join(
+                f"[{c.filename}] {c.text[:160]}"
+                for c in context_chunks[:3]
+            )
             if context_chunks
-            else "No document context; use only the user's question and the assistant's answer."
+            else "No document context is active. Base suggestions ONLY on general concepts from the user's question and assistant's answer; never invent or assume uploaded documents."
         )
         prompt = (
             "Given the user's question, the assistant's answer, and optional document context, "
-            f"suggest 2 or 3 short, distinct follow-up questions (maximum 12 words each). "
-            "Each question must directly continue the user's topic, add a useful next angle, "
-            "and avoid repeating something already answered. Never suggest uploading a file unless the user asked for document analysis.\n"
-            "Return ONLY the questions, one per line, without numbering or bullets.\n\n"
+            "suggest 2 or 3 short, distinct follow-up questions (maximum 12 words each). "
+            "Rules:\n"
+            "- Directly continue the user's actual question with a logical next angle.\n"
+            "- When document context is provided, anchor questions strictly in entities or topics present in that context.\n"
+            "- Never invent facts, company names, or assumptions not supported by the question/context.\n"
+            "- Never claim or imply documents contain facts that were just reported as missing.\n"
+            "- Return ONLY the questions, one per line, without numbering or bullets.\n\n"
             f"User Question: {query}\n"
             f"Answer Summary: {answer[:300]}\n"
             f"Context: {context_snippet}\n\n"

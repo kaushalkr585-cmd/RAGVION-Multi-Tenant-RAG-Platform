@@ -24,6 +24,7 @@ STOPWORDS = {
     "are", "was", "were", "have", "has", "had", "does", "did", "can", "could",
     "will", "would", "should", "about", "into", "explain", "describe", "tell",
     "give", "list", "between", "compare", "its", "their", "your",
+    "detail", "details", "please", "value", "values",
 }
 
 OVERVIEW_INTENT_PATTERN = re.compile(
@@ -84,8 +85,14 @@ class RelevanceGate:
             if chunk.dense_score is not None:
                 if overview_query:
                     return chunk.dense_score >= self.settings.MIN_DENSE_RELEVANCE_SCORE
-                return chunk.dense_score >= self.settings.MIN_DENSE_RELEVANCE_SCORE and chunk.score >= -11.5
-            return chunk.score >= (-11.5 if overview_query else -5.0)
+                return chunk.dense_score >= self.settings.MIN_DENSE_RELEVANCE_SCORE and chunk.score >= -6.5
+            return chunk.score >= (-11.5 if overview_query else -4.5)
+
+        if method == "rrf" and chunk.dense_score is not None and not overview_query:
+            return (
+                chunk.score >= self._threshold_for_method(method, None)
+                and chunk.dense_score >= self.settings.MIN_DENSE_RELEVANCE_SCORE
+            )
 
         return chunk.score >= self._threshold_for_method(method, None)
 
@@ -129,16 +136,18 @@ class RelevanceGate:
 
             if query_terms:
                 term_hits = sum(1 for term in query_terms if term in combined_text)
+                hit_ratio = term_hits / len(query_terms)
                 top = surviving[0]
                 effective_dense = (
                     top.dense_score
                     if top.dense_score is not None
                     else (top.score if top.retrieval_method == "dense" else 0.0)
                 )
-                weak_dense = effective_dense < 0.44
-                if term_hits == 0 and weak_dense:
+                weak_dense = effective_dense < 0.48
+                very_weak_coverage = len(query_terms) >= 3 and hit_ratio < 0.25 and effective_dense < 0.38
+                if (term_hits == 0 and weak_dense) or very_weak_coverage:
                     logger.info(
-                        f"Unsupported-question check triggered: 0 term hits, dense={effective_dense:.4f} for '{query[:60]}'"
+                        f"Unsupported-question check triggered: hits={term_hits}/{len(query_terms)}, dense={effective_dense:.4f} for '{query[:60]}'"
                     )
                     return (
                         [],

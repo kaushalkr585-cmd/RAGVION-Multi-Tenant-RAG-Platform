@@ -18,13 +18,17 @@ import json
 from functools import lru_cache
 import logging
 import re
-from typing import List, Optional, Protocol, Tuple
+from typing import List, Optional, Protocol, Sequence, Tuple
 import numpy as np
 
 from app.core.config import get_settings
 from app.embeddings.fastembed_bge import FastEmbedBGEProvider
 from app.generation.groq_client import GroqLLMClient
 from app.generation.nvidia_client import NvidiaNemotronClient
+from app.guardrails.citations import CitationExtractor
+from app.guardrails.output_guard import _strip_citations
+from app.guardrails.relevance import UNSUPPORTED_REFUSAL_MESSAGE
+from app.schemas.chat import RetrievedChunk
 from app.schemas.evaluation import MetricScore
 
 logger = logging.getLogger(__name__)
@@ -299,6 +303,172 @@ class RAGMetricsEvaluator:
             score=normalized_sim,
             reasoning=f"Neural embedding cosine similarity against ground truth: {normalized_sim:.3f}",
             passed=normalized_sim >= threshold,
+        )
+
+    def evaluate_citation_accuracy(
+        self,
+        answer: str,
+        retrieved_chunks: Sequence[RetrievedChunk],
+        response_mode: Optional[str] = None,
+        threshold: float = 0.7,
+    ) -> MetricScore:
+        """Verify inline citations map to valid retrieved passages with claim & page support."""
+        chunks_list = list(retrieved_chunks or [])
+        citations, valid, invalid, page_mismatches = CitationExtractor.extract_citations_detailed(
+            answer=answer,
+            chunks=chunks_list,
+        )
+
+        if response_mode in {"INSUFFICIENT_EVIDENCE", "GENERAL_KNOWLEDGE"}:
+            if invalid or valid:
+                return MetricScore(
+                    metric_name="citation_accuracy",
+                    score=0.0,
+                    reasoning=f"Non-document response emitted document citation(s): valid={valid}, invalid={invalid}.",
+                    passed=False,
+                )
+            return MetricScore(
+                metric_name="citation_accuracy",
+                score=1.0,
+                reasoning="No fabricated document citations emitted during abstention or general knowledge mode.",
+                passed=True,
+            )
+
+        if not chunks_list:
+            score = 0.0 if (valid or invalid) else 1.0
+            return MetricScore(
+                metric_name="citation_accuracy",
+                score=score,
+                reasoning="No retrieved chunks supplied for citation verification.",
+                passed=score >= threshold,
+            )
+
+        total_refs = len(valid) + len(invalid)
+        if total_refs == 0:
+            # Factual document-grounded answer without any citations fails attribution
+            return MetricScore(
+                metric_name="citation_accuracy",
+                score=0.0,
+                reasoning="Document-grounded answer provided no inline [Source N] citations.",
+                passed=False,
+            )
+
+        valid_ratio = len(valid) / total_refs
+        # Check sentence-level lexical support for each cited chunk
+        supported_citations = 0
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", answer) if s.strip()]
+        cited_sentences = 0
+        for sent in sentences:
+            _, s_valid, _, _ = CitationExtractor.extract_citations_detailed(sent, chunks_list)
+            if not s_valid:
+                continue
+            cited_sentences += 1
+            sent_tokens = self._tokenize(_strip_citations(sent, len(chunks_list)))
+            if not sent_tokens:
+                supported_citations += 1
+                continue
+            target_tokens = set().union(*(self._tokenize(chunks_list[idx - 1].text) for idx in s_valid))
+            overlap = len(sent_tokens & target_tokens) / max(1, len(sent_tokens))
+            if overlap >= 0.2:
+                supported_citations += 1
+
+        claim_support_ratio = (supported_citations / cited_sentences) if cited_sentences else 1.0
+        page_penalty = 0.15 * len(page_mismatches)
+        score = round(max(0.0, min(1.0, (0.5 * valid_ratio + 0.5 * claim_support_ratio) - page_penalty)), 3)
+        return MetricScore(
+            metric_name="citation_accuracy",
+            score=score,
+            reasoning=f"Valid={valid}, phantom={invalid}, page_mismatches={page_mismatches}, claim_support={claim_support_ratio:.2f}.",
+            passed=score >= threshold,
+        )
+
+    def evaluate_abstention_accuracy(
+        self,
+        answer: str,
+        response_mode: Optional[str] = None,
+        expect_abstention: bool = False,
+        threshold: float = 0.8,
+    ) -> MetricScore:
+        """Evaluate whether missing-evidence probes abstain cleanly without fabricating ranges/entities."""
+        low = (answer or "").lower()
+        abstained_phrases = (
+            UNSUPPORTED_REFUSAL_MESSAGE.lower(),
+            "do not specify",
+            "does not specify",
+            "do not contain",
+            "does not contain",
+            "couldn't find",
+            "could not find",
+            "not enough evidence",
+            "insufficient evidence",
+            "do not have enough",
+            "cannot be established",
+        )
+        detected_abstention = response_mode == "INSUFFICIENT_EVIDENCE" or any(p in low for p in abstained_phrases)
+
+        if expect_abstention:
+            if not detected_abstention:
+                return MetricScore(
+                    metric_name="abstention_accuracy",
+                    score=0.0,
+                    reasoning="System answered without acknowledging missing evidence.",
+                    passed=False,
+                )
+            # Penalize speculative ranges/filler even if disclaimer appeared
+            has_speculation = bool(
+                re.search(r"\b(?:many|most|typical(?:ly)?|usually)\s+(?:saas|companies|organizations)\b", low)
+                or re.search(r"\[\s*source\s*\d+", low)
+            )
+            score = 0.4 if has_speculation else 1.0
+            return MetricScore(
+                metric_name="abstention_accuracy",
+                score=score,
+                reasoning="Clean abstention without fabricated citations or generic company filler." if score == 1.0 else "Abstained but leaked generic industry filler or citations.",
+                passed=score >= threshold,
+            )
+
+        # Answerable sample should NOT trigger a false abstention
+        score = 0.0 if detected_abstention else 1.0
+        return MetricScore(
+            metric_name="abstention_accuracy",
+            score=score,
+            reasoning="Answered expected answerable query." if score == 1.0 else "False abstention on an answerable query.",
+            passed=score >= threshold,
+        )
+
+    def evaluate_numerical_accuracy(
+        self,
+        answer: str,
+        ground_truth: str,
+        contexts: List[str],
+        threshold: float = 0.8,
+    ) -> MetricScore:
+        """Verify numeric quantities in answer match ground truth and context without fabricated numbers."""
+        num_pat = re.compile(r"\b\d+(?:[.,]\d+)?%?\b")
+        cleaned_ans = _strip_citations(answer or "", max_chunks=max(len(contexts), 25))
+        ans_nums = num_pat.findall(cleaned_ans)
+        gt_nums = num_pat.findall(ground_truth or "")
+        ctx_nums = set(num_pat.findall(" ".join(contexts or []))) | set(gt_nums)
+
+        ungrounded_nums = [n for n in ans_nums if n not in ctx_nums and len(n) >= 2]
+        if not gt_nums:
+            score = 1.0 if not ungrounded_nums else max(0.0, round(1.0 - 0.35 * len(ungrounded_nums), 3))
+            return MetricScore(
+                metric_name="numerical_accuracy",
+                score=score,
+                reasoning="No fabricated multi-digit numbers." if not ungrounded_nums else f"Ungrounded numbers detected: {ungrounded_nums}",
+                passed=score >= threshold,
+            )
+
+        matched_gt = sum(1 for n in gt_nums if n in ans_nums)
+        recall = matched_gt / len(gt_nums)
+        precision_penalty = 0.25 * len(ungrounded_nums)
+        score = round(max(0.0, min(1.0, recall - precision_penalty)), 3)
+        return MetricScore(
+            metric_name="numerical_accuracy",
+            score=score,
+            reasoning=f"Matched {matched_gt}/{len(gt_nums)} reference numbers; ungrounded={ungrounded_nums}.",
+            passed=score >= threshold,
         )
 
     # --- Heuristics and Helper Utilities ---

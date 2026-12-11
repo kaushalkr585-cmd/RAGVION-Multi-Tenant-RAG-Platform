@@ -34,15 +34,33 @@ _HYBRID_SEARCH_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ragv
 
 
 def _deduplicate_chunks(chunks: List[RetrievedChunk]) -> List[RetrievedChunk]:
-    """Remove duplicate or near-identical passages based on normalized prefix."""
-    seen: set[str] = set()
+    """Remove duplicate or near-identical passages by chunk ID, prefix, or high token overlap."""
+    seen_ids: set[str] = set()
+    seen_prefixes: set[str] = set()
+    accepted_token_sets: List[set[str]] = []
     unique: List[RetrievedChunk] = []
     for c in chunks:
-        norm = " ".join((c.text or "").strip().lower().split()[:30])
-        if norm and norm in seen:
+        if c.chunk_id in seen_ids:
             continue
-        if norm:
-            seen.add(norm)
+        words = (c.text or "").strip().lower().split()
+        norm_prefix = " ".join(words[:30])
+        if norm_prefix and norm_prefix in seen_prefixes:
+            continue
+        token_set = set(words)
+        is_near_duplicate = False
+        if len(token_set) >= 12:
+            for prev_tokens in accepted_token_sets:
+                union_len = len(token_set | prev_tokens)
+                if union_len > 0 and (len(token_set & prev_tokens) / union_len) >= 0.85:
+                    is_near_duplicate = True
+                    break
+        if is_near_duplicate:
+            continue
+        seen_ids.add(c.chunk_id)
+        if norm_prefix:
+            seen_prefixes.add(norm_prefix)
+        if token_set:
+            accepted_token_sets.append(token_set)
         unique.append(c)
     return unique
 

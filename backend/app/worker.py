@@ -12,11 +12,12 @@ from uuid import uuid4
 from sqlalchemy import or_, select, update
 
 from app.api.deps import build_rag_evaluator
-from app.api.v1.evaluation import _execute_evaluation_run
+from app.api.v1.evaluation import _execute_evaluation_run, _finalize_cancelled_row
 from app.core.config import get_settings
 from app.core.logging import setup_logging
 from app.db.database import SessionLocal, init_db
 from app.db.models import EvaluationRunRecord
+from app.evaluation.progress import compute_progress_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ def _worker_id() -> str:
 
 
 def recover_stale_runs(now: Optional[datetime] = None) -> int:
-    """Requeue expired worker leases while preserving every completed case."""
+    """Requeue expired worker leases safely without overwriting cancellations or completions."""
     now = now or datetime.now(timezone.utc)
     stale_before = now - timedelta(seconds=get_settings().EVALUATION_WORKER_LEASE_SECONDS)
     recovered = 0
@@ -34,7 +35,7 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
         rows = (
             db.query(EvaluationRunRecord)
             .filter(
-                EvaluationRunRecord.status == "running",
+                EvaluationRunRecord.status.in_(["running", "cancellation_requested"]),
                 or_(
                     EvaluationRunRecord.heartbeat_at < stale_before,
                     (
@@ -46,38 +47,72 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
             .all()
         )
         for row in rows:
+            if row.status == "cancellation_requested":
+                _finalize_cancelled_row(
+                    row,
+                    error_message="Evaluation cancelled after worker lease expired. Completed cases were preserved.",
+                )
+                recovered += 1
+                continue
+
             state = dict(row.metrics_json or {})
+            config = dict(row.configuration_json or {})
             statuses = dict(state.get("case_statuses") or {})
             for case in statuses.values():
-                if case.get("status") == "running":
+                if isinstance(case, dict) and case.get("status") == "running":
                     case.update(status="pending", stage="Recovered after worker lease expired")
             state["case_statuses"] = statuses
-            progress = dict(state.get("progress") or {})
-            completed = int(progress.get("completed", len(state.get("detailed_results") or [])))
-            failed = int(progress.get("failed", 0))
-            total = int(progress.get("total", 0))
-            state["progress"] = {
-                **progress,
-                "completed": completed,
-                "failed": failed,
-                "running": 0,
-                "pending": max(0, total - completed - failed),
-                "current_case": None,
-                "current_strategy": None,
-                "current_case_id": None,
-                "stage": "Recovered after worker restart",
-                "last_heartbeat_at": now.isoformat(),
-            }
-            row.metrics_json = state
-            row.status = "queued"
-            row.worker_id = None
-            row.heartbeat_at = None
-            row.error_details = "Worker lease expired. Completed cases are preserved; remaining cases were requeued."
-            recovered += 1
+            req_raw = config.get("request") or {}
+            strats = list(req_raw.get("strategies") or [])
+            s_ids = [s.get("id") for s in (state.get("samples_snapshot") or []) if isinstance(s, dict) and s.get("id")]
+            if strats and s_ids:
+                state["progress"] = compute_progress_snapshot(
+                    run_id=row.id,
+                    run_status="queued",
+                    strategies=strats,
+                    sample_ids=s_ids,
+                    case_statuses=statuses,
+                    started_at=row.started_at,
+                    stage="Recovered after worker restart",
+                    now=now,
+                )
+            else:
+                progress = dict(state.get("progress") or {})
+                completed = int(progress.get("completed", len(state.get("detailed_results") or [])))
+                failed = int(progress.get("failed", 0))
+                total = int(progress.get("total", 0))
+                state["progress"] = {
+                    **progress,
+                    "completed": completed,
+                    "failed": failed,
+                    "running": 0,
+                    "pending": max(0, total - completed - failed),
+                    "current_case": None,
+                    "current_strategy": None,
+                    "current_case_id": None,
+                    "stage": "Recovered after worker restart",
+                    "last_heartbeat_at": now.isoformat(),
+                }
+            res = db.execute(
+                update(EvaluationRunRecord)
+                .where(
+                    EvaluationRunRecord.id == row.id,
+                    EvaluationRunRecord.status == "running",
+                )
+                .values(
+                    metrics_json=state,
+                    status="queued",
+                    worker_id=None,
+                    heartbeat_at=None,
+                    error_details="Worker lease expired. Completed cases are preserved; remaining cases were requeued.",
+                )
+            )
+            if res.rowcount == 1:
+                recovered += 1
         if recovered:
             db.commit()
     if recovered:
-        logger.warning("Requeued %s evaluation run(s) after stale worker leases", recovered)
+        logger.warning("Requeued or finalized %s evaluation run(s) after stale worker leases", recovered)
     return recovered
 
 
@@ -146,7 +181,10 @@ async def serve() -> None:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except NotImplementedError:
+            pass
     workers = [
         asyncio.create_task(_worker_loop(_worker_id(), stop, evaluator))
         for _ in range(settings.EVALUATION_WORKER_COUNT)

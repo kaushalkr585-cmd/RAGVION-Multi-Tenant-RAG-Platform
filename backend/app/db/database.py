@@ -69,6 +69,35 @@ def init_db() -> None:
 
     Base.metadata.create_all(bind=engine)
     inspector = sa_inspect(engine)
+    if inspector.has_table("evaluation_runs"):
+        from sqlalchemy import text as sa_text
+
+        existing_eval_cols = {c["name"] for c in inspector.get_columns("evaluation_runs")}
+        col_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name != "sqlite" else "DATETIME"
+        additive_cols = [
+            ("started_at", col_type),
+            ("cancel_requested_at", col_type),
+            ("cancelled_at", col_type),
+            ("completed_at", col_type),
+            ("updated_at", col_type),
+        ]
+        with engine.begin() as conn:
+            for col_name, sql_type in additive_cols:
+                if col_name not in existing_eval_cols:
+                    try:
+                        conn.execute(
+                            sa_text(f"ALTER TABLE evaluation_runs ADD COLUMN {col_name} {sql_type}")
+                        )
+                    except Exception:
+                        pass
+            if "updated_at" not in existing_eval_cols:
+                try:
+                    conn.execute(
+                        sa_text("UPDATE evaluation_runs SET updated_at = created_at WHERE updated_at IS NULL")
+                    )
+                except Exception:
+                    pass
+    inspector = sa_inspect(engine)
     for table in Base.metadata.tables.values():
         try:
             existing_cols = {c["name"] for c in inspector.get_columns(table.name)}

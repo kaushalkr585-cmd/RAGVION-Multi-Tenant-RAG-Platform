@@ -14,6 +14,15 @@ from app.schemas.document import TextChunk
 
 logger = get_logger(__name__)
 
+_BM25_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "that", "this", "these", "those",
+        "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+        "are", "was", "were", "have", "has", "had", "does", "did", "can", "could",
+        "will", "would", "should", "about", "into", "their", "its", "our", "your",
+    }
+)
+
 
 def tokenize(text: str) -> List[str]:
     """Tokenize input text into lowercase alphanumeric terms.
@@ -114,12 +123,16 @@ class BM25Index:
                 continue
             if workspace_id and chunk.metadata.get("workspace_id") and chunk.metadata.get("workspace_id") != workspace_id:
                 continue
-            # Retain chunks with positive score OR at least one exact matching token
+            # Retain chunks with positive score OR at least one meaningful non-stopword match
             chunk_tokens = self._tokenized_corpus[i]
-            has_matching_token = any(t in token_set for t in chunk_tokens)
-            if score > 0.0 or has_matching_token:
-                # If mathematical IDF was <= 0 due to 100% corpus frequency, assign baseline score
-                assigned_score = float(score) if score > 0.0 else 0.1
+            meaningful_matches = [
+                t
+                for t in chunk_tokens
+                if t in token_set and len(t) >= 3 and t not in _BM25_STOPWORDS
+            ]
+            if score > 0.0 or meaningful_matches:
+                # If mathematical IDF was <= 0 due to 100% corpus frequency, assign small floor only for meaningful terms
+                assigned_score = float(score) if score > 0.0 else 0.06
                 scored_candidates.append((assigned_score, chunk))
 
         # Sort descending by BM25 score

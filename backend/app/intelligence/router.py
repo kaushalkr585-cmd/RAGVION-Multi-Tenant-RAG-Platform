@@ -112,6 +112,21 @@ _ANAPHORIC_FOLLOWUP_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 
+# Specific policy, compliance, SLA, pricing, retention, quota, or entity-bound fact queries
+# that must NEVER silently invent generic industry estimates when uploaded documents are checked.
+_SPECIFIC_FACT_OR_POLICY_PATTERN = re.compile(
+    r"\b("
+    r"retention\s+(?:period|policy|window|duration|limit|schedule|days?|months?|years?)|"
+    r"sla|service\s+level|uptime|response\s+time|resolution\s+time|"
+    r"(?:maximum|minimum|max|min)\s+(?:retention|size|limit|quota|timeout|duration|storage|attachments?|days?|users?|seats?|price|cost)|"
+    r"support[- ]attachments?|refund\s+policy|privacy\s+policy|data\s+handling|encryption\s+(?:key|policy|standard)|"
+    r"compliance|soc\s*2|gdpr|hipaa|iso\s*27001|audit\s+log|"
+    r"pricing\s+(?:plan|tier|model)|subscription\s+tier|purchase[- ]order|approval\s+workflow|"
+    r"what\s+(?:is|are)\s+(?:the|our)\s+(?:deadline|cap|limit|threshold|fee|budget|headcount|target|forecast)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
 # Broad general knowledge query indicators (technical, concepts, algorithms, programming, world knowledge)
 _GENERAL_KNOWLEDGE_PATTERN = re.compile(
     r"\b("
@@ -314,6 +329,24 @@ class QueryRouter:
                 intent_category="followup",
                 confidence=0.95,
                 uses_conversation_context=True,
+            )
+
+        # Specific policy/retention/SLA/threshold/entity fact queries must stay evidence-first
+        # and report insufficient evidence cleanly instead of falling back to generic estimates.
+        if (
+            _SPECIFIC_FACT_OR_POLICY_PATTERN.search(cleaned)
+            and not has_corpus_cue
+            and not has_general_knowledge_cue
+        ):
+            return RouteDecision(
+                mode="rag",
+                reason="document_fact_or_policy_query",
+                skip_retrieval=False,
+                explicit_doc_intent=True,
+                allow_general_fallback=False,
+                intent_category="document",
+                confidence=0.95,
+                uses_conversation_context=has_followup_cue,
             )
 
         # Product-architecture and common open-domain questions are answered from

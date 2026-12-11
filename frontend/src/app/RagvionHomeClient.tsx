@@ -375,6 +375,9 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [benchmarkProgress, setBenchmarkProgress] = useState<BenchmarkRunResponse | null>(null);
   const [activeEvaluationRunId, setActiveEvaluationRunId] = useState<string | null>(null);
   const [benchmarkLoading, setBenchmarkLoading] = useState(false);
+  const [cancellingBenchmark, setCancellingBenchmark] = useState(false);
+  const benchmarkWatchAbortRef = useRef<AbortController | null>(null);
+  const evalTabLoadedRef = useRef<boolean>(false);
   const autoBenchStartedRef = useRef<boolean>(false);
 
   const selectedFiles = useMemo(
@@ -1175,6 +1178,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   useEffect(() => {
     if (bootstrapping) return;
     if (isGuest) {
+      evalTabLoadedRef.current = false;
       if (activeTab === "eval") {
         fetchGuestEvalDataset()
           .then(setGoldenSamples)
@@ -1191,27 +1195,77 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       return;
     }
     if (activeTab === "documents") refreshDriveFiles();
-    if (activeTab === "eval") loadTelemetry();
+    if (activeTab === "eval") {
+      if (!evalTabLoadedRef.current) {
+        evalTabLoadedRef.current = true;
+        void loadTelemetry();
+      }
+    } else {
+      evalTabLoadedRef.current = false;
+    }
   }, [activeTab, bootstrapping, isGuest, refreshDriveFiles, loadTelemetry, benchmarkReport, benchmarkLoading]);
 
   useEffect(() => {
     if (!isAuthenticated || activeTab !== "eval" || benchmarkLoading) return;
-    const activeRun = runs.find((run) => run.status === "queued" || run.status === "running");
+    const activeRun = runs.find((run) =>
+      run.status === "queued" || run.status === "running" || run.status === "cancellation_requested"
+    );
     if (!activeRun || activeEvaluationRunId === activeRun.id) return;
+
+    benchmarkWatchAbortRef.current?.abort();
+    const controller = new AbortController();
+    benchmarkWatchAbortRef.current = controller;
+
     setBenchmarkLoading(true);
     setActiveEvaluationRunId(activeRun.id);
-    void watchEvaluationRun(activeRun.id, (progress) => {
-      setBenchmarkProgress(progress);
-    }).then(async (report) => {
+    setCancellingBenchmark(activeRun.status === "cancellation_requested");
+    setBenchmarkProgress({
+      benchmark_id: activeRun.id,
+      timestamp: activeRun.started_at || activeRun.created_at,
+      total_test_samples: Number((activeRun as any).configuration?.total_samples || 0),
+      strategy_summaries: activeRun.strategy_summaries || [],
+      recommended_strategy: activeRun.recommended_strategy || "",
+      summary_markdown_table: "",
+      status: activeRun.status as BenchmarkRunResponse["status"],
+      is_partial: activeRun.is_partial,
+      started_at: activeRun.started_at,
+      cancel_requested_at: activeRun.cancel_requested_at,
+      cancelled_at: activeRun.cancelled_at,
+      completed_at: activeRun.completed_at,
+      progress: activeRun.progress,
+      error_details: activeRun.error_details,
+    });
+
+    void watchEvaluationRun(
+      activeRun.id,
+      (progress) => {
+        setBenchmarkProgress(progress);
+        if (progress.status === "cancellation_requested") {
+          setCancellingBenchmark(true);
+        }
+      },
+      { signal: controller.signal }
+    ).then(async (report) => {
       setBenchmarkReport(report);
       setBenchmarkProgress(report);
       setActiveEvaluationRunId(null);
+      setCancellingBenchmark(false);
       await loadTelemetry();
     }).catch((err: any) => {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      setActiveEvaluationRunId(null);
+      setCancellingBenchmark(false);
       setGlobalError(err?.message || "Could not reconnect to the evaluation run.");
     }).finally(() => {
+      if (benchmarkWatchAbortRef.current === controller) {
+        benchmarkWatchAbortRef.current = null;
+      }
       setBenchmarkLoading(false);
     });
+
+    return () => {
+      controller.abort();
+    };
   }, [activeEvaluationRunId, activeTab, benchmarkLoading, isAuthenticated, loadTelemetry, runs]);
 
   const handleSelectTab = useCallback((tab: ActiveTab) => {
@@ -2797,53 +2851,122 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               sessionEvaluations={sessionEvaluationsMemo}
               benchmarkReport={benchmarkReport}
               benchmarkProgress={benchmarkProgress}
+              cancellingBenchmark={cancellingBenchmark}
               onRunBenchmark={async (dsId) => {
-                const previousRunIds = new Set(runs.map((run) => run.id));
                 setGlobalError(null);
+                setCancellingBenchmark(false);
+                benchmarkWatchAbortRef.current?.abort();
+                const controller = new AbortController();
+                benchmarkWatchAbortRef.current = controller;
                 setBenchmarkLoading(true);
                 try {
                   if (isGuest) {
                     const rep = await runGuestEvaluationBenchmark();
                     setBenchmarkReport(rep);
                   } else {
-                    const rep = await runEvaluationBenchmark(dsId, activeWorkspaceId || undefined, (progress) => {
-                      setBenchmarkProgress(progress);
-                      if (progress.status === "queued" || progress.status === "running") setActiveEvaluationRunId(progress.benchmark_id);
-                    });
+                    const rep = await runEvaluationBenchmark(
+                      dsId,
+                      activeWorkspaceId || undefined,
+                      (progress) => {
+                        setBenchmarkProgress(progress);
+                        if (
+                          progress.status === "queued" ||
+                          progress.status === "running" ||
+                          progress.status === "cancellation_requested"
+                        ) {
+                          setActiveEvaluationRunId(progress.benchmark_id);
+                        }
+                        if (progress.status === "cancellation_requested") {
+                          setCancellingBenchmark(true);
+                        }
+                      },
+                      { signal: controller.signal }
+                    );
                     setBenchmarkReport(rep);
                     setBenchmarkProgress(rep);
                     setActiveEvaluationRunId(null);
+                    setCancellingBenchmark(false);
                     await loadTelemetry();
                     if (rep.status === "failed") {
                       setGlobalError(`Evaluation failed: ${rep.error_details || "No cases completed."}`);
                     }
                   }
                 } catch (err: any) {
-                  setActiveEvaluationRunId(null);
-                  setGlobalError(err?.message || "Evaluation benchmark failed");
+                  if (!(err instanceof DOMException && err.name === "AbortError")) {
+                    setActiveEvaluationRunId(null);
+                    setCancellingBenchmark(false);
+                    setGlobalError(err?.message || "Evaluation benchmark failed");
+                  }
                 } finally {
+                  if (benchmarkWatchAbortRef.current === controller) {
+                    benchmarkWatchAbortRef.current = null;
+                  }
+                  setCancellingBenchmark(false);
                   setBenchmarkLoading(false);
                 }
               }}
-              onCancelBenchmark={activeEvaluationRunId ? () => {
-                void cancelEvaluationRun(activeEvaluationRunId).then(setBenchmarkProgress).catch((err) => setGlobalError(err?.message || "Could not cancel evaluation run."));
+              onCancelBenchmark={activeEvaluationRunId ? async () => {
+                if (cancellingBenchmark || !activeEvaluationRunId) return;
+                setGlobalError(null);
+                setCancellingBenchmark(true);
+                try {
+                  const res = await cancelEvaluationRun(activeEvaluationRunId, activeWorkspaceId || undefined);
+                  setBenchmarkProgress(res);
+                  if (res.status === "cancelled") {
+                    benchmarkWatchAbortRef.current?.abort();
+                    setBenchmarkReport(res);
+                    setActiveEvaluationRunId(null);
+                    setBenchmarkLoading(false);
+                    setCancellingBenchmark(false);
+                    await loadTelemetry();
+                  }
+                } catch (err: any) {
+                  setCancellingBenchmark(false);
+                  setGlobalError(err?.message || "Could not cancel evaluation run.");
+                }
               } : undefined}
               onResumeBenchmark={async (runId) => {
                 setGlobalError(null);
+                setCancellingBenchmark(false);
+                benchmarkWatchAbortRef.current?.abort();
+                const controller = new AbortController();
+                benchmarkWatchAbortRef.current = controller;
                 setBenchmarkLoading(true);
                 setActiveEvaluationRunId(runId);
                 try {
-                  const report = await resumeEvaluationRun(runId, (progress) => {
-                    setBenchmarkProgress(progress);
-                    if (progress.status === "queued" || progress.status === "running") setActiveEvaluationRunId(runId);
-                  });
+                  const report = await resumeEvaluationRun(
+                    runId,
+                    (progress) => {
+                      setBenchmarkProgress(progress);
+                      if (
+                        progress.status === "queued" ||
+                        progress.status === "running" ||
+                        progress.status === "cancellation_requested"
+                      ) {
+                        setActiveEvaluationRunId(runId);
+                      }
+                      if (progress.status === "cancellation_requested") {
+                        setCancellingBenchmark(true);
+                      }
+                    },
+                    { signal: controller.signal }
+                  );
                   setBenchmarkReport(report);
                   setBenchmarkProgress(report);
                   setActiveEvaluationRunId(null);
+                  setCancellingBenchmark(false);
                   await loadTelemetry();
                 } catch (err: any) {
-                  setGlobalError(err?.message || "Could not resume evaluation run.");
+                  if (!(err instanceof DOMException && err.name === "AbortError")) {
+                    setActiveEvaluationRunId(null);
+                    setCancellingBenchmark(false);
+                    setGlobalError(err?.message || "Could not resume evaluation run.");
+                  }
                 } finally {
+                  if (benchmarkWatchAbortRef.current === controller) {
+                    benchmarkWatchAbortRef.current = null;
+                  }
+                  setCancellingBenchmark(false);
                   setBenchmarkLoading(false);
                 }
               }}

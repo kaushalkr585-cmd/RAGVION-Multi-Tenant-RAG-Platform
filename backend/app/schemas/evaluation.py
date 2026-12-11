@@ -19,6 +19,14 @@ class GoldenSample(BaseModel):
     domain: str = Field(default="general", description="Knowledge domain (e.g. 'astronomy', 'rag_architecture')")
     expected_doc_name: Optional[str] = Field(default=None, description="Expected originating document filename")
     difficulty: Literal["easy", "medium", "hard"] = Field(default="medium")
+    expect_abstention: bool = Field(
+        default=False,
+        description="True when the sample probes missing/unsupported evidence where the assistant must abstain.",
+    )
+    category: str = Field(
+        default="factoid",
+        description="Response quality slice (direct, numerical, missing_info, multi_doc, conflicting, general_knowledge, hallucination_trap, citation).",
+    )
 
 
 class MetricScore(BaseModel):
@@ -30,6 +38,9 @@ class MetricScore(BaseModel):
         "context_precision",
         "context_recall",
         "semantic_similarity",
+        "citation_accuracy",
+        "abstention_accuracy",
+        "numerical_accuracy",
     ]
     score: float = Field(..., ge=0.0, le=1.0, description="Normalized metric score between 0.0 and 1.0")
     reasoning: Optional[str] = Field(default=None, description="LLM judge reasoning / step-by-step audit trail")
@@ -53,6 +64,10 @@ class SampleEvaluationResult(BaseModel):
     context_precision: float = Field(..., ge=0.0, le=1.0)
     context_recall: float = Field(..., ge=0.0, le=1.0)
     semantic_similarity: float = Field(..., ge=0.0, le=1.0)
+    citation_accuracy: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    abstention_accuracy: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    numerical_accuracy: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    response_mode: Optional[str] = Field(default=None)
 
     # Detailed metric breakdowns
     metric_details: List[MetricScore] = Field(default_factory=list)
@@ -63,11 +78,19 @@ class StrategyBenchmarkSummary(BaseModel):
 
     strategy_name: str
     total_samples: int
+    completed_cases: int = 0
+    failed_cases: int = 0
+    cancelled_cases: int = 0
+    status: str = "completed"
+    is_partial: bool = False
     mean_faithfulness: float
     mean_answer_relevance: float
     mean_context_precision: float
     mean_context_recall: float
     mean_semantic_similarity: float
+    mean_citation_accuracy: Optional[float] = None
+    mean_abstention_accuracy: Optional[float] = None
+    mean_numerical_accuracy: Optional[float] = None
     overall_rag_score: float = Field(
         ...,
         ge=0.0,
@@ -106,7 +129,21 @@ class BenchmarkRunResponse(BaseModel):
     detailed_results: List[SampleEvaluationResult] = Field(default_factory=list)
     recommended_strategy: str = Field(..., description="Top performing strategy based on composite score")
     summary_markdown_table: str = Field(..., description="Renderable Markdown summary table")
-    status: Literal["queued", "running", "completed", "partially_completed", "failed", "cancelled"] = "completed"
+    status: Literal[
+        "queued",
+        "running",
+        "cancellation_requested",
+        "completed",
+        "partially_completed",
+        "failed",
+        "cancelled",
+    ] = "completed"
+    is_partial: bool = False
+    started_at: Optional[str] = None
+    cancel_requested_at: Optional[str] = None
+    cancelled_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    last_updated: Optional[str] = None
     failed_cases: List[Dict[str, str]] = Field(default_factory=list)
     progress: Dict[str, Any] = Field(default_factory=dict)
     error_details: Optional[str] = None

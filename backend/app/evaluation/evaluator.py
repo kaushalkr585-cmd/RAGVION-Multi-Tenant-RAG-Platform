@@ -14,6 +14,11 @@ import uuid
 
 from app.evaluation.dataset import get_golden_samples
 from app.evaluation.metrics import RAGMetricsEvaluator
+from app.evaluation.progress import (
+    aggregate_strategy_summaries,
+    compute_progress_snapshot,
+    run_control,
+)
 from app.core.config import get_settings
 from app.generation.groq_client import get_groq_cooldown_remaining
 from app.intelligence.graph import RAGWorkflowOrchestrator
@@ -27,6 +32,42 @@ from app.schemas.evaluation import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def _await_with_cancel(
+    coro: Awaitable[object],
+    cancel_event: Optional[asyncio.Event],
+):
+    """Await a coroutine while cooperatively cancelling immediately if cancel_event sets."""
+    if cancel_event is None:
+        return await coro
+    if cancel_event.is_set():
+        close = getattr(coro, "close", None)
+        if close:
+            close()
+        raise asyncio.CancelledError()
+
+    coro_task = asyncio.ensure_future(coro)
+    wait_task = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {coro_task, wait_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if coro_task in done:
+            return await coro_task
+        coro_task.cancel()
+        await asyncio.gather(coro_task, return_exceptions=True)
+        raise asyncio.CancelledError()
+    except asyncio.CancelledError:
+        if not coro_task.done():
+            coro_task.cancel()
+            await asyncio.gather(coro_task, return_exceptions=True)
+        raise
+    finally:
+        if not wait_task.done():
+            wait_task.cancel()
+            await asyncio.gather(wait_task, return_exceptions=True)
 
 
 class RAGEvaluator:
@@ -53,6 +94,8 @@ class RAGEvaluator:
         custom_samples: Optional[List[GoldenSample]] = None,
         completed_results: Optional[Dict[str, SampleEvaluationResult]] = None,
         on_case_update: Optional[Callable[[str, str, Optional[SampleEvaluationResult], Optional[str], str], Awaitable[None]]] = None,
+        cancel_event: Optional[asyncio.Event] = None,
+        run_id: Optional[str] = None,
     ) -> BenchmarkRunResponse:
         """Run full evaluation suite across requested strategies."""
         samples = custom_samples if custom_samples is not None else get_golden_samples(request.sample_ids)
@@ -77,10 +120,21 @@ class RAGEvaluator:
         completed_results = completed_results or {}
         failures: List[dict[str, str]] = []
         case_stages: dict[str, str] = {}
+        case_statuses_local: dict[str, dict[str, str]] = {
+            k: {"status": "completed"} for k in completed_results.keys()
+        }
         pause_for_rate_limit = asyncio.Event()
+        started_at = datetime.now(timezone.utc)
+
+        def is_cancelled() -> bool:
+            return bool(
+                (cancel_event is not None and cancel_event.is_set())
+                or (run_id is not None and run_control.is_cancelled(run_id))
+            )
 
         async def update_case(case_key: str, status: str, result: Optional[SampleEvaluationResult], error: Optional[str], stage: str) -> None:
             case_stages[case_key] = stage
+            case_statuses_local[case_key] = {"status": status, "stage": stage}
             if on_case_update:
                 await on_case_update(case_key, status, result, error, stage)
 
@@ -88,7 +142,13 @@ class RAGEvaluator:
             case_key = f"{strat}:{sample.id}"
             if case_key in completed_results:
                 return completed_results[case_key]
+            if is_cancelled():
+                await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
+                raise asyncio.CancelledError()
             async with concurrency:
+                if is_cancelled():
+                    await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
+                    raise asyncio.CancelledError()
                 t0 = time.perf_counter()
                 graph_input = {
                     "query": sample.question,
@@ -107,12 +167,18 @@ class RAGEvaluator:
                 }
                 if self.generation_llm:
                     graph_input["generation_llm"] = self.generation_llm
+                case_completed = False
                 try:
                     generation_stage = "Retrieving and generating answer"
                     if self.generation_llm:
                         generation_stage = "Retrieving and generating answer with Nemotron"
                     await update_case(case_key, "running", None, None, generation_stage)
-                    state_result = await self.orchestrator.ainvoke(graph_input)
+                    state_result = await _await_with_cancel(
+                        self.orchestrator.ainvoke(graph_input),
+                        cancel_event,
+                    )
+                    if is_cancelled():
+                        raise asyncio.CancelledError()
                     latency = (time.perf_counter() - t0) * 1000.0
                     generated_answer = state_result.get("answer", "")
                     sources = state_result.get("retrieved_chunks", [])
@@ -122,39 +188,56 @@ class RAGEvaluator:
                     if self.generation_llm:
                         faithfulness_stage = "Evaluating faithfulness with Nemotron"
                     await update_case(case_key, "running", None, None, faithfulness_stage)
-                    faith_score = await self.metrics.evaluate_faithfulness_async(
-                        question=sample.question,
-                        answer=generated_answer,
-                        contexts=contexts,
-                        threshold=request.faithfulness_threshold,
+                    faith_score = await _await_with_cancel(
+                        self.metrics.evaluate_faithfulness_async(
+                            question=sample.question,
+                            answer=generated_answer,
+                            contexts=contexts,
+                            threshold=request.faithfulness_threshold,
+                        ),
+                        cancel_event,
                     )
+                    if is_cancelled():
+                        raise asyncio.CancelledError()
                     def calculate_embedding_metrics():
-                        return (
-                            self.metrics.evaluate_answer_relevance(
-                                question=sample.question,
-                                answer=generated_answer,
-                                threshold=request.relevance_threshold,
-                            ),
-                            self.metrics.evaluate_context_precision(
-                                question=sample.question,
-                                ground_truth=sample.ground_truth,
-                                contexts=contexts,
-                                threshold=request.precision_threshold,
-                            ),
-                            self.metrics.evaluate_context_recall(
-                                ground_truth=sample.ground_truth,
-                                contexts=contexts,
-                                threshold=request.recall_threshold,
-                            ),
-                            self.metrics.evaluate_semantic_similarity(
-                                generated_answer=generated_answer,
-                                ground_truth=sample.ground_truth,
-                            ),
+                        guard_report = state_result.get("guardrail_report")
+                        resp_mode = getattr(guard_report, "response_mode", None)
+                        faith = faith_score
+                        rel = self.metrics.evaluate_answer_relevance(
+                            question=sample.question,
+                            answer=generated_answer,
+                            threshold=request.relevance_threshold,
                         )
+                        prec = self.metrics.evaluate_context_precision(
+                            question=sample.question,
+                            ground_truth=sample.ground_truth,
+                            contexts=contexts,
+                            threshold=request.precision_threshold,
+                        )
+                        rec = self.metrics.evaluate_context_recall(
+                            ground_truth=sample.ground_truth,
+                            contexts=contexts,
+                            threshold=request.recall_threshold,
+                        )
+                        sim = self.metrics.evaluate_semantic_similarity(
+                            generated_answer=generated_answer,
+                            ground_truth=sample.ground_truth,
+                        )
+                        cit_fn = getattr(self.metrics, "evaluate_citation_accuracy", None)
+                        abs_fn = getattr(self.metrics, "evaluate_abstention_accuracy", None)
+                        num_fn = getattr(self.metrics, "evaluate_numerical_accuracy", None)
+                        cit = cit_fn(answer=generated_answer, retrieved_chunks=sources, response_mode=resp_mode) if cit_fn else None
+                        abstain = abs_fn(answer=generated_answer, response_mode=resp_mode, expect_abstention=getattr(sample, "expect_abstention", False)) if abs_fn else None
+                        num = num_fn(answer=generated_answer, ground_truth=sample.ground_truth, contexts=contexts) if num_fn else None
+                        return faith, rel, prec, rec, sim, cit, abstain, num, resp_mode
 
-                    relevance_score, precision_score, recall_score, sim_score = await asyncio.to_thread(
+                    faith_score, relevance_score, precision_score, recall_score, sim_score, citation_score, abstention_score, numerical_score, resp_mode = await asyncio.to_thread(
                         calculate_embedding_metrics
                     )
+                    details = [faith_score, relevance_score, precision_score, recall_score, sim_score]
+                    for extra in (citation_score, abstention_score, numerical_score):
+                        if extra is not None:
+                            details.append(extra)
                     result = SampleEvaluationResult(
                         sample_id=sample.id,
                         question=sample.question,
@@ -168,12 +251,21 @@ class RAGEvaluator:
                         context_precision=precision_score.score,
                         context_recall=recall_score.score,
                         semantic_similarity=sim_score.score,
-                        metric_details=[faith_score, relevance_score, precision_score, recall_score, sim_score],
+                        citation_accuracy=citation_score.score if citation_score is not None else None,
+                        abstention_accuracy=abstention_score.score if abstention_score is not None else None,
+                        numerical_accuracy=numerical_score.score if numerical_score is not None else None,
+                        response_mode=resp_mode,
+                        metric_details=details,
                     )
+                    case_completed = True
                     await update_case(case_key, "completed", result, None, "Completed")
                     return result
                 except asyncio.CancelledError:
-                    await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
+                    if not case_completed:
+                        try:
+                            await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
+                        except asyncio.CancelledError:
+                            pass
                     raise
                 except Exception as exc:
                     logger.exception("Evaluation sample %s failed under strategy %s", sample.id, strat)
@@ -256,7 +348,7 @@ class RAGEvaluator:
         async def worker() -> List[Optional[SampleEvaluationResult]]:
             completed: List[Optional[SampleEvaluationResult]] = []
             while True:
-                if pause_for_rate_limit.is_set():
+                if pause_for_rate_limit.is_set() or is_cancelled():
                     return completed
                 try:
                     strat, sample = case_queue.get_nowait()
@@ -269,67 +361,46 @@ class RAGEvaluator:
 
         worker_count = min(max_concurrency, len(pending_cases))
         worker_tasks = [asyncio.create_task(worker()) for _ in range(worker_count)]
-        worker_results = await asyncio.gather(*worker_tasks)
+        if run_id:
+            for wt in worker_tasks:
+                run_control.attach_task(run_id, wt)
+        try:
+            worker_results = await asyncio.gather(*worker_tasks)
+        except asyncio.CancelledError:
+            for wt in worker_tasks:
+                if not wt.done():
+                    wt.cancel()
+            await asyncio.gather(*worker_tasks, return_exceptions=True)
+            raise
+        finally:
+            if run_id:
+                for wt in worker_tasks:
+                    run_control.detach_task(run_id, wt)
+            for wt in worker_tasks:
+                if not wt.done():
+                    wt.cancel()
+
         evaluations = [result for group in worker_results for result in group]
-        results_by_strategy: dict[str, List[SampleEvaluationResult]] = {
-            strat: [] for strat in request.strategies
-        }
         all_sample_results = list(completed_results.values()) + [result for result in evaluations if result is not None]
-        for result in all_sample_results:
-            if result.retrieval_strategy in results_by_strategy:
-                results_by_strategy[result.retrieval_strategy].append(result)
-
-        strategy_summaries: List[StrategyBenchmarkSummary] = []
-
-        for strat in request.strategies:
-            sample_results = results_by_strategy[strat]
-            if not sample_results:
-                continue
-
-            # Aggregate Strategy Summary
-            n = len(sample_results) if sample_results else 1
-            mean_faith = sum(r.faithfulness for r in sample_results) / n
-            mean_rel = sum(r.answer_relevance for r in sample_results) / n
-            mean_prec = sum(r.context_precision for r in sample_results) / n
-            mean_rec = sum(r.context_recall for r in sample_results) / n
-            mean_sim = sum(r.semantic_similarity for r in sample_results) / n
-            mean_lat = sum(r.latency_ms for r in sample_results) / n
-
-            # Composite overall RAG score (weighted harmonic-style combination)
-            overall_score = round(
-                (0.30 * mean_faith)
-                + (0.25 * mean_rel)
-                + (0.25 * mean_prec)
-                + (0.20 * mean_rec),
-                3,
-            )
-
-            passed_samples = sum(
-                1
-                for r in sample_results
-                if r.faithfulness >= request.faithfulness_threshold
-                and r.answer_relevance >= request.relevance_threshold
-                and r.context_precision >= request.precision_threshold
-                and r.context_recall >= request.recall_threshold
-            )
-            pass_rate = round(passed_samples / n, 3)
-
-            summary = StrategyBenchmarkSummary(
-                strategy_name=strat,
-                total_samples=len(sample_results),
-                mean_faithfulness=round(mean_faith, 3),
-                mean_answer_relevance=round(mean_rel, 3),
-                mean_context_precision=round(mean_prec, 3),
-                mean_context_recall=round(mean_rec, 3),
-                mean_semantic_similarity=round(mean_sim, 3),
-                overall_rag_score=overall_score,
-                mean_latency_ms=round(mean_lat, 2),
-                pass_rate=pass_rate,
-            )
-            strategy_summaries.append(summary)
+        final_status = "completed" if not failures else ("partially_completed" if all_sample_results else "failed")
+        progress_snapshot = compute_progress_snapshot(
+            run_id=run_id or benchmark_id,
+            run_status=final_status,
+            strategies=request.strategies,
+            sample_ids=[s.id for s in samples],
+            case_statuses=case_statuses_local,
+            started_at=started_at,
+            completed_at=datetime.now(timezone.utc),
+        )
+        strategy_summaries = aggregate_strategy_summaries(
+            request.strategies,
+            all_sample_results,
+            request,
+            strategy_progress=progress_snapshot.get("strategy_progress"),
+            is_partial=(final_status != "completed"),
+        )
 
         # Pick top strategy by overall composite RAG score
-        strategy_summaries.sort(key=lambda s: s.overall_rag_score, reverse=True)
         recommended = strategy_summaries[0].strategy_name if strategy_summaries else ""
 
         # Generate renderable Markdown table
@@ -343,15 +414,13 @@ class RAGEvaluator:
             detailed_results=all_sample_results,
             recommended_strategy=recommended,
             summary_markdown_table=markdown_table,
-            status=("completed" if not failures else "partially_completed" if all_sample_results else "failed"),
+            status=final_status,
+            is_partial=(final_status != "completed"),
+            started_at=started_at.isoformat(),
+            completed_at=datetime.now(timezone.utc).isoformat(),
+            last_updated=progress_snapshot["last_updated"],
             failed_cases=failures,
-            progress={
-                "total": len(samples) * len(request.strategies),
-                "completed": len(all_sample_results),
-                "failed": len(failures),
-                "running": 0,
-                "pending": max(0, len(samples) * len(request.strategies) - len(all_sample_results) - len(failures)),
-            },
+            progress=progress_snapshot,
         )
 
     def _build_markdown_summary(self, summaries: List[StrategyBenchmarkSummary]) -> str:

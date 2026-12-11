@@ -317,15 +317,32 @@ export interface TraceRecord {
 export interface StrategyBenchmarkSummary {
   strategy_name: string;
   total_samples: number;
+  completed_cases?: number;
+  failed_cases?: number;
+  cancelled_cases?: number;
+  status?: string;
+  is_partial?: boolean;
   mean_faithfulness: number;
   mean_answer_relevance: number;
   mean_context_precision: number;
   mean_context_recall: number;
   mean_semantic_similarity: number;
+  mean_citation_accuracy?: number | null;
+  mean_abstention_accuracy?: number | null;
+  mean_numerical_accuracy?: number | null;
   overall_rag_score: number;
   mean_latency_ms: number;
   pass_rate: number;
 }
+
+export type EvaluationRunStatus =
+  | "queued"
+  | "running"
+  | "cancellation_requested"
+  | "completed"
+  | "partially_completed"
+  | "failed"
+  | "cancelled";
 
 export interface BenchmarkRunResponse {
   benchmark_id: string;
@@ -334,24 +351,63 @@ export interface BenchmarkRunResponse {
   strategy_summaries: StrategyBenchmarkSummary[];
   recommended_strategy: string;
   summary_markdown_table: string;
-  status?: "queued" | "running" | "completed" | "partially_completed" | "failed" | "cancelled";
+  status?: EvaluationRunStatus;
+  is_partial?: boolean;
+  started_at?: string | null;
+  cancel_requested_at?: string | null;
+  cancelled_at?: string | null;
+  completed_at?: string | null;
+  last_updated?: string | null;
   failed_cases?: { case_id: string; strategy: string; error: string }[];
   progress?: EvaluationProgress;
   error_details?: string | null;
   detailed_results?: unknown[];
 }
 
+export interface StrategyProgressEntry {
+  strategy_name?: string;
+  total: number;
+  completed: number;
+  failed: number;
+  skipped?: number;
+  cancelled?: number;
+  running: number;
+  pending: number;
+  terminal?: number;
+  progress_percentage?: number;
+  status?: "queued" | "running" | "completed" | "failed" | "cancelled";
+}
+
 export interface EvaluationProgress {
+  evaluation_run_id?: string;
+  status?: EvaluationRunStatus;
   total?: number;
+  total_cases?: number;
   completed?: number;
+  completed_cases?: number;
   failed?: number;
+  failed_cases?: number;
+  skipped?: number;
+  skipped_cases?: number;
+  cancelled?: number;
+  cancelled_cases?: number;
   running?: number;
+  running_cases?: number;
   pending?: number;
+  pending_cases?: number;
+  terminal_cases?: number;
+  progress_percentage?: number;
+  elapsed_seconds?: number;
+  elapsed_time?: string;
+  estimated_remaining_seconds?: number | null;
+  estimated_remaining_time?: string | null;
   current_case?: string | null;
   current_case_id?: string | null;
   current_strategy?: string | null;
+  active_strategies?: string[];
   current_attempt?: number | null;
   last_heartbeat_at?: string | null;
+  last_updated?: string | null;
   stage?: string;
   performance?: {
     execution_duration_ms?: number;
@@ -360,7 +416,7 @@ export interface EvaluationProgress {
     p95_case_latency_ms?: number;
     completed_case_measurements?: number;
   };
-  strategy_progress?: Record<string, { total: number; completed: number; failed: number; running: number; pending: number }>;
+  strategy_progress?: Record<string, StrategyProgressEntry>;
 }
 
 export interface EvaluationSample {
@@ -383,9 +439,14 @@ export interface EvaluationRunSummary {
   dataset_id?: string | null;
   recommended_strategy?: string | null;
   status: string;
+  is_partial?: boolean;
   error_details?: string | null;
   strategy_summaries: StrategyBenchmarkSummary[];
   progress?: EvaluationProgress;
+  started_at?: string | null;
+  cancel_requested_at?: string | null;
+  cancelled_at?: string | null;
+  completed_at?: string | null;
   created_at: string;
 }
 
@@ -394,6 +455,7 @@ export interface EvaluationHistoryStats {
   completed_runs: number;
   failed_runs: number;
   running_runs: number;
+  cancelled_runs?: number;
 }
 
 export interface VariantPerformanceSummary {

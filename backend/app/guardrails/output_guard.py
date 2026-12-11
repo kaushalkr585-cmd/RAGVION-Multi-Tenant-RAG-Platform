@@ -8,7 +8,11 @@ import re
 from typing import List, Literal, Optional
 from app.core.config import get_settings
 from app.core.logging import get_logger
-from app.guardrails.citations import CitationExtractor
+from app.guardrails.citations import (
+    CitationExtractor,
+    SOURCE_BLOCK_PATTERN,
+    _extract_refs_from_block,
+)
 from app.guardrails.relevance import UNSUPPORTED_REFUSAL_MESSAGE
 from app.schemas.chat import RetrievedChunk
 from app.schemas.guardrails import CitationItem, OutputValidationResult
@@ -22,7 +26,8 @@ OUTPUT_STOPWORDS = {
     "enough", "following", "found", "from", "further", "indicates", "information",
     "offline", "primary", "provided", "question", "response", "should", "source",
     "sources", "their", "there", "these", "those", "through", "under", "using",
-    "where", "which", "while", "would", "answer", "mock", "mode",
+    "where", "which", "while", "would", "answer", "mock", "mode", "uploaded",
+    "general", "knowledge",
 }
 
 LEAKAGE_MARKERS = [
@@ -32,6 +37,39 @@ LEAKAGE_MARKERS = [
     "<user_query>",
     "DO NOT extrapolate, assume, or draw from outside training knowledge",
 ]
+
+_NUMERIC_CLAIM_PATTERN = re.compile(r"\b\d+(?:[.,]\d+)?%?\b")
+_SENTENCE_SPLIT_PATTERN = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def _strip_citations(text: str, max_chunks: int) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        if _extract_refs_from_block(inner, max_chunks=max_chunks):
+            return ""
+        return match.group(0)
+
+    return SOURCE_BLOCK_PATTERN.sub(_replace, text)
+
+
+def _split_document_and_general_sections(answer: str) -> tuple[str, str]:
+    """Separate document-derived text from explicitly labeled General AI knowledge sections."""
+    doc_lines: List[str] = []
+    gen_lines: List[str] = []
+    in_general = False
+    for line in (answer or "").splitlines():
+        low = line.strip().lower()
+        if low.startswith("general ai knowledge:"):
+            in_general = True
+            gen_lines.append(line)
+            continue
+        if in_general and re.match(r"^(?:#{1,3}\s+)?(?:document\s+findings|source[s]?\s*:|conclusion)", low):
+            in_general = False
+        if in_general:
+            gen_lines.append(line)
+        else:
+            doc_lines.append(line)
+    return "\n".join(doc_lines), "\n".join(gen_lines)
 
 
 class OutputGuardrail:
@@ -51,12 +89,20 @@ class OutputGuardrail:
         chunks: List[RetrievedChunk],
     ) -> tuple[OutputValidationResult, List[CitationItem]]:
         """Validate LLM response against context chunks and return structured citations."""
-        citations, valid_indices, invalid_indices = CitationExtractor.extract_citations(
+        (
+            citations,
+            valid_indices,
+            invalid_indices,
+            page_mismatches,
+        ) = CitationExtractor.extract_citations_detailed(
             answer=answer,
             chunks=chunks,
         )
 
         warnings: List[str] = []
+        claim_warnings: List[str] = []
+        unverified_numbers: List[str] = []
+
         leakage_detected = any(marker in answer for marker in LEAKAGE_MARKERS)
         if leakage_detected:
             warnings.append("Suspected internal prompt or delimiter leakage detected in output.")
@@ -66,7 +112,12 @@ class OutputGuardrail:
                 f"LLM generated phantom citations not present in retrieved sources: {invalid_indices}"
             )
 
-        # Handle explicit safe refusals and honest Scenario C gap acknowledgements gracefully
+        if page_mismatches:
+            warnings.append(
+                f"Citation page mismatch detected for sources {page_mismatches}; authoritative retrieved metadata preserved."
+            )
+
+        # Handle explicit safe refusals and honest insufficient-evidence acknowledgements gracefully
         low_ans = answer.lower()
         is_honest_gap = (
             UNSUPPORTED_REFUSAL_MESSAGE.lower() in low_ans
@@ -82,11 +133,15 @@ class OutputGuardrail:
                         "do not contain",
                         "doesn't contain",
                         "does not contain",
+                        "do not specify",
+                        "does not specify",
                         "not mentioned in the uploaded",
                         "not discussed in the uploaded",
                         "no discussion of",
                         "do not appear to cover",
                         "doesn't appear to cover",
+                        "not enough evidence",
+                        "insufficient evidence",
                     )
                 )
             )
@@ -99,6 +154,7 @@ class OutputGuardrail:
                     grounding_score=1.0,
                     valid_citation_indices=valid_indices,
                     invalid_citation_indices=invalid_indices,
+                    page_mismatch_indices=page_mismatches,
                     warnings=warnings,
                     leakage_detected=leakage_detected,
                 ),
@@ -113,18 +169,28 @@ class OutputGuardrail:
                     grounding_score=0.0,
                     valid_citation_indices=[],
                     invalid_citation_indices=invalid_indices,
+                    page_mismatch_indices=page_mismatches,
                     warnings=warnings + ["Answer generated without supporting context passages."],
                     leakage_detected=leakage_detected,
                 ),
                 citations,
             )
 
-        # Compute lexical + numeric grounding score against retrieved context
+        doc_portion, gen_portion = _split_document_and_general_sections(answer)
+        if gen_portion:
+            _, gen_valid, _, _ = CitationExtractor.extract_citations_detailed(gen_portion, chunks)
+            if gen_valid:
+                claim_warnings.append(
+                    f"Document citations {gen_valid} appeared inside a General AI knowledge section."
+                )
+
+        # Compute lexical + numeric grounding score strictly on document-attributed portion
+        eval_text = doc_portion.strip() or answer
         context_text = " ".join(c.text.lower() for c in chunks)
         context_tokens = set(re.findall(r"\b\w+\b", context_text))
+        chunk_token_sets = [set(re.findall(r"\b\w+\b", (c.text or "").lower())) for c in chunks]
 
-        # Extract informative tokens (>= 4 chars or numeric) from answer, ignoring citations & boilerplate
-        cleaned_answer = re.sub(r"\[Source\s*\d+[^\]]*\]", "", answer, flags=re.IGNORECASE)
+        cleaned_answer = _strip_citations(eval_text, max_chunks=len(chunks))
         answer_tokens = [
             tok
             for tok in re.findall(r"\b\w+\b", cleaned_answer.lower())
@@ -137,13 +203,55 @@ class OutputGuardrail:
             supported_count = sum(1 for tok in answer_tokens if tok in context_tokens)
             grounding_score = round(supported_count / len(answer_tokens), 4)
 
-        # Penalize phantom citations in risk assessment
+        # Claim-to-chunk attribution check for sentences carrying [Source N]
+        for sentence in _SENTENCE_SPLIT_PATTERN.split(eval_text):
+            sent = sentence.strip()
+            if not sent:
+                continue
+            _, sent_valid, _, _ = CitationExtractor.extract_citations_detailed(sent, chunks)
+            if not sent_valid:
+                continue
+            sent_clean = _strip_citations(sent, max_chunks=len(chunks))
+            sent_tokens = [
+                tok
+                for tok in re.findall(r"\b\w+\b", sent_clean.lower())
+                if (len(tok) >= 4 or tok.isdigit()) and tok not in OUTPUT_STOPWORDS
+            ]
+            if len(sent_tokens) >= 3:
+                union_cited = set().union(*(chunk_token_sets[idx - 1] for idx in sent_valid if 1 <= idx <= len(chunk_token_sets)))
+                overlap = sum(1 for t in sent_tokens if t in union_cited) / len(sent_tokens)
+                if overlap < 0.25:
+                    claim_warnings.append(
+                        f"Weak claim-to-chunk support for citation(s) {sent_valid} (overlap={overlap:.2f})."
+                    )
+
+        # Numerical integrity check against retrieved evidence (ignore source numbers already stripped)
+        context_numbers = set(_NUMERIC_CLAIM_PATTERN.findall(context_text))
+        doc_numbers = _NUMERIC_CLAIM_PATTERN.findall(cleaned_answer)
+        for num in doc_numbers:
+            if num not in context_numbers and len(num) >= 2 and num not in unverified_numbers:
+                unverified_numbers.append(num)
+        if unverified_numbers:
+            warnings.append(
+                f"Numbers in document response absent from retrieved context: {unverified_numbers[:6]}"
+            )
+        if claim_warnings:
+            warnings.extend(claim_warnings)
+
+        # Penalize phantom citations, mismatched attributions, or unverified figures
         if invalid_indices:
             grounding_score = max(0.0, round(grounding_score - 0.25, 4))
+        if claim_warnings:
+            grounding_score = max(0.0, round(grounding_score - 0.1, 4))
 
         # Determine risk tier
         risk: Literal["low", "medium", "high"]
-        if grounding_score >= 0.55 and not invalid_indices and not leakage_detected:
+        if (
+            grounding_score >= 0.55
+            and not invalid_indices
+            and not leakage_detected
+            and not claim_warnings
+        ):
             risk = "low"
         elif grounding_score >= self.high_risk_threshold and not leakage_detected:
             risk = "medium"
@@ -162,6 +270,9 @@ class OutputGuardrail:
                 grounding_score=grounding_score,
                 valid_citation_indices=valid_indices,
                 invalid_citation_indices=invalid_indices,
+                page_mismatch_indices=page_mismatches,
+                claim_attribution_warnings=claim_warnings,
+                unverified_numbers=unverified_numbers,
                 warnings=warnings,
                 leakage_detected=leakage_detected,
             ),

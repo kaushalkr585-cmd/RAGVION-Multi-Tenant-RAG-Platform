@@ -50,8 +50,9 @@ interface TelemetryViewProps {
   sessionEvaluations?: SessionQueryEvaluation[];
   benchmarkReport: BenchmarkRunResponse | null;
   benchmarkProgress?: BenchmarkRunResponse | null;
+  cancellingBenchmark?: boolean;
   onRunBenchmark: (datasetId?: string) => Promise<void>;
-  onCancelBenchmark?: () => void;
+  onCancelBenchmark?: () => Promise<void> | void;
   onResumeBenchmark?: (runId: string) => Promise<void>;
   onCreateDataset: (payload: {
     name: string;
@@ -247,6 +248,7 @@ export function TelemetryView({
   sessionEvaluations = [],
   benchmarkReport,
   benchmarkProgress,
+  cancellingBenchmark = false,
   onRunBenchmark,
   onCancelBenchmark,
   onResumeBenchmark,
@@ -299,16 +301,26 @@ export function TelemetryView({
     ? runs.find((run) => run.id === selectedRunId) || runs[0]
     : runs.find((run) => run.status === "completed" && run.strategy_summaries.length > 0) || runs[0];
   const useCurrentReport = !selectedRunId && !!benchmarkReport;
+  const displayedRun = useCurrentReport ? benchmarkReport : null;
+  const displayedStatus = displayedRun?.status || latestRun?.status || "";
+  const isDisplayedPartial = Boolean(
+    (useCurrentReport ? benchmarkReport?.is_partial : latestRun?.is_partial) ||
+    ["running", "cancellation_requested", "cancelled", "partially_completed"].includes(displayedStatus)
+  );
   const recommendedStrategy =
     (useCurrentReport ? benchmarkReport?.recommended_strategy : latestRun?.recommended_strategy) || "";
   const activeSummaryList =
-    (useCurrentReport ? benchmarkReport?.strategy_summaries : latestRun?.strategy_summaries) || [];
+    (useCurrentReport
+      ? benchmarkReport?.strategy_summaries?.length
+        ? benchmarkReport.strategy_summaries
+        : benchmarkProgress?.strategy_summaries
+      : latestRun?.strategy_summaries) || [];
   const topStrategySummary =
     activeSummaryList.find((s) => s.strategy_name === recommendedStrategy) ||
     activeSummaryList[0];
   const topScoreDisplay = topStrategySummary?.overall_rag_score?.toFixed(3) || "—";
   const topStrategyDisplay = recommendedStrategy || "Not yet evaluated";
-  const displayedRunId = useCurrentReport ? benchmarkReport?.benchmark_id : latestRun?.id;
+  const displayedRunId = useCurrentReport ? (benchmarkReport?.benchmark_id || benchmarkProgress?.benchmark_id) : latestRun?.id;
   const newestRun = runs[0];
   const recoveryRun = newestRun && ["partially_completed", "failed", "cancelled"].includes(newestRun.status)
     ? { id: newestRun.id, status: newestRun.status, error: newestRun.error_details, progress: newestRun.progress }
@@ -329,11 +341,11 @@ export function TelemetryView({
     ? benchmarkReport ? 1 : 0
     : evaluationHistoryStats?.total_runs ?? runs.length;
   const completedRunCount = isGuest
-    ? benchmarkReport ? 1 : 0
+    ? benchmarkReport?.status === "completed" ? 1 : 0
     : evaluationHistoryStats?.completed_runs ?? runs.filter((run) => run.status === "completed").length;
   const failedRunCount = isGuest
-    ? 0
-    : evaluationHistoryStats?.failed_runs ?? runs.filter((run) => run.status === "failed").length;
+    ? benchmarkReport?.status === "failed" ? 1 : 0
+    : evaluationHistoryStats?.failed_runs ?? runs.filter((run) => run.status === "failed" || run.status === "partially_completed").length;
   const finishedRunCount = completedRunCount + failedRunCount;
   const evaluationSuccessRate = finishedRunCount > 0
     ? `${((completedRunCount / finishedRunCount) * 100).toFixed(0)}%`
@@ -502,39 +514,240 @@ export function TelemetryView({
         </div>
       </div>
 
-      {benchmarkLoading && benchmarkProgress && (
-        <section className={`${surfaceClass} px-4 py-3`} aria-live="polite">
-          <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-ink">Evaluation progress</div>
-              <div className="text-[11px] text-muted mt-1">
-                {benchmarkProgress.progress?.completed || 0} / {benchmarkProgress.progress?.total || benchmarkProgress.total_test_samples} cases completed
-                {` · ${benchmarkProgress.progress?.running || 0} running · ${benchmarkProgress.progress?.pending ?? 0} pending · ${benchmarkProgress.progress?.failed || 0} failed`}
+      {(() => {
+        const progressSnapshot = benchmarkProgress || (benchmarkLoading ? benchmarkReport : null);
+        if (!progressSnapshot) return null;
+
+        const prog = progressSnapshot.progress || {};
+        const runStatus = progressSnapshot.status || (benchmarkLoading ? "running" : "completed");
+        const isCancelling = cancellingBenchmark || runStatus === "cancellation_requested";
+        const isCancelled = runStatus === "cancelled";
+        const isCompleted = runStatus === "completed";
+        const isFailed = runStatus === "failed";
+        const isPartialDone = runStatus === "partially_completed";
+        const isActive =
+          benchmarkLoading ||
+          runStatus === "queued" ||
+          runStatus === "running" ||
+          runStatus === "cancellation_requested";
+
+        const totalCases = Number(prog.total_cases ?? prog.total ?? progressSnapshot.total_test_samples ?? 0);
+        const completedCases = Number(prog.completed_cases ?? prog.completed ?? 0);
+        const failedCases = Number(prog.failed_cases ?? prog.failed ?? 0);
+        const skippedCases = Number(prog.skipped_cases ?? prog.skipped ?? 0);
+        const cancelledCases = Number(prog.cancelled_cases ?? prog.cancelled ?? 0);
+        const runningCases = Number(prog.running_cases ?? prog.running ?? 0);
+        const terminalCases = Number(
+          prog.terminal_cases ?? (completedCases + failedCases + skippedCases + cancelledCases)
+        );
+        const pendingCases = Number(
+          prog.pending_cases ?? prog.pending ?? Math.max(0, totalCases - terminalCases - runningCases)
+        );
+        const progressPct =
+          typeof prog.progress_percentage === "number"
+            ? Math.min(100, Math.max(0, prog.progress_percentage))
+            : totalCases > 0
+            ? Math.min(100, Math.round(((terminalCases / totalCases) * 1000)) / 10)
+            : 0;
+
+        const formatClock = (seconds: number) => {
+          const totalSec = Math.max(0, Math.floor(seconds));
+          const hrs = Math.floor(totalSec / 3600);
+          const mins = Math.floor((totalSec % 3600) / 60);
+          const secs = totalSec % 60;
+          if (hrs > 0) return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+          return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+        };
+
+        const startedRef = progressSnapshot.started_at || progressSnapshot.timestamp;
+        const liveElapsedSec =
+          typeof prog.elapsed_seconds === "number" && !isActive
+            ? prog.elapsed_seconds
+            : startedRef
+            ? Math.max(0, (clockNow - new Date(startedRef).getTime()) / 1000)
+            : Number(prog.elapsed_seconds ?? 0);
+        const elapsedFormatted =
+          !isActive && prog.elapsed_time ? prog.elapsed_time : formatClock(liveElapsedSec);
+
+        const etaSeconds =
+          typeof prog.estimated_remaining_seconds === "number"
+            ? prog.estimated_remaining_seconds
+            : terminalCases > 0 && pendingCases + runningCases > 0 && liveElapsedSec > 0
+            ? (liveElapsedSec / terminalCases) * (pendingCases + runningCases)
+            : null;
+        const etaFormatted =
+          isCancelled || isCompleted || isFailed || isPartialDone
+            ? null
+            : prog.estimated_remaining_time || (etaSeconds !== null ? formatClock(etaSeconds) : "Calculating...");
+
+        const statusHeading = isCancelling
+          ? "Cancelling evaluation..."
+          : isCancelled
+          ? "Evaluation cancelled"
+          : isCompleted
+          ? "Evaluation completed successfully"
+          : isFailed
+          ? "Evaluation failed"
+          : isPartialDone
+          ? "Evaluation partially completed"
+          : runStatus === "queued"
+          ? "Evaluation queued"
+          : "Evaluation progress";
+
+        const strategyLabels: Record<string, string> = {
+          dense: "Dense",
+          bm25: "BM25",
+          hybrid: "Hybrid",
+          hybrid_rerank: "Hybrid + Rerank",
+        };
+        const strategyEntries = Object.entries(prog.strategy_progress || {});
+
+        return (
+          <section className={`${surfaceClass} px-4 py-3.5 space-y-3`} aria-live="polite" data-eval-status={runStatus}>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  {isActive && <Loader2 className="w-3.5 h-3.5 animate-spin text-ink/80 shrink-0" />}
+                  {isCompleted && <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0" />}
+                  {isCancelled && <XCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                  {isFailed && <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />}
+                  <span className="text-xs font-semibold text-ink uppercase tracking-[0.04em]">
+                    {statusHeading}
+                  </span>
+                  <span className="text-xs font-mono font-semibold tabular-nums text-ink">
+                    {progressPct.toFixed(0)}%
+                  </span>
+                  {prog.current_strategy && isActive && !isCancelling && (
+                    <span className="px-2 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.08] text-[10.5px] font-mono text-secondary">
+                      Strategy: {strategyLabels[prog.current_strategy] || prog.current_strategy}
+                    </span>
+                  )}
+                </div>
+
+                <div className="text-[11.5px] text-secondary mt-1.5 font-mono tabular-nums">
+                  {completedCases} / {totalCases} cases completed
+                  {` · ${runningCases} Running · ${pendingCases} Pending · ${failedCases} Failed`}
+                  {cancelledCases > 0 ? ` · ${cancelledCases} Cancelled` : ""}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted mt-1 font-mono tabular-nums">
+                  <span>Elapsed: {elapsedFormatted}</span>
+                  {etaFormatted !== null && <span>Estimated remaining: {etaFormatted}</span>}
+                  {prog.stage && isActive && (
+                    <span className="font-sans text-muted/90 truncate max-w-[340px]">
+                      {prog.stage}
+                    </span>
+                  )}
+                </div>
               </div>
-              <div className="text-[10px] text-muted mt-1">
-                {(() => {
-                  const elapsed = Math.floor(Math.max(0, clockNow - new Date(benchmarkProgress.timestamp).getTime()) / 1000);
-                  return `Elapsed ${Math.floor(elapsed / 60)}m ${elapsed % 60}s`;
-                })()}
+
+              <div className="flex items-center gap-2 shrink-0">
+                {isActive && onCancelBenchmark && (
+                  <button
+                    type="button"
+                    onClick={() => void onCancelBenchmark()}
+                    disabled={isCancelling}
+                    className="h-7 px-3 rounded-lg border border-black/[0.14] dark:border-white/[0.16] text-[11px] font-medium text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.07] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    {isCancelling && <Loader2 className="w-3 h-3 animate-spin" />}
+                    <span>{isCancelling ? "Cancelling..." : "Cancel"}</span>
+                  </button>
+                )}
+                {(isCancelled || isFailed || isPartialDone) && onResumeBenchmark && progressSnapshot.benchmark_id && (
+                  <button
+                    type="button"
+                    onClick={() => void onResumeBenchmark(progressSnapshot.benchmark_id)}
+                    disabled={benchmarkLoading}
+                    className="h-7 px-3 rounded-lg border border-black/[0.14] dark:border-white/[0.16] text-[11px] font-medium text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.07] disabled:opacity-50 transition cursor-pointer"
+                  >
+                    {isFailed ? "Retry Evaluation" : "Resume Remaining"}
+                  </button>
+                )}
               </div>
-              {benchmarkProgress.progress?.last_heartbeat_at && (
-                <div className="text-[10px] text-muted mt-1">Last backend update {new Date(benchmarkProgress.progress.last_heartbeat_at).toLocaleTimeString()}</div>
-              )}
             </div>
-            {onCancelBenchmark && <button type="button" onClick={onCancelBenchmark} className="shrink-0 text-[11px] text-muted hover:text-ink underline underline-offset-2">Cancel</button>}
-          </div>
-          <div className="mt-3 h-1.5 rounded-full bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
-            <div className="h-full bg-ink/70 transition-[width] duration-300" style={{ width: `${Math.min(100, Math.round(100 * ((benchmarkProgress.progress?.completed || 0) + (benchmarkProgress.progress?.failed || 0)) / Math.max(1, benchmarkProgress.progress?.total || benchmarkProgress.total_test_samples)))}%` }} />
-          </div>
-          {benchmarkProgress.progress?.strategy_progress && (
-            <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-muted">
-              {Object.entries(benchmarkProgress.progress.strategy_progress).map(([strategy, progress]) => (
-                <span key={strategy}><span className="text-ink/80">{strategy}</span> {progress.completed}/{progress.total}{progress.failed ? ` · ${progress.failed} failed` : ""}</span>
-              ))}
+
+            <div className="h-2 rounded-full bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
+              <div
+                className={`h-full transition-[width] duration-300 ${
+                  isCancelled
+                    ? "bg-amber-400/80"
+                    : isFailed
+                    ? "bg-red-400/80"
+                    : isCompleted
+                    ? "bg-emerald-500/80"
+                    : "bg-ink/80"
+                }`}
+                style={{ width: `${progressPct}%` }}
+              />
             </div>
-          )}
-        </section>
-      )}
+
+            {strategyEntries.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-0.5">
+                {strategyEntries.map(([strategy, sp]) => {
+                  const st = sp.status || (sp.running > 0 ? "running" : sp.completed + sp.failed + (sp.cancelled || 0) >= sp.total ? "completed" : "queued");
+                  const doneCount = sp.completed;
+                  const pct =
+                    typeof sp.progress_percentage === "number"
+                      ? sp.progress_percentage
+                      : sp.total > 0
+                      ? Math.round(((sp.completed + sp.failed + (sp.cancelled || 0)) / sp.total) * 100)
+                      : 0;
+                  const stLabel =
+                    st === "running"
+                      ? "Running"
+                      : st === "completed"
+                      ? "Completed"
+                      : st === "failed"
+                      ? "Failed"
+                      : st === "cancelled"
+                      ? "Cancelled"
+                      : "Queued";
+                  return (
+                    <div
+                      key={strategy}
+                      className="rounded-lg border border-black/[0.06] dark:border-white/[0.07] bg-black/[0.015] dark:bg-white/[0.02] px-2.5 py-2"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-medium text-ink truncate">
+                          {strategyLabels[strategy] || strategy}
+                        </span>
+                        <span className="font-mono text-[10px] text-muted shrink-0">
+                          {doneCount}/{sp.total} · {stLabel}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 h-1 rounded-full bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
+                        <div
+                          className={`h-full transition-[width] duration-300 ${
+                            st === "cancelled"
+                              ? "bg-amber-400/75"
+                              : st === "failed"
+                              ? "bg-red-400/75"
+                              : st === "completed"
+                              ? "bg-emerald-500/75"
+                              : "bg-ink/70"
+                          }`}
+                          style={{ width: `${Math.min(100, pct)}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {isCancelled && (
+              <p className="text-[11px] text-muted m-0">
+                Incomplete evaluation — {completedCases} completed results preserved cleanly; unfinished cases marked cancelled.
+              </p>
+            )}
+            {isFailed && progressSnapshot.error_details && (
+              <p className="text-[11px] text-red-500 dark:text-red-400 m-0">
+                {progressSnapshot.error_details}
+              </p>
+            )}
+          </section>
+        );
+      })()}
 
       {(benchmarkProgress?.progress?.performance || latestRun?.progress?.performance) && (() => {
         const performance = benchmarkProgress?.progress?.performance || latestRun?.progress?.performance;
@@ -694,6 +907,11 @@ export function TelemetryView({
               <h2 className="text-[13.5px] font-semibold text-ink m-0">
                 RAGAS Strategy Evaluation Matrix
               </h2>
+              {isDisplayedPartial && activeSummaryList.length > 0 && (
+                <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                  Partial results (incomplete run)
+                </span>
+              )}
               {displayedRunId && <span title={displayedRunId} className="hidden sm:inline max-w-[200px] truncate text-[11px] font-mono text-muted">{displayedRunId}</span>}
             </div>
             {runs.length > 0 && (

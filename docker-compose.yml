@@ -49,6 +49,7 @@ services:
     environment:
       APP_ENV: ${APP_ENV:-development}
       DEBUG: "false"
+      EVALUATION_EMBEDDED_WORKER: "false"
       DATABASE_URL: postgresql+psycopg2://ragvion:${POSTGRES_PASSWORD:-ragvion_local_only}@postgres:5432/ragvion
       QDRANT_URL: http://qdrant:6333
       QDRANT_API_KEY: ""
@@ -72,6 +73,7 @@ services:
     environment:
       APP_ENV: ${APP_ENV:-development}
       DEBUG: "false"
+      EVALUATION_EMBEDDED_WORKER: "false"
       DATABASE_URL: postgresql+psycopg2://ragvion:${POSTGRES_PASSWORD:-ragvion_local_only}@postgres:5432/ragvion
       QDRANT_URL: http://qdrant:6333
       QDRANT_API_KEY: ""
@@ -111,6 +113,7 @@ services:
     environment:
       APP_ENV: ${APP_ENV:-development}
       DEBUG: "false"
+      EVALUATION_EMBEDDED_WORKER: "false"
       DATABASE_URL: postgresql+psycopg2://ragvion:${POSTGRES_PASSWORD:-ragvion_local_only}@postgres:5432/ragvion
       QDRANT_URL: http://qdrant:6333
       QDRANT_API_KEY: ""

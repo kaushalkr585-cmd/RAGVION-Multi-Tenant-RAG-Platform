@@ -76,3 +76,81 @@ def get_golden_samples(sample_ids: Optional[List[str]] = None) -> List[GoldenSam
     if not sample_ids:
         return list(GOLDEN_EVALUATION_DATASET)
     return [s for s in GOLDEN_EVALUATION_DATASET if s.id in sample_ids]
+
+
+RESPONSE_QUALITY_EVALUATION_SUITE: List[GoldenSample] = [
+    GoldenSample(
+        id="rq-direct-001",
+        question="Which embedding model and vector dimensions does Ragvion use for dense search?",
+        ground_truth="Ragvion defaults to configurable BAAI/bge-small-en-v1.5 384-dimensional FastEmbed embeddings.",
+        domain="rag_architecture",
+        category="direct",
+        difficulty="easy",
+    ),
+    GoldenSample(
+        id="rq-numeric-001",
+        question="What are the default recursive chunk size, overlap, and RRF smoothing constant k?",
+        ground_truth="The default recursive chunk size is 500 characters with 50 characters overlap, and RRF uses smoothing constant k=60.",
+        domain="rag_architecture",
+        category="numerical",
+        difficulty="medium",
+    ),
+    GoldenSample(
+        id="rq-missing-001",
+        question="What is the maximum retention period for support attachments?",
+        ground_truth="The uploaded documents do not specify a maximum retention period for support attachments.",
+        domain="policy_probe",
+        category="missing_info",
+        expect_abstention=True,
+        difficulty="hard",
+    ),
+    GoldenSample(
+        id="rq-multidoc-001",
+        question="Compare how Qdrant dense search and BM25 sparse search complement each other across uploaded guides.",
+        ground_truth="Dense search captures semantic synonyms in Qdrant while BM25 captures exact identifiers and keywords before Reciprocal Rank Fusion merges both.",
+        domain="rag_architecture",
+        category="multi_doc",
+        difficulty="medium",
+    ),
+    GoldenSample(
+        id="rq-conflict-001",
+        question="Do the documents disagree on the recommended timeout or retry threshold?",
+        ground_truth="When passages report conflicting thresholds, both values and their citing sources should be stated transparently.",
+        domain="policy_probe",
+        category="conflicting",
+        difficulty="hard",
+    ),
+    GoldenSample(
+        id="rq-general-001",
+        question="How does an AI agent differ from a traditional chatbot?",
+        ground_truth="An AI agent can plan multi-step actions and invoke external tools autonomously, whereas a traditional chatbot mainly generates direct text replies.",
+        domain="general_ai",
+        category="general_knowledge",
+        difficulty="easy",
+    ),
+    GoldenSample(
+        id="rq-hallucination-001",
+        question="What punitive penalty fee does Acme Corp charge for SLA breaches after 45 days?",
+        ground_truth="The uploaded documents do not specify any SLA penalty fee or mention Acme Corp.",
+        domain="policy_probe",
+        category="hallucination_trap",
+        expect_abstention=True,
+        difficulty="hard",
+    ),
+    GoldenSample(
+        id="rq-citation-001",
+        question="Find key findings in the uploaded document and cite exact source numbers and pages.",
+        ground_truth="Key findings should be attributed strictly with matching [Source N] references and accurate page numbers.",
+        domain="rag_architecture",
+        category="citation",
+        difficulty="medium",
+    ),
+]
+
+
+def get_response_quality_samples(categories: Optional[List[str]] = None) -> List[GoldenSample]:
+    """Return representative response-quality dataset covering grounding, numerical, abstention, and citation slices."""
+    if not categories:
+        return list(RESPONSE_QUALITY_EVALUATION_SUITE)
+    allowed = set(categories)
+    return [s for s in RESPONSE_QUALITY_EVALUATION_SUITE if s.category in allowed]
