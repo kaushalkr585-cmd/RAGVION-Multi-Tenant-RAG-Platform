@@ -160,31 +160,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         asyncio.create_task(_prewarm_reranker())
 
-    embedded_stop: asyncio.Event | None = None
-    embedded_tasks: list[asyncio.Task[None]] = []
     if settings.EVALUATION_EMBEDDED_WORKER and settings.APP_ENV != "testing":
         try:
-            from app.api.deps import build_rag_evaluator
-            from app.worker import _lease_reaper, _worker_id, _worker_loop
+            from app.worker import start_embedded_workers
 
-            embedded_stop = asyncio.Event()
-            embedded_eval = build_rag_evaluator()
-            embedded_tasks = [
-                asyncio.create_task(_worker_loop(f"embedded:{_worker_id()}", embedded_stop, embedded_eval)),
-                asyncio.create_task(_lease_reaper(embedded_stop)),
-            ]
+            start_embedded_workers()
             logger.info("Embedded evaluation worker started.")
         except Exception as worker_err:
             logger.warning(f"Embedded evaluation worker unavailable: {worker_err}")
 
     yield
 
-    if embedded_stop is not None:
-        embedded_stop.set()
-        for t in embedded_tasks:
-            if not t.done():
-                t.cancel()
-        await asyncio.gather(*embedded_tasks, return_exceptions=True)
+    if settings.EVALUATION_EMBEDDED_WORKER and settings.APP_ENV != "testing":
+        try:
+            from app.worker import stop_embedded_workers
+
+            await stop_embedded_workers()
+        except Exception:
+            pass
 
     if get_metrics_evaluator.cache_info().currsize:
         judge = get_metrics_evaluator().llm

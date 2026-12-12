@@ -9,7 +9,8 @@
     "lint": "node node_modules/eslint/bin/eslint.js src",
     "test:stream": "node --test scripts/smooth-stream.test.mjs",
     "test:suggestions": "node --test scripts/suggestions.test.mjs",
-    "test:eval-sync": "node --test scripts/evaluation-sync.test.mjs"
+    "test:eval-sync": "node --test scripts/evaluation-sync.test.mjs",
+    "test:provenance": "node --test scripts/provenance.test.mjs"
   },
   "dependencies": {
     "katex": "^0.19.1",

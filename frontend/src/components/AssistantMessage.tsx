@@ -11,13 +11,19 @@ import {
   FileText,
   Activity,
 } from "@/components/icons";
-import { ChatMessage, CitationItem } from "@/lib/types";
+import { ChatMessage, CitationItem, GenerationConfig } from "@/lib/types";
 import { formatMessageTimestamp } from "@/lib/formatMessageTimestamp";
+import {
+  FALLBACK_EXPLANATION_TEXT,
+  getSourceBadgeInfo,
+  HYBRID_EXPLANATION_TEXT,
+  isPostRetrievalGeneralFallback as checkIsGeneralFallback,
+  resolveResponseAnswerSource,
+} from "@/lib/provenance";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { RagvionLogo } from "./shared/RagvionLogo";
 import { ThinkingIndicator } from "./ThinkingIndicator";
 import { FeedbackPopover } from "./FeedbackPopover";
-import { GenerationConfig } from "@/lib/types";
 
 interface AssistantMessageProps {
   message: ChatMessage;
@@ -64,13 +70,14 @@ export const AssistantMessage = React.memo(
   const citations = meta?.citations || [];
   const followUps = meta?.suggested_follow_ups || [];
   const traceId = meta?.trace_id;
-  const sourceTypes = meta?.source_types || [];
-  const sourceLabels = {
-    document: "Uploaded documents",
-    general_knowledge: "General AI knowledge",
-    conversation_context: "Conversation context",
-  } as const;
-  const sourceLabel = sourceTypes.map((source) => sourceLabels[source]).join(" + ") || null;
+  const provenance = meta?.provenance || meta?.guardrails?.provenance || null;
+
+  const resolvedAnswerSource = resolveResponseAnswerSource(meta);
+  const activeBadge = getSourceBadgeInfo(resolvedAnswerSource);
+  const isPostRetrievalGeneralFallback = checkIsGeneralFallback(meta);
+  const checkedDocNames = (provenance?.retrieved_document_references || [])
+    .map((ref) => ref.filename)
+    .filter(Boolean);
 
   const formatDuration = (ms: number) => {
     if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
@@ -172,9 +179,13 @@ export const AssistantMessage = React.memo(
         <div className="flex items-center gap-2">
           <RagvionLogo showWordmark={false} size="xs" />
           <span className="font-sans font-semibold text-ink text-[13px] tracking-tight">Ragvion</span>
-          {sourceLabel && !isStreaming && (
-            <span className="font-sans text-[10px] text-muted" aria-label={`Answer source: ${sourceLabel}`}>
-              {sourceLabel}
+          {activeBadge && !isStreaming && (
+            <span
+              className={`font-sans text-[10.5px] font-medium px-2 py-0.5 rounded-full border ${activeBadge.badgeClass}`}
+              data-answer-source={resolvedAnswerSource || undefined}
+              aria-label={`Answer source: ${activeBadge.label}`}
+            >
+              {activeBadge.label}
             </span>
           )}
           {isStreaming && message.content && (
@@ -205,6 +216,28 @@ export const AssistantMessage = React.memo(
 
       {/* Main Content Area — Full comfortable reading width */}
       <div className="text-ink">
+        {!isStreaming && isPostRetrievalGeneralFallback && (
+          <div
+            role="note"
+            className="mb-3 rounded-xl border border-[var(--border-subtle)] bg-stone/50 dark:bg-white/[0.04] px-3.5 py-2.5 text-[12px] text-secondary leading-relaxed"
+          >
+            <span>{FALLBACK_EXPLANATION_TEXT}</span>
+            {checkedDocNames.length > 0 && (
+              <span className="block mt-1 text-[11px] text-muted truncate">
+                Checked: {checkedDocNames.slice(0, 4).join(", ")}
+                {checkedDocNames.length > 4 ? ` +${checkedDocNames.length - 4} more` : ""}
+              </span>
+            )}
+          </div>
+        )}
+        {!isStreaming && resolvedAnswerSource === "HYBRID" && (
+          <div
+            role="note"
+            className="mb-3 rounded-xl border border-sky-500/20 bg-sky-500/[0.06] px-3.5 py-2 text-[11.5px] text-secondary leading-relaxed"
+          >
+            {HYBRID_EXPLANATION_TEXT}
+          </div>
+        )}
         <div>
           {message.content ? (
             <div data-ask-selection-scope="chat-message" className={isStreaming ? "assistant-stream-enter" : undefined}>

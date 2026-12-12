@@ -41,15 +41,26 @@ def test_query_router_classifications() -> None:
         assert dec.mode == "general_chat"
         assert dec.skip_retrieval is True
 
-    # Product architecture and common general questions do not probe unrelated documents.
+    # Product architecture & open-domain queries run retrieval-first when workspace documents
+    # exist (so uploaded guides/books answer cleanly with citations), falling back to
+    # general knowledge when docs lack evidence; in General AI Mode or empty workspace, skip retrieval.
     platform_dec = router.classify(
         "How does Ragvion's hybrid retrieval pipeline work?",
         has_user_documents=True,
         is_llm_live=True,
     )
-    assert platform_dec.mode == "general_chat"
-    assert platform_dec.skip_retrieval is True
-    assert platform_dec.allow_general_fallback is False
+    assert platform_dec.mode == "rag"
+    assert platform_dec.skip_retrieval is False
+    assert platform_dec.allow_general_fallback is True
+
+    platform_gen_dec = router.classify(
+        "How does Ragvion's hybrid retrieval pipeline work?",
+        has_user_documents=True,
+        is_llm_live=True,
+        knowledge_mode="general_ai",
+    )
+    assert platform_gen_dec.mode == "general_chat"
+    assert platform_gen_dec.skip_retrieval is True
 
     offline_no_docs_dec = router.classify(
         "How does Ragvion's hybrid retrieval pipeline work?",
@@ -59,11 +70,12 @@ def test_query_router_classifications() -> None:
     assert offline_no_docs_dec.mode == "general_chat"
     assert offline_no_docs_dec.skip_retrieval is True
 
-    # Known open-domain questions use general chat without vector retrieval.
+    # Open-domain queries with active documents also follow retrieval-first in hybrid mode,
+    # allowing fallback if retrieved documents are unrelated.
     dec_probe = router.classify("What is Python?", has_user_documents=True, is_llm_live=True)
-    assert dec_probe.mode == "general_chat"
-    assert dec_probe.skip_retrieval is True
-    assert dec_probe.allow_general_fallback is False
+    assert dec_probe.mode == "rag"
+    assert dec_probe.skip_retrieval is False
+    assert dec_probe.allow_general_fallback is True
 
     # An explicitly selected file is a document request even when the wording is broad.
     selected_doc = router.classify(
@@ -342,16 +354,19 @@ def test_adaptive_general_fallback_vs_irrelevant_document_refusal(client: TestCl
         headers=headers,
     )
 
-    with patch("app.retrieval.hybrid.HybridRetriever.search_with_metrics") as mock_search:
-        general_resp = client.post(
-            "/api/v1/chat/completions",
-            json={"message": "How does hybrid retrieval work?"},
-            headers=headers,
-        )
+    general_resp = client.post(
+        "/api/v1/chat/completions",
+        json={"message": "How does hybrid retrieval work?"},
+        headers=headers,
+    )
     assert general_resp.status_code == 200
-    assert general_resp.json()["conversation_mode"] == "general_chat"
-    assert general_resp.json()["source_types"] == ["general_knowledge"]
-    mock_search.assert_not_called()
+    gen_body = general_resp.json()
+    assert gen_body["conversation_mode"] == "general_chat"
+    assert gen_body["source_types"] == ["general_knowledge"]
+    assert gen_body["guardrails"]["response_mode"] == "GENERAL_KNOWLEDGE"
+    assert gen_body["provenance"]["answer_source"] == "GENERAL_KNOWLEDGE"
+    assert gen_body["provenance"]["general_knowledge_used"] is True
+    assert gen_body["provenance"]["evidence_available"] is False
 
     # Irrelevant explicit document question MUST still produce honest Unsupported Scope
     doc_resp = client.post(

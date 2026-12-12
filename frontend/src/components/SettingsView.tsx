@@ -19,6 +19,7 @@ import {
   User,
 } from "@/components/icons";
 import {
+  KnowledgeMode,
   RagvionPreferences,
   ThemeMode,
   UserAccountState,
@@ -386,6 +387,66 @@ export function SettingsView({
                 <p className="text-xs text-muted mt-1 m-0">
                   Control prompt safety, PII masking in telemetry traces, and A/B experiment routing.
                 </p>
+              </div>
+
+              <div className="paper-card rounded-2xl p-4 sm:p-5 space-y-3">
+                <div>
+                  <div className="font-medium text-ink text-[13.5px]">Answer Knowledge &amp; Fallback Mode</div>
+                  <div className="text-xs text-secondary mt-0.5">
+                    Configure whether Ragvion falls back to clearly labeled general AI knowledge when uploaded documents lack evidence.
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5" role="radiogroup" aria-label="Default Knowledge Mode">
+                  {(
+                    [
+                      {
+                        id: "hybrid_knowledge",
+                        title: "Hybrid Knowledge Mode",
+                        badge: "Default",
+                        desc: "Searches documents first, then supplements with clearly labeled General AI knowledge if evidence is missing.",
+                      },
+                      {
+                        id: "strict_document",
+                        title: "Strict Document Mode",
+                        badge: null,
+                        desc: "Stays strictly document-grounded and returns Insufficient Evidence when files lack an answer.",
+                      },
+                      {
+                        id: "general_ai",
+                        title: "General AI Mode",
+                        badge: null,
+                        desc: "Answers directly from general model knowledge without searching uploaded files.",
+                      },
+                    ] as Array<{ id: KnowledgeMode; title: string; badge: string | null; desc: string }>
+                  ).map((opt) => {
+                    const currentMode = prefs.knowledge_mode || "hybrid_knowledge";
+                    const selected = currentMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => updatePref("knowledge_mode", opt.id)}
+                        className={`p-3 rounded-xl border text-left transition cursor-pointer flex flex-col gap-1 ${
+                          selected
+                            ? "border-ink/40 bg-[var(--surface-stone)]"
+                            : "border-[var(--border-subtle)] bg-paper hover:bg-[var(--surface-hover)]"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-ink">{opt.title}</span>
+                          {opt.badge && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-black/[0.06] dark:bg-white/[0.08] text-muted">
+                              {opt.badge}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] text-secondary leading-snug">{opt.desc}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               <div className="paper-card rounded-2xl px-5 divide-y divide-[var(--border-subtle)] text-sm">

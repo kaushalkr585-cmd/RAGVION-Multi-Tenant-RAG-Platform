@@ -165,6 +165,17 @@ export function shouldAcceptEvaluationSnapshot(
   if (!current) return true;
   if (current.benchmark_id !== incoming.benchmark_id) return true;
 
+  const curEpoch = typeof current.lifecycle_epoch === "number" ? current.lifecycle_epoch : null;
+  const nextEpoch = typeof incoming.lifecycle_epoch === "number" ? incoming.lifecycle_epoch : null;
+  if (curEpoch !== null && nextEpoch !== null) {
+    if (nextEpoch < curEpoch) {
+      return false;
+    }
+    if (nextEpoch > curEpoch) {
+      return true;
+    }
+  }
+
   const curStatus: EvaluationRunStatus | string = current.status || "queued";
   const nextStatus: EvaluationRunStatus | string = incoming.status || "queued";
 
@@ -192,6 +203,15 @@ export function shouldAcceptEvaluationSnapshot(
     const pausedTs = parseTimestampMs(current.paused_at || current.last_updated);
     const nextResumedTs = parseTimestampMs(incoming.resumed_at);
     if (!nextResumedTs || (pausedTs !== null && nextResumedTs <= pausedTs)) {
+      return false;
+    }
+  }
+
+  // Within a resume transition, an older paused snapshot from before resumed_at must never regress UI back to paused
+  if (curStatus === "resuming" && nextStatus === "paused") {
+    const curResumedTs = parseTimestampMs(current.resumed_at || current.last_updated);
+    const nextPausedTs = parseTimestampMs(incoming.paused_at || incoming.last_updated);
+    if (curResumedTs !== null && nextPausedTs !== null && nextPausedTs <= curResumedTs) {
       return false;
     }
   }

@@ -25,7 +25,7 @@ from tests.helpers import register_and_login
 
 
 def test_specific_policy_and_retention_queries_do_not_silently_fallback_to_general() -> None:
-    """Policy/retention/SLA queries when workspace has documents must stay strict (no generic guesses)."""
+    """Policy/retention/SLA queries stay strict in strict_document mode and retrieve-first in hybrid mode."""
     router = QueryRouter()
 
     for q in [
@@ -33,16 +33,36 @@ def test_specific_policy_and_retention_queries_do_not_silently_fallback_to_gener
         "What SLA uptime guarantee applies to Enterprise accounts?",
         "What is the maximum attachment storage quota in our policy?",
     ]:
-        dec = router.classify(q, has_user_documents=True, is_llm_live=True)
-        assert dec.mode == "rag"
-        assert dec.skip_retrieval is False
-        assert dec.explicit_doc_intent is True
-        assert dec.allow_general_fallback is False
+        strict_dec = router.classify(
+            q,
+            has_user_documents=True,
+            is_llm_live=True,
+            knowledge_mode="strict_document",
+        )
+        assert strict_dec.mode == "rag"
+        assert strict_dec.skip_retrieval is False
+        assert strict_dec.explicit_doc_intent is True
+        assert strict_dec.allow_general_fallback is False
 
-    # Pure conceptual/general questions still route to general_chat cleanly
-    gen = router.classify("How does an AI agent differ from a traditional chatbot?", has_user_documents=True, is_llm_live=True)
-    assert gen.mode == "general_chat"
-    assert gen.skip_retrieval is True
+        hybrid_dec = router.classify(
+            q,
+            has_user_documents=True,
+            is_llm_live=True,
+            knowledge_mode="hybrid_knowledge",
+        )
+        assert hybrid_dec.mode == "rag"
+        assert hybrid_dec.skip_retrieval is False
+        assert hybrid_dec.allow_general_fallback is True
+
+    # Empty workspace conceptual question routes to general_chat cleanly; active workspace retrieves first
+    gen_empty = router.classify("How does an AI agent differ from a traditional chatbot?", has_user_documents=False, is_llm_live=True)
+    assert gen_empty.mode == "general_chat"
+    assert gen_empty.skip_retrieval is True
+
+    gen_active = router.classify("How does an AI agent differ from a traditional chatbot?", has_user_documents=True, is_llm_live=True)
+    assert gen_active.mode == "rag"
+    assert gen_active.skip_retrieval is False
+    assert gen_active.allow_general_fallback is True
 
 
 def test_prompts_forbid_invented_retention_ranges_and_enforce_mode_separation() -> None:

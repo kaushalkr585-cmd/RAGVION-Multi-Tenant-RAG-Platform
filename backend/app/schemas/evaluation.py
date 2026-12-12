@@ -9,6 +9,18 @@ Defines schemas for:
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
+from app.schemas.guardrails import KnowledgeModeType
+
+
+EvaluationOutcomeType = Literal[
+    "correct_document_grounded",
+    "correct_insufficient_evidence",
+    "appropriate_general_fallback",
+    "appropriate_hybrid_answer",
+    "unsupported_or_hallucinated",
+    "incorrect_source_attribution",
+]
+
 
 class GoldenSample(BaseModel):
     """Single curated ground-truth test case for evaluation."""
@@ -68,6 +80,8 @@ class SampleEvaluationResult(BaseModel):
     abstention_accuracy: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     numerical_accuracy: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     response_mode: Optional[str] = Field(default=None)
+    knowledge_mode: Optional[str] = Field(default=None)
+    evaluation_outcome: Optional[EvaluationOutcomeType] = Field(default=None)
 
     # Detailed metric breakdowns
     metric_details: List[MetricScore] = Field(default_factory=list)
@@ -123,6 +137,10 @@ class BenchmarkRunRequest(BaseModel):
         le=5,
         description="Optional bounded transient retry limit per evaluation case",
     )
+    knowledge_mode: Optional[KnowledgeModeType] = Field(
+        default=None,
+        description="Optional evaluation knowledge mode override ('strict_document', 'hybrid_knowledge', or 'general_ai')",
+    )
 
 
 class ResumeEvaluationRequest(BaseModel):
@@ -173,6 +191,9 @@ class BenchmarkRunResponse(BaseModel):
     cancelled_at: Optional[str] = None
     completed_at: Optional[str] = None
     last_updated: Optional[str] = None
+    lifecycle_epoch: int = 1
+    last_transition_source: Optional[str] = None
+    last_transition_reason: Optional[str] = None
     failed_cases: List[Dict[str, str]] = Field(default_factory=list)
     progress: Dict[str, Any] = Field(default_factory=dict)
     error_details: Optional[str] = None

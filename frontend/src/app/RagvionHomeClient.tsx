@@ -34,6 +34,7 @@ import {
   GoogleDriveBreadcrumb,
   GoogleDriveConnectorStatus,
   GoogleDriveFile,
+  KnowledgeMode,
   ManagedDocument,
   ObservabilityStats,
   QueryMode,
@@ -240,6 +241,8 @@ function mapPersistedMessages(messages: any[]): ChatThreadItem[] {
       model: "groq",
       conversation_mode: message.conversation_mode || "rag",
       source_types: message.source_types || [],
+      knowledge_mode_used: message.knowledge_mode_used,
+      provenance: message.provenance || message.guardrails?.provenance || null,
       retrieval_count: (message.sources || []).length,
       strategy_used: message.strategy_used || "hybrid",
       query_mode_used: message.query_mode_used || "rewrite",
@@ -357,6 +360,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [selectedContext, setSelectedContext] = useState("");
   const [strategy, setStrategy] = useState<RetrievalStrategy>("hybrid_rerank");
   const [queryMode, setQueryMode] = useState<QueryMode>("rewrite");
+  const [knowledgeMode, setKnowledgeMode] = useState<KnowledgeMode>("hybrid_knowledge");
   const [topK, setTopK] = useState(4);
   const [isLoading, setIsLoading] = useState(false);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
@@ -381,8 +385,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [pausingBenchmark, setPausingBenchmark] = useState(false);
   const [cancellingBenchmark, setCancellingBenchmark] = useState(false);
   const benchmarkWatchAbortRef = useRef<AbortController | null>(null);
+  const benchmarkWatchRunIdRef = useRef<string | null>(null);
   const pauseInFlightRef = useRef(false);
   const cancelInFlightRef = useRef(false);
+  const resumeInFlightRef = useRef(false);
   const evalTabLoadedRef = useRef<boolean>(false);
   const autoBenchStartedRef = useRef<boolean>(false);
 
@@ -939,6 +945,9 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         }
         setStrategy(profile.preferences.default_retrieval_strategy);
         setQueryMode(profile.preferences.default_query_mode);
+        if (profile.preferences.knowledge_mode) {
+          setKnowledgeMode(profile.preferences.knowledge_mode);
+        }
         setTopK(profile.preferences.default_top_k);
         setDriveFolderId(profile.google_drive.folder_id || "root");
 
@@ -1219,45 +1228,73 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   }, [activeTab, bootstrapping, isGuest, refreshDriveFiles, loadTelemetry, benchmarkReport, benchmarkLoading]);
 
   useEffect(() => {
-    if (!isAuthenticated || activeTab !== "eval" || benchmarkLoading) return;
+    return () => {
+      benchmarkWatchAbortRef.current?.abort();
+      benchmarkWatchAbortRef.current = null;
+      benchmarkWatchRunIdRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isAuthenticated || activeTab !== "eval") {
+      if (benchmarkWatchAbortRef.current && (!isAuthenticated || activeTab !== "eval")) {
+        benchmarkWatchAbortRef.current.abort();
+        benchmarkWatchAbortRef.current = null;
+        benchmarkWatchRunIdRef.current = null;
+      }
+      return;
+    }
+
     const activeRun = runs.find((run) =>
       ["queued", "running", "pausing", "resuming", "cancelling", "cancellation_requested"].includes(run.status)
     );
     if (!activeRun) {
-      const pausedRun = !benchmarkProgress && !benchmarkReport && runs[0]?.status === "paused" ? runs[0] : null;
-      if (pausedRun && activeEvaluationRunId !== pausedRun.id) {
+      const pausedRun = runs[0]?.status === "paused" ? runs[0] : null;
+      if (pausedRun && activeEvaluationRunId !== pausedRun.id && !benchmarkWatchAbortRef.current) {
         setActiveEvaluationRunId(pausedRun.id);
         setPausingBenchmark(false);
         setCancellingBenchmark(false);
-        setBenchmarkProgress({
-          benchmark_id: pausedRun.id,
-          timestamp: pausedRun.started_at || pausedRun.created_at,
-          total_test_samples: Number((pausedRun as any).configuration?.total_samples || pausedRun.progress?.total_cases || 0),
-          strategy_summaries: pausedRun.strategy_summaries || [],
-          recommended_strategy: pausedRun.recommended_strategy || "",
-          summary_markdown_table: "",
-          status: "paused",
-          is_partial: pausedRun.is_partial ?? true,
-          started_at: pausedRun.started_at,
-          paused_at: pausedRun.paused_at,
-          resumed_at: pausedRun.resumed_at,
-          active_execution_seconds: pausedRun.active_execution_seconds,
-          paused_duration_seconds: pausedRun.paused_duration_seconds,
-          wall_clock_seconds: pausedRun.wall_clock_seconds,
-          cancel_requested_at: pausedRun.cancel_requested_at,
-          cancelled_at: pausedRun.cancelled_at,
-          completed_at: pausedRun.completed_at,
-          progress: pausedRun.progress,
-          error_details: pausedRun.error_details,
+        setBenchmarkProgress((prev) => {
+          if (prev && prev.benchmark_id === pausedRun.id) return prev;
+          return {
+            benchmark_id: pausedRun.id,
+            timestamp: pausedRun.started_at || pausedRun.created_at,
+            total_test_samples: Number((pausedRun as any).configuration?.total_samples || pausedRun.progress?.total_cases || 0),
+            strategy_summaries: pausedRun.strategy_summaries || [],
+            recommended_strategy: pausedRun.recommended_strategy || "",
+            summary_markdown_table: "",
+            status: "paused",
+            is_partial: pausedRun.is_partial ?? true,
+            started_at: pausedRun.started_at,
+            paused_at: pausedRun.paused_at,
+            resumed_at: pausedRun.resumed_at,
+            active_execution_seconds: pausedRun.active_execution_seconds,
+            paused_duration_seconds: pausedRun.paused_duration_seconds,
+            wall_clock_seconds: pausedRun.wall_clock_seconds,
+            cancel_requested_at: pausedRun.cancel_requested_at,
+            cancelled_at: pausedRun.cancelled_at,
+            completed_at: pausedRun.completed_at,
+            lifecycle_epoch: pausedRun.lifecycle_epoch,
+            last_transition_source: pausedRun.last_transition_source,
+            last_transition_reason: pausedRun.last_transition_reason,
+            progress: pausedRun.progress,
+            error_details: pausedRun.error_details,
+          };
         });
       }
       return;
     }
-    if (activeEvaluationRunId === activeRun.id) return;
+
+    // Do not abort or duplicate an already-running watcher for this same runId
+    if (benchmarkWatchAbortRef.current && benchmarkWatchRunIdRef.current === activeRun.id) {
+      return;
+    }
+    if (benchmarkLoading) return;
 
     benchmarkWatchAbortRef.current?.abort();
     const controller = new AbortController();
     benchmarkWatchAbortRef.current = controller;
+    benchmarkWatchRunIdRef.current = activeRun.id;
 
     setBenchmarkLoading(true);
     setActiveEvaluationRunId(activeRun.id);
@@ -1265,7 +1302,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setCancellingBenchmark(
       activeRun.status === "cancelling" || activeRun.status === "cancellation_requested"
     );
-    setBenchmarkProgress({
+    const initialSnap: BenchmarkRunResponse = {
       benchmark_id: activeRun.id,
       timestamp: activeRun.started_at || activeRun.created_at,
       total_test_samples: Number((activeRun as any).configuration?.total_samples || 0),
@@ -1283,9 +1320,13 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       cancel_requested_at: activeRun.cancel_requested_at,
       cancelled_at: activeRun.cancelled_at,
       completed_at: activeRun.completed_at,
+      lifecycle_epoch: activeRun.lifecycle_epoch,
+      last_transition_source: activeRun.last_transition_source,
+      last_transition_reason: activeRun.last_transition_reason,
       progress: activeRun.progress,
       error_details: activeRun.error_details,
-    });
+    };
+    setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, initialSnap));
 
     void watchEvaluationRun(
       activeRun.id,
@@ -1300,7 +1341,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
           setCancellingBenchmark(true);
         }
       },
-      { signal: controller.signal }
+      { signal: controller.signal, initialSnapshot: initialSnap }
     ).then(async (report) => {
       setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, report));
       setPausingBenchmark(false);
@@ -1321,14 +1362,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }).finally(() => {
       if (benchmarkWatchAbortRef.current === controller) {
         benchmarkWatchAbortRef.current = null;
+        benchmarkWatchRunIdRef.current = null;
       }
       setBenchmarkLoading(false);
     });
-
-    return () => {
-      controller.abort();
-    };
-  }, [activeEvaluationRunId, activeTab, benchmarkLoading, benchmarkProgress, benchmarkReport, isAuthenticated, loadTelemetry, runs]);
+  }, [activeEvaluationRunId, activeTab, benchmarkLoading, isAuthenticated, loadTelemetry, runs]);
 
   const handleSelectTab = useCallback((tab: ActiveTab) => {
     setActiveTab(tab);
@@ -1980,6 +2018,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               history: existingHistory,
               strategy,
               queryMode,
+              knowledgeMode,
               topK,
               documentId: onlyOneDoc,
               documentIds: activeDocIds,
@@ -2087,6 +2126,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                         model: meta.model || "groq",
                         conversation_mode: meta.conversation_mode || "rag",
                         source_types: meta.source_types || [],
+                        knowledge_mode_used: meta.knowledge_mode_used || knowledgeMode,
+                        provenance: meta.provenance || meta.guardrails?.provenance || null,
                         retrieval_count: latestSources.length,
                         strategy_used: meta.strategy || strategy,
                         query_mode_used: meta.query_mode || queryMode,
@@ -2122,6 +2163,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               replaceMessageId: options.replaceMessageId,
                 strategy,
                 queryMode,
+                knowledgeMode,
                 topK,
                 documentId: onlyOneDoc,
                 documentIds: activeDocIds,
@@ -2174,6 +2216,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                           model: meta.model || "groq",
                           conversation_mode: meta.conversation_mode || "rag",
                           source_types: meta.source_types || [],
+                          knowledge_mode_used: meta.knowledge_mode_used || knowledgeMode,
+                          provenance: meta.provenance || meta.guardrails?.provenance || null,
                           retrieval_count: latestSources.length,
                           strategy_used: meta.strategy || strategy,
                           query_mode_used: meta.query_mode || queryMode,
@@ -2208,6 +2252,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               replaceMessageId: options.replaceMessageId,
               strategy,
               queryMode,
+              knowledgeMode,
               topK,
               documentId: onlyOneDoc,
               documentIds: activeDocIds,
@@ -2323,7 +2368,17 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     applyTheme(updated.preferences.theme);
     setStrategy(updated.preferences.default_retrieval_strategy);
     setQueryMode(updated.preferences.default_query_mode);
+    if (updated.preferences.knowledge_mode) {
+      setKnowledgeMode(updated.preferences.knowledge_mode);
+    }
     setTopK(updated.preferences.default_top_k);
+  };
+
+  const handleChangeKnowledgeMode = (nextMode: KnowledgeMode) => {
+    setKnowledgeMode(nextMode);
+    if (account && isAuthenticated) {
+      void handleSavePreferences({ ...account.preferences, knowledge_mode: nextMode }).catch(() => {});
+    }
   };
 
   const handleSelectTheme = async (nextTheme: ThemeMode) => {
@@ -2649,6 +2704,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             onChangeStrategy={setStrategy}
             queryMode={queryMode}
             onChangeQueryMode={setQueryMode}
+            knowledgeMode={knowledgeMode}
+            onChangeKnowledgeMode={handleChangeKnowledgeMode}
             topK={topK}
             onChangeTopK={setTopK}
             userName={account?.name || ""}
@@ -2925,12 +2982,14 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               pausingBenchmark={pausingBenchmark}
               cancellingBenchmark={cancellingBenchmark}
               onRunBenchmark={async (dsId) => {
+                if (benchmarkLoading || resumeInFlightRef.current) return;
                 setGlobalError(null);
                 setPausingBenchmark(false);
                 setCancellingBenchmark(false);
                 benchmarkWatchAbortRef.current?.abort();
                 const controller = new AbortController();
                 benchmarkWatchAbortRef.current = controller;
+                benchmarkWatchRunIdRef.current = null;
                 setBenchmarkLoading(true);
                 try {
                   if (isGuest) {
@@ -2941,6 +3000,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                       dsId,
                       activeWorkspaceId || undefined,
                       (progress) => {
+                        benchmarkWatchRunIdRef.current = progress.benchmark_id;
                         setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, progress));
                         if (
                           progress.status === "queued" ||
@@ -2991,6 +3051,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 } finally {
                   if (benchmarkWatchAbortRef.current === controller) {
                     benchmarkWatchAbortRef.current = null;
+                    benchmarkWatchRunIdRef.current = null;
                   }
                   setPausingBenchmark(false);
                   setCancellingBenchmark(false);
@@ -3007,6 +3068,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                   setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, res));
                   if (res.status === "paused") {
                     benchmarkWatchAbortRef.current?.abort();
+                    benchmarkWatchAbortRef.current = null;
+                    benchmarkWatchRunIdRef.current = null;
                     setPausingBenchmark(false);
                     setBenchmarkLoading(false);
                     await loadTelemetry();
@@ -3029,6 +3092,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                   setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, res));
                   if (res.status === "cancelled") {
                     benchmarkWatchAbortRef.current?.abort();
+                    benchmarkWatchAbortRef.current = null;
+                    benchmarkWatchRunIdRef.current = null;
                     setBenchmarkReport(res);
                     setActiveEvaluationRunId(null);
                     setBenchmarkLoading(false);
@@ -3043,12 +3108,15 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 }
               } : undefined}
               onResumeBenchmark={async (runId) => {
+                if (resumeInFlightRef.current || cancellingBenchmark || !runId) return;
+                resumeInFlightRef.current = true;
                 setGlobalError(null);
                 setPausingBenchmark(false);
                 setCancellingBenchmark(false);
                 benchmarkWatchAbortRef.current?.abort();
                 const controller = new AbortController();
                 benchmarkWatchAbortRef.current = controller;
+                benchmarkWatchRunIdRef.current = runId;
                 setBenchmarkLoading(true);
                 setActiveEvaluationRunId(runId);
                 try {
@@ -3099,8 +3167,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                     setGlobalError(err?.message || "Could not resume evaluation run.");
                   }
                 } finally {
+                  resumeInFlightRef.current = false;
                   if (benchmarkWatchAbortRef.current === controller) {
                     benchmarkWatchAbortRef.current = null;
+                    benchmarkWatchRunIdRef.current = null;
                   }
                   setPausingBenchmark(false);
                   setCancellingBenchmark(false);

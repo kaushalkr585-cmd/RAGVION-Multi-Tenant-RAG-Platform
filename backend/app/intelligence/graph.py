@@ -7,31 +7,50 @@ START -> input_guard -> (refuse | query_intelligence) -> retrieval -> relevance_
 """
 
 import asyncio
+import inspect
 from typing import Any, Dict, List, Optional, TypedDict
 import anyio
 from langgraph.graph import END, START, StateGraph
 
 from app.core.logging import get_logger
 from app.generation.groq_client import GroqLLMClient
+from app.generation.prompt_templates import (
+    GENERAL_AI_MODE_SYSTEM_PROMPT,
+    build_selected_context_query,
+)
 from app.guardrails.input_guard import InputGuardrail
-from app.guardrails.output_guard import OutputGuardrail
+from app.guardrails.output_guard import OutputGuardrail, sanitize_non_document_citations
 from app.guardrails.relevance import (
+    EvidenceAssessment,
     RelevanceGate,
     UNSUPPORTED_REFUSAL_MESSAGE,
     is_document_overview_query,
 )
 from app.intelligence.memory import ConversationMemoryManager
 from app.intelligence.multi_retrieval import MultiQueryRetriever
+from app.intelligence.provenance import (
+    resolve_response_mode,
+    resolve_response_provenance,
+    resolve_source_types,
+)
 from app.intelligence.query_transform import (
     QueryTransformer,
     detect_comparison_or_compound_query,
 )
 from app.intelligence.router import QueryRouter, RouteDecision
 from app.observability.langfuse import LangfuseObservabilityService
-from app.generation.prompt_templates import build_selected_context_query
 from app.retrieval.hybrid import HybridRetriever
-from app.schemas.chat import ChatMessage, RetrievedChunk, SuggestionProvenanceInput
-from app.schemas.guardrails import CitationItem, GuardrailReport
+from app.schemas.chat import (
+    ChatMessage,
+    KnowledgeModeType,
+    RetrievedChunk,
+    SuggestionProvenanceInput,
+)
+from app.schemas.guardrails import (
+    CitationItem,
+    GuardrailReport,
+    ResponseProvenance,
+)
 from app.services.evidence_verification import (
     build_comparison_generation_query,
     merge_verified_and_retrieved_chunks,
@@ -88,9 +107,11 @@ class RAGGraphState(TypedDict):
     trace_id: Optional[str]
 
     # Query Routing State
+    knowledge_mode: KnowledgeModeType
     has_user_documents: bool
     cached_last_mode: Optional[str]
     conversation_mode: str
+    route_reason: Optional[str]
     skip_retrieval: bool
     explicit_doc_intent: bool
     allow_general_fallback: bool
@@ -98,6 +119,10 @@ class RAGGraphState(TypedDict):
     force_rag: bool
     skip_follow_up_generation: bool
     generation_llm: Optional[Any]
+    checked_chunks: List[RetrievedChunk]
+    evidence_assessment: Optional[EvidenceAssessment]
+    fallback_reason: Optional[str]
+    response_provenance: Optional[ResponseProvenance]
 
 
 class RAGWorkflowOrchestrator:
@@ -137,6 +162,7 @@ class RAGWorkflowOrchestrator:
         builder.add_node("guardrail_refusal", self._node_guardrail_refusal)
         builder.add_node("query_router", self._node_query_router)
         builder.add_node("general_generation", self._node_general_generation)
+        builder.add_node("general_fallback", self._node_general_fallback)
         builder.add_node("query_intelligence", self._node_query_intelligence)
         builder.add_node("retrieval", self._node_retrieval)
         builder.add_node("relevance_gate", self._node_relevance_gate)
@@ -173,11 +199,12 @@ class RAGWorkflowOrchestrator:
             self._route_after_relevance_gate,
             {
                 "unsupported": "unsupported_refusal",
-                "general_fallback": "general_generation",
+                "general_fallback": "general_fallback",
                 "supported": "generation",
             },
         )
         builder.add_edge("unsupported_refusal", END)
+        builder.add_edge("general_fallback", END)
 
         builder.add_edge("generation", "output_guard")
         builder.add_edge("output_guard", END)
@@ -195,7 +222,10 @@ class RAGWorkflowOrchestrator:
     @staticmethod
     def _route_after_relevance_gate(state: RAGGraphState) -> str:
         if state.get("unsupported_question", False):
-            if state.get("allow_general_fallback", False):
+            if (
+                state.get("allow_general_fallback", False)
+                and not state.get("evidence_stale_note")
+            ):
                 return "general_fallback"
             return "unsupported"
         return "supported"
@@ -263,6 +293,13 @@ class RAGWorkflowOrchestrator:
         last_mode = state.get("cached_last_mode") or self.memory.get_last_mode(conv_id)
         tid = state.get("trace_id")
 
+        knowledge_mode: KnowledgeModeType = (
+            state.get("knowledge_mode")
+            if state.get("knowledge_mode") in ("strict_document", "hybrid_knowledge", "general_ai")
+            else "hybrid_knowledge"
+        )
+        effective_llm = state.get("generation_llm") or self.llm
+
         if state.get("force_rag", False):
             if tid:
                 with self.observability.span(
@@ -295,7 +332,8 @@ class RAGWorkflowOrchestrator:
                     has_user_documents=bool(state.get("has_user_documents", False)),
                     selected_document=bool(state.get("document_id")) or (state.get("suggestion_evidence") is not None),
                     cached_last_mode=last_mode,  # type: ignore[arg-type]
-                    is_llm_live=self.llm.is_live,
+                    is_llm_live=effective_llm.is_live,
+                    knowledge_mode=knowledge_mode,
                 )
         else:
             decision = self.router.classify(
@@ -304,13 +342,16 @@ class RAGWorkflowOrchestrator:
                 has_user_documents=bool(state.get("has_user_documents", False)),
                 selected_document=bool(state.get("document_id")) or (state.get("suggestion_evidence") is not None),
                 cached_last_mode=last_mode,  # type: ignore[arg-type]
-                is_llm_live=self.llm.is_live,
+                is_llm_live=effective_llm.is_live,
+                knowledge_mode=knowledge_mode,
             )
 
         trace = list(state.get("execution_trace", []))
         trace.append(f"route:{decision.mode}:{decision.reason}")
         return {
+            "knowledge_mode": knowledge_mode,
             "conversation_mode": decision.mode,
+            "route_reason": decision.reason,
             "skip_retrieval": decision.skip_retrieval,
             "explicit_doc_intent": decision.explicit_doc_intent,
             "allow_general_fallback": decision.allow_general_fallback,
@@ -331,16 +372,25 @@ class RAGWorkflowOrchestrator:
         generation_query = build_selected_context_query(
             query, state.get("selected_context")
         )
+        knowledge_mode: KnowledgeModeType = state.get("knowledge_mode", "hybrid_knowledge")
+        sys_override = (
+            GENERAL_AI_MODE_SYSTEM_PROMPT if knowledge_mode == "general_ai" else None
+        )
 
         if tid:
             with self.observability.span(tid, "general_generation"):
                 answer = await generation_llm.generate_general(
-                    query=generation_query, history=response_history
+                    query=generation_query,
+                    history=response_history,
+                    system_prompt_override=sys_override,
                 )
         else:
             answer = await generation_llm.generate_general(
-                query=generation_query, history=response_history
+                query=generation_query,
+                history=response_history,
+                system_prompt_override=sys_override,
             )
+        answer = sanitize_non_document_citations(answer)
 
         follow_ups: List[str] = []
         if not state.get("skip_follow_up_generation", False):
@@ -356,6 +406,15 @@ class RAGWorkflowOrchestrator:
         )
         self.memory.set_last_mode(conv_id, "general_chat")
 
+        fallback_reason = state.get("route_reason") or "general_chat"
+        provenance = resolve_response_provenance(
+            answer_source="GENERAL_KNOWLEDGE",
+            knowledge_mode=knowledge_mode,
+            checked_chunks=[],
+            evidence_available=False,
+            general_knowledge_used=True,
+            fallback_reason=fallback_reason,
+        )
         report = GuardrailReport(
             input_safe=state.get("input_safe", True),
             unsupported_question=False,
@@ -366,6 +425,7 @@ class RAGWorkflowOrchestrator:
             violations=state.get("violations", []),
             warnings=["mode:general_chat"],
             tenant_user_id=state.get("user_id", "default"),
+            provenance=provenance,
         )
         return {
             "answer": answer,
@@ -374,6 +434,93 @@ class RAGWorkflowOrchestrator:
             "retrieved_chunks": [],
             "citations": [],
             "guardrail_report": report,
+            "response_provenance": provenance,
+            "fallback_reason": fallback_reason,
+            "suggested_follow_ups": follow_ups,
+            "execution_trace": trace,
+        }
+
+    async def _node_general_fallback(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Invoke source-aware General AI fallback after retrieval finds insufficient evidence."""
+        query = state.get("sanitized_query") or state["query"]
+        history = state.get("history", [])
+        conv_id = state.get("conversation_id", "default")
+        tid = state.get("trace_id")
+        trace = list(state.get("execution_trace", []))
+        fallback_reason = state.get("unsupported_reason") or "insufficient_document_evidence"
+        trace.append(f"route_fallback:general_fallback:{fallback_reason}")
+        trace.append("generation:general_fallback")
+        generation_llm = state.get("generation_llm") or self.llm
+        response_history = history if state.get("uses_conversation_context", False) else []
+        generation_query = build_selected_context_query(
+            query, state.get("selected_context")
+        )
+        candidate_filenames = state.get("candidate_filenames") or []
+        checked_chunks = state.get("checked_chunks") or []
+        assessment = state.get("evidence_assessment")
+        knowledge_mode: KnowledgeModeType = state.get("knowledge_mode", "hybrid_knowledge")
+
+        if tid:
+            with self.observability.span(tid, "general_fallback"):
+                answer = await generation_llm.generate_general_fallback(
+                    query=generation_query,
+                    history=response_history,
+                    available_filenames=candidate_filenames or None,
+                    fallback_reason=fallback_reason,
+                )
+        else:
+            answer = await generation_llm.generate_general_fallback(
+                query=generation_query,
+                history=response_history,
+                available_filenames=candidate_filenames or None,
+                fallback_reason=fallback_reason,
+            )
+        answer = sanitize_non_document_citations(answer)
+
+        follow_ups: List[str] = []
+        if not state.get("skip_follow_up_generation", False):
+            follow_ups = await self.memory.suggest_follow_ups(
+                query=query,
+                answer=answer,
+                context_chunks=[],
+                llm_client=generation_llm,
+            )
+
+        self.memory.add_turn(
+            conversation_id=conv_id, user_message=query, assistant_message=answer
+        )
+        self.memory.set_last_mode(conv_id, "general_chat")
+
+        provenance = resolve_response_provenance(
+            answer_source="GENERAL_KNOWLEDGE",
+            knowledge_mode=knowledge_mode,
+            checked_chunks=checked_chunks,
+            evidence_available=False,
+            general_knowledge_used=True,
+            fallback_reason=fallback_reason,
+            evidence_assessment=assessment,
+        )
+        report = GuardrailReport(
+            input_safe=state.get("input_safe", True),
+            unsupported_question=False,
+            is_grounded=False,
+            response_mode="GENERAL_KNOWLEDGE",
+            hallucination_risk="low",
+            grounding_score=1.0,
+            violations=state.get("violations", []),
+            warnings=[f"fallback:{fallback_reason}"],
+            tenant_user_id=state.get("user_id", "default"),
+            provenance=provenance,
+        )
+        return {
+            "answer": answer,
+            "conversation_mode": "general_chat",
+            "uses_conversation_context": state.get("uses_conversation_context", False),
+            "retrieved_chunks": [],
+            "citations": [],
+            "guardrail_report": report,
+            "response_provenance": provenance,
+            "fallback_reason": fallback_reason,
             "suggested_follow_ups": follow_ups,
             "execution_trace": trace,
         }
@@ -576,8 +723,19 @@ class RAGWorkflowOrchestrator:
 
         if not state.get("enable_guardrails", True):
             trace.append("relevance_gate:bypassed")
+            assessment = self.relevance_gate.assess_evidence(
+                query=state.get("sanitized_query") or state["query"],
+                chunks=chunks,
+                score_threshold=state.get("score_threshold"),
+                sub_queries=list(state.get("sub_queries") or []) or None,
+            )
             return {
                 "retrieved_chunks": chunks,
+                "checked_chunks": chunks,
+                "evidence_assessment": assessment,
+                "candidate_filenames": list(
+                    dict.fromkeys(c.filename for c in chunks if getattr(c, "filename", None))
+                ),
                 "unsupported_question": False,
                 "unsupported_reason": None,
                 "execution_trace": trace,
@@ -594,14 +752,14 @@ class RAGWorkflowOrchestrator:
             comp_sub_queries = list(provenance.components)
         if tid:
             with self.observability.span(tid, "relevance_gate"):
-                surviving, is_supported, reason = self.relevance_gate.filter_and_assess(
+                assessment = self.relevance_gate.assess_evidence(
                     query=query_for_check,
                     chunks=chunks,
                     score_threshold=state.get("score_threshold"),
                     sub_queries=comp_sub_queries or None,
                 )
         else:
-            surviving, is_supported, reason = self.relevance_gate.filter_and_assess(
+            assessment = self.relevance_gate.assess_evidence(
                 query=query_for_check,
                 chunks=chunks,
                 score_threshold=state.get("score_threshold"),
@@ -611,12 +769,16 @@ class RAGWorkflowOrchestrator:
         candidate_filenames = list(
             dict.fromkeys(c.filename for c in chunks if getattr(c, "filename", None))
         )
-        trace.append(f"relevance_gate:{'supported' if is_supported else 'unsupported'}")
+        trace.append(
+            f"relevance_gate:{'supported' if assessment.is_supported else 'unsupported'}:{assessment.evidence_level}"
+        )
         return {
-            "retrieved_chunks": surviving,
+            "retrieved_chunks": assessment.surviving_chunks,
+            "checked_chunks": chunks,
+            "evidence_assessment": assessment,
             "candidate_filenames": candidate_filenames,
-            "unsupported_question": not is_supported,
-            "unsupported_reason": reason,
+            "unsupported_question": not assessment.is_supported,
+            "unsupported_reason": assessment.reason,
             "execution_trace": trace,
         }
 
@@ -672,6 +834,15 @@ class RAGWorkflowOrchestrator:
         else:
             answer = UNSUPPORTED_REFUSAL_MESSAGE
 
+        provenance_obj = resolve_response_provenance(
+            answer_source="INSUFFICIENT_EVIDENCE",
+            knowledge_mode=state.get("knowledge_mode", "hybrid_knowledge"),
+            checked_chunks=state.get("checked_chunks") or [],
+            evidence_available=False,
+            general_knowledge_used=False,
+            fallback_reason=reason,
+            evidence_assessment=state.get("evidence_assessment"),
+        )
         report = GuardrailReport(
             input_safe=True,
             unsupported_question=True,
@@ -682,6 +853,7 @@ class RAGWorkflowOrchestrator:
             violations=[],
             warnings=[reason],
             tenant_user_id=state.get("user_id", "default"),
+            provenance=provenance_obj,
         )
         return {
             "answer": answer,
@@ -689,6 +861,8 @@ class RAGWorkflowOrchestrator:
             "uses_conversation_context": state.get("uses_conversation_context", False),
             "citations": [],
             "guardrail_report": report,
+            "response_provenance": provenance_obj,
+            "fallback_reason": reason,
             "suggested_follow_ups": [],
             "execution_trace": trace,
         }
@@ -721,19 +895,32 @@ class RAGWorkflowOrchestrator:
             stale_note=state.get("evidence_stale_note"),
         )
 
+        knowledge_mode: KnowledgeModeType = state.get("knowledge_mode", "hybrid_knowledge")
+        assessment = state.get("evidence_assessment")
+        use_hybrid_prompt = bool(
+            knowledge_mode == "hybrid_knowledge"
+            and not state.get("force_rag", False)
+            and state.get("allow_general_fallback", False)
+            and assessment is not None
+            and assessment.evidence_level == "partial"
+            and not state.get("evidence_stale_note")
+        )
+        if use_hybrid_prompt:
+            trace.append("generation:hybrid_synthesis")
+
+        gen_kwargs: Dict[str, Any] = {
+            "query": generation_query,
+            "context_chunks": chunks,
+            "history": response_history,
+        }
+        if use_hybrid_prompt and "hybrid_mode" in inspect.signature(generation_llm.generate).parameters:
+            gen_kwargs["hybrid_mode"] = True
+
         if tid:
             with self.observability.span(tid, "grounded_generation"):
-                answer = await generation_llm.generate(
-                    query=generation_query,
-                    context_chunks=chunks,
-                    history=response_history,
-                )
+                answer = await generation_llm.generate(**gen_kwargs)
         else:
-            answer = await generation_llm.generate(
-                query=generation_query,
-                context_chunks=chunks,
-                history=response_history,
-            )
+            answer = await generation_llm.generate(**gen_kwargs)
 
         follow_ups = []
         if not state.get("skip_follow_up_generation", False):
@@ -781,21 +968,56 @@ class RAGWorkflowOrchestrator:
         is_insufficient = (
             not output_val.is_grounded and output_val.hallucination_risk == "low"
         )
+        source_types = resolve_source_types(
+            conversation_mode="rag",
+            answer=answer,
+            verified_document_citations=citations,
+            conversation_context_used=state.get("uses_conversation_context", False),
+            execution_trace=trace,
+        )
+        response_mode = resolve_response_mode(
+            conversation_mode="rag",
+            unsupported_question=is_insufficient,
+            source_types=source_types,
+            verified_document_citations=citations,
+            answer=answer,
+            evidence_available=not is_insufficient,
+            execution_trace=trace,
+        )
+        knowledge_mode: KnowledgeModeType = state.get("knowledge_mode", "hybrid_knowledge")
+        assessment = state.get("evidence_assessment")
+        fb_reason = (
+            assessment.reason
+            if (assessment is not None and response_mode in ("HYBRID", "INSUFFICIENT_EVIDENCE"))
+            else state.get("unsupported_reason")
+        )
+        provenance_obj = resolve_response_provenance(
+            answer_source=response_mode,
+            knowledge_mode=knowledge_mode,
+            checked_chunks=state.get("checked_chunks") or chunks,
+            evidence_available=response_mode in ("DOCUMENT_GROUNDED", "HYBRID"),
+            general_knowledge_used=response_mode in ("HYBRID", "GENERAL_KNOWLEDGE"),
+            fallback_reason=fb_reason if response_mode != "DOCUMENT_GROUNDED" else None,
+            evidence_assessment=assessment,
+        )
         report = GuardrailReport(
             input_safe=state.get("input_safe", True),
             unsupported_question=is_insufficient,
-            is_grounded=output_val.is_grounded,
-            response_mode="INSUFFICIENT_EVIDENCE" if is_insufficient else "DOCUMENT_GROUNDED",
+            is_grounded=output_val.is_grounded and not is_insufficient,
+            response_mode=response_mode,
             hallucination_risk=output_val.hallucination_risk,
             grounding_score=output_val.grounding_score,
             violations=state.get("violations", []),
             warnings=output_val.warnings,
             tenant_user_id=state.get("user_id", "default"),
+            provenance=provenance_obj,
         )
 
         return {
             "citations": citations,
             "guardrail_report": report,
+            "response_provenance": provenance_obj,
+            "fallback_reason": fb_reason if response_mode != "DOCUMENT_GROUNDED" else None,
             "execution_trace": trace,
         }
 
@@ -809,7 +1031,12 @@ class RAGWorkflowOrchestrator:
         input_state.setdefault("candidate_filenames", [])
         input_state.setdefault("user_id", "default")
         input_state.setdefault("enable_guardrails", True)
+        input_state.setdefault("knowledge_mode", "hybrid_knowledge")
         input_state.setdefault("has_user_documents", False)
+        input_state.setdefault("checked_chunks", [])
+        input_state.setdefault("evidence_assessment", None)
+        input_state.setdefault("fallback_reason", None)
+        input_state.setdefault("response_provenance", None)
         input_state.setdefault("conversation_mode", "rag")
         input_state.setdefault("force_rag", False)
         input_state.setdefault("skip_follow_up_generation", False)

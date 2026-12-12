@@ -81,6 +81,9 @@ def init_db() -> None:
             ("active_started_at", col_type),
             ("accumulated_active_ms", "DOUBLE PRECISION DEFAULT 0.0" if engine.dialect.name != "sqlite" else "FLOAT DEFAULT 0.0"),
             ("accumulated_paused_ms", "DOUBLE PRECISION DEFAULT 0.0" if engine.dialect.name != "sqlite" else "FLOAT DEFAULT 0.0"),
+            ("lifecycle_epoch", "INTEGER NOT NULL DEFAULT 1"),
+            ("last_transition_source", "VARCHAR(48)"),
+            ("last_transition_reason", "TEXT"),
             ("cancel_requested_at", col_type),
             ("cancelled_at", col_type),
             ("completed_at", col_type),
@@ -99,6 +102,20 @@ def init_db() -> None:
                 try:
                     conn.execute(
                         sa_text("UPDATE evaluation_runs SET updated_at = created_at WHERE updated_at IS NULL")
+                    )
+                except Exception:
+                    pass
+    if inspector.has_table("user_preferences"):
+        from sqlalchemy import text as sa_text
+
+        existing_pref_cols = {c["name"] for c in inspector.get_columns("user_preferences")}
+        if "knowledge_mode" not in existing_pref_cols:
+            with engine.begin() as conn:
+                try:
+                    conn.execute(
+                        sa_text(
+                            "ALTER TABLE user_preferences ADD COLUMN knowledge_mode VARCHAR(32) NOT NULL DEFAULT 'hybrid_knowledge'"
+                        )
                     )
                 except Exception:
                     pass

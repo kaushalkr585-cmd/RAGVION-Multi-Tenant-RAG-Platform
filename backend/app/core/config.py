@@ -128,7 +128,7 @@ class Settings(BaseSettings):
         default=True,
         description="Run lightweight in-process evaluation worker during API lifespan when not in testing mode.",
     )
-    EVALUATION_QUEUE_POLL_SECONDS: float = Field(default=2.0, ge=0.2, le=60.0)
+    EVALUATION_QUEUE_POLL_SECONDS: float = Field(default=0.5, ge=0.1, le=60.0)
     EVALUATION_WORKER_LEASE_SECONDS: int = Field(default=90, ge=30, le=3600)
     EVALUATION_CASE_TIMEOUT_SECONDS: float = Field(default=180.0, ge=10.0, le=3600.0)
     EVALUATION_PROVIDER_WAIT_TIMEOUT_SECONDS: float = Field(

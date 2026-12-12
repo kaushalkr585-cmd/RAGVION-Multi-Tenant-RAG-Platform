@@ -7,7 +7,12 @@ from typing import List, Literal, Optional
 from uuid import uuid4
 from pydantic import BaseModel, Field
 
-from app.schemas.guardrails import CitationItem, GuardrailReport
+from app.schemas.guardrails import (
+    CitationItem,
+    GuardrailReport,
+    KnowledgeModeType,
+    ResponseProvenance,
+)
 
 RetrievalStrategyType = Literal["dense", "bm25", "hybrid", "hybrid_rerank"]
 QueryModeType = Literal[
@@ -34,6 +39,7 @@ class GenerationConfig(BaseModel):
     top_k: int = Field(default=4, ge=1, le=20)
     strategy: Optional[RetrievalStrategyType] = None
     query_mode: Optional[QueryModeType] = None
+    knowledge_mode: Optional[KnowledgeModeType] = None
 
 
 class SuggestionProvenanceInput(BaseModel):
@@ -94,6 +100,10 @@ class ChatRequest(BaseModel):
     query_mode: Optional[QueryModeType] = Field(
         default=None,
         description="Optional manual query mode override (defaults to active A/B variant if omitted)",
+    )
+    knowledge_mode: Optional[KnowledgeModeType] = Field(
+        default=None,
+        description="Response knowledge policy: 'strict_document', 'hybrid_knowledge', or 'general_ai'",
     )
     history: Optional[List[ChatMessage]] = Field(
         default=None,
@@ -169,6 +179,14 @@ class ChatResponse(BaseModel):
     source_types: List[SourceType] = Field(
         default_factory=list,
         description="Actual sources used by generation; document and general knowledge may both be present for a hybrid answer.",
+    )
+    knowledge_mode_used: KnowledgeModeType = Field(
+        default="hybrid_knowledge",
+        description="Effective knowledge mode applied for this response",
+    )
+    provenance: Optional[ResponseProvenance] = Field(
+        default=None,
+        description="Structured provenance metadata identifying answer source, checked documents, evidence availability, and fallback reason.",
     )
     retrieval_count: int = Field(
         ..., ge=0, description="Total chunks retrieved and considered"
@@ -254,6 +272,8 @@ class MessageOut(BaseModel):
     query_mode_used: Optional[str] = None
     conversation_mode: Optional[ConversationModeType] = None
     source_types: List[SourceType] = Field(default_factory=list)
+    knowledge_mode_used: Optional[KnowledgeModeType] = None
+    provenance: Optional[ResponseProvenance] = None
     tokens_used: Optional[int] = None
     latency_ms: Optional[float] = None
     trace_id: Optional[str] = None

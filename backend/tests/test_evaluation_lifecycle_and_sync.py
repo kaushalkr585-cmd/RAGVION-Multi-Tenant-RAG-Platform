@@ -599,3 +599,61 @@ async def test_bounded_retries_and_exception_never_leave_case_running(
     assert report.progress["running_cases"] == 0
     assert ("dense:s2", "failed") in events
     assert ("dense:s1", "completed") in events
+
+
+def test_mixed_checkpoint_eta_remains_available_across_pause_and_resume() -> None:
+    """Mixing legacy completed_at entries and completed_active_ms across a long pause must never yield Unavailable ETA."""
+    strategies = ["dense", "bm25", "hybrid", "hybrid_rerank"]
+    sample_ids = [f"s-{i:02d}" for i in range(20)]  # 80 total cases
+    t0 = datetime(2026, 12, 11, 18, 53, 0, tzinfo=timezone.utc)
+    resumed_at = t0 + timedelta(minutes=56)
+    now_dt = resumed_at + timedelta(seconds=72)
+
+    case_statuses: dict[str, dict] = {}
+    persisted: set[str] = set()
+    # 12 legacy completions (completed_at only, before completed_active_ms was added)
+    for i in range(12):
+        key = f"dense:s-{i:02d}"
+        case_statuses[key] = {
+            "status": "completed",
+            "completed_at": (t0 + timedelta(seconds=45 * (i + 1))).isoformat(),
+            "execution_duration_ms": 45_000.0,
+        }
+        persisted.add(key)
+
+    # 3 post-resume completions with completed_active_ms (~10:12 total active)
+    for idx, i in enumerate(range(12, 15)):
+        key = f"dense:s-{i:02d}"
+        case_statuses[key] = {
+            "status": "completed",
+            "completed_at": (resumed_at + timedelta(seconds=24 * (idx + 1))).isoformat(),
+            "completed_active_ms": float(540_000 + 24_000 * (idx + 1)),
+            "execution_duration_ms": 38_000.0,
+        }
+        persisted.add(key)
+
+    for i in range(15, 18):
+        case_statuses[f"dense:s-{i:02d}"] = {"status": "running", "stage": "Evaluating faithfulness"}
+
+    snap = compute_progress_snapshot(
+        run_id="run-15-80-resumed",
+        run_status="running",
+        strategies=strategies,
+        sample_ids=sample_ids,
+        case_statuses=case_statuses,
+        persisted_result_keys=persisted,
+        started_at=t0,
+        resumed_at=resumed_at,
+        active_started_at=resumed_at,
+        accumulated_active_ms=540_000.0,
+        accumulated_paused_ms=47 * 60 * 1000.0,
+        now=now_dt,
+    )
+    assert snap["completed_cases"] == 15
+    assert snap["running_cases"] == 3
+    assert snap["pending_cases"] == 62
+    assert snap["progress_percentage"] == 18.8
+    assert snap["is_stalled"] is False
+    assert snap["eta_status"] == "ready"
+    assert snap["estimated_remaining_seconds"] is not None
+    assert 0 < snap["estimated_remaining_seconds"] < 10_000

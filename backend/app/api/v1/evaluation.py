@@ -14,7 +14,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, object_session
 
@@ -22,7 +22,14 @@ from app.api.deps import get_metrics_evaluator
 from app.core.config import get_settings
 from app.core.security import get_current_user
 from app.db.database import SessionLocal, get_db
-from app.db.models import EvaluationCaseRecord, EvaluationDatasetRecord, EvaluationRunRecord, User, Workspace
+from app.db.models import (
+    EvaluationCaseRecord,
+    EvaluationDatasetRecord,
+    EvaluationRunRecord,
+    EvaluationTransitionRecord,
+    User,
+    Workspace,
+)
 from app.evaluation.dataset import get_golden_samples
 from app.evaluation.evaluator import RAGEvaluator
 from app.evaluation.metrics import RAGMetricsEvaluator
@@ -34,6 +41,7 @@ from app.evaluation.progress import (
     TERMINAL_RUN_STATUSES,
     aggregate_strategy_summaries,
     build_markdown_summary,
+    can_transition_run,
     compute_progress_snapshot,
     run_control,
 )
@@ -115,6 +123,9 @@ class EvaluationRunSummaryOut(BaseModel):
     cancel_requested_at: Optional[str] = None
     cancelled_at: Optional[str] = None
     completed_at: Optional[str] = None
+    lifecycle_epoch: int = 1
+    last_transition_source: Optional[str] = None
+    last_transition_reason: Optional[str] = None
     created_at: str
 
 
@@ -143,6 +154,165 @@ def _query_run_for_update(
     if bind is not None and bind.dialect.name != "sqlite":
         q = q.with_for_update()
     return q.first()
+
+
+def _kick_embedded_worker() -> None:
+    """Wake in-process worker or lazily ensure embedded worker loop is running."""
+    settings = get_settings()
+    run_control.notify_worker()
+    if settings.EVALUATION_EMBEDDED_WORKER and settings.APP_ENV != "testing":
+        try:
+            from app.worker import ensure_embedded_worker_running
+
+            ensure_embedded_worker_running()
+        except Exception:
+            logger.debug("Deferred embedded worker check", exc_info=True)
+
+
+def _record_run_transition(
+    db: Optional[Session],
+    row: EvaluationRunRecord,
+    *,
+    previous_status: Optional[str],
+    new_status: str,
+    trigger_source: str,
+    trigger_reason: str,
+    worker_id: Optional[str] = None,
+    exception_details: Optional[str] = None,
+    now_dt: Optional[datetime] = None,
+) -> None:
+    """Persist structured evaluation lifecycle transition metadata and emit audit log."""
+    ts = now_dt or datetime.now(timezone.utc)
+    if previous_status is not None and not can_transition_run(previous_status, new_status):
+        logger.warning(
+            "Unexpected evaluation state transition recorded",
+            extra={
+                "evaluation_run_id": row.id,
+                "previous_status": previous_status,
+                "new_status": new_status,
+                "trigger_source": trigger_source,
+                "trigger_reason": trigger_reason,
+                "worker_id": worker_id,
+                "transition_timestamp": ts.isoformat(),
+            },
+        )
+    epoch = int(getattr(row, "lifecycle_epoch", 1) or 1)
+    row.last_transition_source = trigger_source[:48]
+    row.last_transition_reason = trigger_reason[:2000]
+    if db is not None:
+        db.add(
+            EvaluationTransitionRecord(
+                evaluation_run_id=row.id,
+                previous_status=previous_status,
+                new_status=new_status,
+                lifecycle_epoch=epoch,
+                trigger_source=trigger_source[:48],
+                trigger_reason=trigger_reason[:2000],
+                worker_id=worker_id,
+                exception_details=exception_details[:4000] if exception_details else None,
+                created_at=ts,
+            )
+        )
+    log_fn = logger.warning if trigger_source in {"WORKER_FAILURE", "EXECUTION_TIMEOUT", "WORKER_LOST", "AUTOMATIC_PAUSE"} else logger.info
+    log_fn(
+        "Evaluation lifecycle transition",
+        extra={
+            "evaluation_run_id": row.id,
+            "previous_status": previous_status,
+            "new_status": new_status,
+            "lifecycle_epoch": epoch,
+            "transition_timestamp": ts.isoformat(),
+            "trigger_source": trigger_source,
+            "trigger_reason": trigger_reason,
+            "worker_id": worker_id,
+            "exception_details": exception_details[:500] if exception_details else None,
+        },
+    )
+
+
+def _reconcile_unfinished_cases_for_resume(
+    db: Session,
+    row: EvaluationRunRecord,
+    *,
+    rerun_completed: bool = False,
+    rerun_failed: bool = True,
+    now_dt: Optional[datetime] = None,
+) -> tuple[List[str], List[str], Dict[str, Any], int]:
+    """Reconcile persisted detailed_results, case_statuses, and EvaluationCaseRecord rows before Resume."""
+    now_dt = now_dt or datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    configuration = dict(row.configuration_json or {})
+    state = dict(row.metrics_json or {})
+    req_raw = configuration.get("request") or {}
+    strats = list(req_raw.get("strategies") or [])
+    s_ids = [s.get("id") for s in (state.get("samples_snapshot") or []) if isinstance(s, dict) and s.get("id")]
+
+    if rerun_completed:
+        state["detailed_results"] = []
+        state["failed_cases"] = []
+        persisted_keys: Set[str] = set()
+        statuses: Dict[str, Any] = {}
+    else:
+        raw_results = list(state.get("detailed_results") or [])
+        dedup_res: Dict[str, Dict[str, Any]] = {}
+        for item in raw_results:
+            if isinstance(item, dict) and item.get("retrieval_strategy") and item.get("sample_id"):
+                k = f"{item['retrieval_strategy']}:{item['sample_id']}"
+                dedup_res[k] = item
+        state["detailed_results"] = list(dedup_res.values())
+        persisted_keys = set(dedup_res.keys())
+        statuses = dict(state.get("case_statuses") or {})
+        if rerun_failed:
+            state["failed_cases"] = []
+
+    db_cases = {
+        f"{c.strategy_id}:{c.sample_id}": c
+        for c in db.query(EvaluationCaseRecord).filter(EvaluationCaseRecord.evaluation_run_id == row.id).all()
+    }
+
+    pending_count = 0
+    for strat in strats:
+        for sid in s_ids:
+            key = f"{strat}:{sid}"
+            entry = dict(statuses.get(key) or {})
+            db_case = db_cases.get(key)
+            current_st = str(entry.get("status") or (db_case.status if db_case else "pending"))
+
+            if key in persisted_keys and not rerun_completed:
+                if current_st != "completed":
+                    statuses[key] = {
+                        **entry,
+                        "status": "completed",
+                        "error": None,
+                        "stage": "Completed",
+                        "completed_at": entry.get("completed_at") or now_iso,
+                        "updated_at": now_iso,
+                    }
+                continue
+
+            if current_st == "failed" and not rerun_failed and not rerun_completed:
+                statuses[key] = {**entry, "status": "failed"}
+                continue
+
+            if current_st == "skipped" and not rerun_completed:
+                statuses[key] = {**entry, "status": "skipped"}
+                continue
+
+            # Reset any pending, running (interrupted), cancelled, pausing, stale-completed, or retriable failed case
+            statuses[key] = {
+                **entry,
+                "status": "pending",
+                "error": None,
+                "stage": "Resuming from checkpoint",
+                "completed_at": None,
+                "updated_at": now_iso,
+            }
+            pending_count += 1
+
+    state["case_statuses"] = statuses
+    row.metrics_json = state
+    _sync_evaluation_cases_from_state(db, row.id, strats, s_ids, statuses, worker_id=None)
+    return strats, s_ids, state, pending_count
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -326,6 +496,7 @@ def claim_evaluation_case(
     strategy_id: str,
     sample_id: str,
     worker_id: Optional[str] = None,
+    expected_epoch: Optional[int] = None,
 ) -> bool:
     """Atomically claim one evaluation case so duplicate workers cannot execute it concurrently."""
     now_dt = datetime.now(timezone.utc)
@@ -341,6 +512,10 @@ def claim_evaluation_case(
                 "completed",
                 "failed",
             }:
+                return False
+            if expected_epoch is not None and int(getattr(run_row, "lifecycle_epoch", 1) or 1) != expected_epoch:
+                return False
+            if worker_id is not None and run_row.worker_id not in (None, worker_id):
                 return False
 
             existing = (
@@ -452,6 +627,9 @@ def _lightweight_stream_payload(row: EvaluationRunRecord) -> Dict[str, Any]:
         "cancelled_at": _iso(row.cancelled_at),
         "completed_at": _iso(row.completed_at),
         "last_updated": progress.get("last_updated") or _iso(getattr(row, "updated_at", None)) or _iso(row.created_at),
+        "lifecycle_epoch": int(getattr(row, "lifecycle_epoch", 1) or 1),
+        "last_transition_source": getattr(row, "last_transition_source", None),
+        "last_transition_reason": getattr(row, "last_transition_reason", None),
     }
 
 
@@ -459,11 +637,17 @@ def _finalize_paused_row(
     row: EvaluationRunRecord,
     *,
     error_message: str = "Evaluation paused at checkpoint. Completed cases and metrics are preserved.",
+    trigger_source: str = "USER_PAUSE",
+    trigger_reason: Optional[str] = None,
+    worker_id: Optional[str] = None,
+    exception_details: Optional[str] = None,
 ) -> None:
     """Persist durable PAUSED checkpoint cleanly while freezing active execution time."""
     if row.status in TERMINAL_RUN_STATUSES or row.status == "paused":
         return
 
+    prev_status = row.status
+    effective_worker = worker_id or row.worker_id
     now_dt = datetime.now(timezone.utc)
     now_iso = now_dt.isoformat()
     _flush_active_slice(row, now_dt)
@@ -541,8 +725,29 @@ def _finalize_paused_row(
 
     row.metrics_json = state
     sess = object_session(row)
-    if sess is not None and strategies and sample_ids:
-        _sync_evaluation_cases_from_state(sess, row.id, strategies, sample_ids, statuses)
+    if sess is not None:
+        if strategies and sample_ids:
+            _sync_evaluation_cases_from_state(sess, row.id, strategies, sample_ids, statuses)
+        # Ensure any claimed-but-unrecorded running rows return cleanly to pending
+        sess.execute(
+            update(EvaluationCaseRecord)
+            .where(
+                EvaluationCaseRecord.evaluation_run_id == row.id,
+                EvaluationCaseRecord.status == "running",
+            )
+            .values(status="pending", completed_at=None, stage="Paused at checkpoint", updated_at=now_dt)
+        )
+        _record_run_transition(
+            sess,
+            row,
+            previous_status=prev_status,
+            new_status="paused",
+            trigger_source=trigger_source,
+            trigger_reason=trigger_reason or error_message,
+            worker_id=effective_worker,
+            exception_details=exception_details,
+            now_dt=now_dt,
+        )
     logger.info(
         "Evaluation pause confirmed",
         extra={
@@ -558,11 +763,17 @@ def _finalize_cancelled_row(
     row: EvaluationRunRecord,
     *,
     error_message: str = "Evaluation cancelled. Completed cases were preserved.",
+    trigger_source: str = "USER_CANCEL",
+    trigger_reason: Optional[str] = None,
+    worker_id: Optional[str] = None,
+    exception_details: Optional[str] = None,
 ) -> None:
     """Persist terminal cancelled state cleanly without overwriting completed results."""
     if row.status in {"completed", "failed"}:
         return
 
+    prev_status = row.status
+    effective_worker = worker_id or row.worker_id
     now_dt = datetime.now(timezone.utc)
     now_iso = now_dt.isoformat()
     _flush_active_slice(row, now_dt)
@@ -661,8 +872,20 @@ def _finalize_cancelled_row(
 
     row.metrics_json = state
     sess = object_session(row)
-    if sess is not None and strategies and sample_ids:
-        _sync_evaluation_cases_from_state(sess, row.id, strategies, sample_ids, statuses)
+    if sess is not None:
+        if strategies and sample_ids:
+            _sync_evaluation_cases_from_state(sess, row.id, strategies, sample_ids, statuses)
+        _record_run_transition(
+            sess,
+            row,
+            previous_status=prev_status,
+            new_status="cancelled",
+            trigger_source=trigger_source,
+            trigger_reason=trigger_reason or error_message,
+            worker_id=effective_worker,
+            exception_details=exception_details,
+            now_dt=now_dt,
+        )
     logger.info(
         "Evaluation cancellation confirmed",
         extra={
@@ -699,6 +922,9 @@ def _run_report(row: EvaluationRunRecord) -> BenchmarkRunResponse:
         cancelled_at=_iso(row.cancelled_at),
         completed_at=_iso(row.completed_at),
         last_updated=progress.get("last_updated") or _iso(getattr(row, "updated_at", None)) or row.created_at.isoformat(),
+        lifecycle_epoch=int(getattr(row, "lifecycle_epoch", 1) or 1),
+        last_transition_source=getattr(row, "last_transition_source", None),
+        last_transition_reason=getattr(row, "last_transition_reason", None),
         failed_cases=metrics.get("failed_cases") or [],
         progress=progress,
         error_details=row.error_details,
@@ -714,36 +940,11 @@ async def _execute_evaluation_run(
 ) -> None:
     """Execute a claimed durable run and persist every case in its own transaction."""
     execution_started = time.monotonic()
-    cancel_event = run_control.register_run(run_id)
-    pause_event = run_control.register_pause(run_id)
+    run_epoch: Optional[int] = None
+    cancel_event: Optional[asyncio.Event] = None
+    pause_event: Optional[asyncio.Event] = None
     current_task = asyncio.current_task()
-    if current_task is not None:
-        run_control.attach_task(run_id, current_task)
     control_watcher_task: Optional[asyncio.Task[None]] = None
-
-    async def _watch_db_control() -> None:
-        while not cancel_event.is_set():
-            try:
-                await asyncio.sleep(0.30)
-                with SessionLocal() as check_db:
-                    status_val = (
-                        check_db.query(EvaluationRunRecord.status)
-                        .filter(EvaluationRunRecord.id == run_id)
-                        .scalar()
-                    )
-                    if status_val in {"cancelling", "cancellation_requested", "cancelled"}:
-                        cancel_event.set()
-                        run_control.request_cancel(run_id)
-                        return
-                    if status_val in {"pausing", "paused"}:
-                        pause_event.set()
-                        run_control.request_pause(run_id)
-                    if status_val in {"completed", "failed", "partially_completed", None}:
-                        return
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                pass
 
     try:
         with _get_run_lock(run_id):
@@ -751,27 +952,48 @@ async def _execute_evaluation_run(
                 row = _query_run_for_update(db, run_id)
                 if not row:
                     return
+                run_epoch = int(getattr(row, "lifecycle_epoch", 1) or 1)
+                if worker_id is not None and row.worker_id not in (None, worker_id):
+                    return
                 if row.status in {"cancelling", "cancellation_requested", "cancelled"}:
+                    cancel_event = run_control.register_run(run_id, epoch=run_epoch)
                     cancel_event.set()
-                    _finalize_cancelled_row(row)
+                    _finalize_cancelled_row(
+                        row,
+                        trigger_source="USER_CANCEL",
+                        trigger_reason="Run was already cancelling/cancelled prior to worker start.",
+                        worker_id=worker_id,
+                    )
                     db.commit()
                     run_control.publish(run_id, _lightweight_stream_payload(row))
                     return
                 if row.status in {"pausing", "paused"}:
+                    pause_event = run_control.register_pause(run_id, epoch=run_epoch)
                     pause_event.set()
-                    _finalize_paused_row(row)
+                    _finalize_paused_row(
+                        row,
+                        trigger_source="USER_PAUSE",
+                        trigger_reason="Run was already pausing/paused prior to worker start.",
+                        worker_id=worker_id,
+                    )
                     db.commit()
                     run_control.publish(run_id, _lightweight_stream_payload(row))
                     return
                 if row.status in TERMINAL_RUN_STATUSES:
                     return
 
+                cancel_event = run_control.register_run(run_id, epoch=run_epoch)
+                pause_event = run_control.register_pause(run_id, epoch=run_epoch)
+                if current_task is not None:
+                    run_control.attach_task(run_id, current_task)
+
                 now_dt = datetime.now(timezone.utc)
                 dataset_id = row.dataset_id
-                was_resuming = row.status == "resuming" or getattr(row, "paused_at", None) is not None
+                prev_status = row.status
+                was_resuming = prev_status == "resuming" or getattr(row, "paused_at", None) is not None or row.resumed_at is not None
                 _flush_paused_slice(row, now_dt)
                 row.status = "running"
-                row.worker_id = worker_id
+                row.worker_id = worker_id or row.worker_id
                 row.started_at = row.started_at or now_dt
                 row.active_started_at = row.active_started_at or now_dt
                 if was_resuming:
@@ -803,8 +1025,92 @@ async def _execute_evaluation_run(
                     now=now_dt,
                 )
                 row.metrics_json = state
+                if prev_status in {"queued", "resuming"}:
+                    _record_run_transition(
+                        db,
+                        row,
+                        previous_status=prev_status,
+                        new_status="running",
+                        trigger_source="WORKER_CLAIM",
+                        trigger_reason=(
+                            "Coordinator claimed resumed evaluation run from checkpoint."
+                            if was_resuming
+                            else "Coordinator claimed queued evaluation run."
+                        ),
+                        worker_id=worker_id,
+                        now_dt=now_dt,
+                    )
                 db.commit()
                 run_control.publish(run_id, _lightweight_stream_payload(row))
+
+        assert cancel_event is not None and pause_event is not None and run_epoch is not None
+
+        async def _watch_db_control() -> None:
+            settings_local = get_settings()
+            heartbeat_interval = max(
+                2.0,
+                min(
+                    10.0,
+                    float(getattr(settings_local, "EVALUATION_HEARTBEAT_INTERVAL_SECONDS", 10.0) or 10.0),
+                    float(getattr(settings_local, "EVALUATION_WORKER_LEASE_SECONDS", 180) or 180) / 4.0,
+                ),
+            )
+            last_heartbeat_mono = time.monotonic()
+            while not cancel_event.is_set():
+                try:
+                    await asyncio.sleep(0.30)
+                    now_mono = time.monotonic()
+                    should_bump_hb = (now_mono - last_heartbeat_mono) >= heartbeat_interval
+                    with SessionLocal() as check_db:
+                        rec = (
+                            check_db.query(
+                                EvaluationRunRecord.status,
+                                EvaluationRunRecord.lifecycle_epoch,
+                                EvaluationRunRecord.worker_id,
+                            )
+                            .filter(EvaluationRunRecord.id == run_id)
+                            .first()
+                        )
+                        if not rec:
+                            return
+                        status_val, db_epoch, db_worker = rec
+                        if int(db_epoch or 1) != run_epoch or (
+                            worker_id is not None and db_worker not in (None, worker_id)
+                        ):
+                            # Ownership or epoch shifted (superseded by resume or lease recovery); stop locally only
+                            cancel_event.set()
+                            return
+                        if status_val in {"cancelling", "cancellation_requested", "cancelled"}:
+                            cancel_event.set()
+                            run_control.request_cancel(run_id, epoch=run_epoch)
+                            return
+                        if status_val in {"pausing", "paused"}:
+                            pause_event.set()
+                            run_control.request_pause(run_id, epoch=run_epoch)
+                        elif should_bump_hb and status_val in {"running"}:
+                            hb_dt = datetime.now(timezone.utc)
+                            check_db.execute(
+                                update(EvaluationRunRecord)
+                                .where(
+                                    EvaluationRunRecord.id == run_id,
+                                    EvaluationRunRecord.lifecycle_epoch == run_epoch,
+                                    EvaluationRunRecord.status == "running",
+                                    *(
+                                        (EvaluationRunRecord.worker_id == worker_id,)
+                                        if worker_id is not None
+                                        else ()
+                                    ),
+                                )
+                                .values(heartbeat_at=hb_dt)
+                            )
+                            check_db.commit()
+                            last_heartbeat_mono = now_mono
+                        if status_val in {"completed", "failed", "partially_completed", None}:
+                            return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
 
         control_watcher_task = asyncio.create_task(_watch_db_control())
 
@@ -813,6 +1119,11 @@ async def _execute_evaluation_run(
                 with SessionLocal() as db:
                     row = _query_run_for_update(db, run_id)
                     if not row:
+                        return
+                    if int(getattr(row, "lifecycle_epoch", 1) or 1) != run_epoch or (
+                        worker_id is not None and row.worker_id not in (None, worker_id)
+                    ):
+                        cancel_event.set()
                         return
                     if row.status in {"completed", "failed", "cancelled"}:
                         if row.status == "cancelled" and case_status != "cancelled":
@@ -847,17 +1158,16 @@ async def _execute_evaluation_run(
                     started_iso = now if starting_attempt else previous.get("started_at", now)
                     exec_duration_ms = previous.get("execution_duration_ms")
                     if case_status in {"completed", "failed"}:
-                        if result is not None and result.latency_ms >= 0:
+                        parsed_start = _parse_iso_dt(started_iso) if started_iso else None
+                        if parsed_start is not None:
+                            exec_duration_ms = round(max(0.0, (now_dt - parsed_start).total_seconds() * 1000.0), 2)
+                        elif result is not None and result.latency_ms >= 0:
                             exec_duration_ms = float(result.latency_ms)
-                        elif started_iso:
-                            parsed_start = _parse_iso_dt(started_iso)
-                            if parsed_start is not None:
-                                exec_duration_ms = round(max(0.0, (now_dt - parsed_start).total_seconds() * 1000.0), 2)
 
                     statuses[case_key] = {
                         **previous,
                         "status": case_status,
-                        "error": error,
+                        "error": None if case_status == "pending" else error,
                         "stage": stage,
                         "started_at": started_iso,
                         "last_heartbeat_at": now if case_status == "running" else previous.get("last_heartbeat_at"),
@@ -939,7 +1249,7 @@ async def _execute_evaluation_run(
             persist_case(case_key, case_status, result, error, stage)
 
         async def on_case_claim(_case_key: str, strat: str, sid: str) -> bool:
-            return await asyncio.to_thread(claim_evaluation_case, run_id, strat, sid, worker_id)
+            return await asyncio.to_thread(claim_evaluation_case, run_id, strat, sid, worker_id, run_epoch)
 
         run_sig = inspect.signature(evaluator.run_benchmark)
         extra_kwargs: Dict[str, Any] = {}
@@ -949,6 +1259,8 @@ async def _execute_evaluation_run(
             extra_kwargs["pause_event"] = pause_event
         if "run_id" in run_sig.parameters:
             extra_kwargs["run_id"] = run_id
+        if "run_epoch" in run_sig.parameters:
+            extra_kwargs["run_epoch"] = run_epoch
         if "on_case_claim" in run_sig.parameters:
             extra_kwargs["on_case_claim"] = on_case_claim
 
@@ -965,6 +1277,10 @@ async def _execute_evaluation_run(
             with SessionLocal() as db:
                 row = _query_run_for_update(db, run_id)
                 if row:
+                    if int(getattr(row, "lifecycle_epoch", 1) or 1) != run_epoch or (
+                        worker_id is not None and row.worker_id not in (None, worker_id)
+                    ):
+                        return
                     if row.status in {"cancelling", "cancellation_requested", "cancelled"} or cancel_event.is_set():
                         # Merge any newly finished completed cases before finalizing cancellation
                         state = dict(row.metrics_json or {})
@@ -973,19 +1289,31 @@ async def _execute_evaluation_run(
                             existing_map[f"{item.retrieval_strategy}:{item.sample_id}"] = item.model_dump(mode="json")
                         state["detailed_results"] = list(existing_map.values())
                         row.metrics_json = state
-                        _finalize_cancelled_row(row)
+                        _finalize_cancelled_row(
+                            row,
+                            trigger_source="USER_CANCEL",
+                            trigger_reason="Evaluation cancelled cleanly after stopping active cases.",
+                            worker_id=worker_id,
+                        )
                         db.commit()
                         run_control.publish(run_id, _lightweight_stream_payload(row))
                         return
 
-                    if row.status in {"pausing", "paused"} or pause_event.is_set() or report.status == "paused":
+                    if row.status in {"pausing", "paused"} or (
+                        pause_event.is_set() and not cancel_event.is_set()
+                    ):
                         state = dict(row.metrics_json or {})
                         existing_map = {f"{item['retrieval_strategy']}:{item['sample_id']}": item for item in (state.get("detailed_results") or [])}
                         for item in report.detailed_results:
                             existing_map[f"{item.retrieval_strategy}:{item.sample_id}"] = item.model_dump(mode="json")
                         state["detailed_results"] = list(existing_map.values())
                         row.metrics_json = state
-                        _finalize_paused_row(row)
+                        _finalize_paused_row(
+                            row,
+                            trigger_source="USER_PAUSE",
+                            trigger_reason="Evaluation paused at durable checkpoint by user request.",
+                            worker_id=worker_id,
+                        )
                         db.commit()
                         run_control.publish(run_id, _lightweight_stream_payload(row))
                         return
@@ -1035,13 +1363,17 @@ async def _execute_evaluation_run(
                             "p95_case_latency_ms": round(case_latencies[max(0, math.ceil(0.95 * len(case_latencies)) - 1)], 2),
                             "completed_case_measurements": len(case_latencies),
                         }
+                    prev_status = row.status
+                    final_run_status = "completed" if report.status == "paused" and len(dedup_report) == len(request.strategies) * len(sample_ids) else report.status
+                    if final_run_status == "paused":
+                        final_run_status = "partially_completed" if dedup_report else "failed"
                     row.completed_at = now_dt
-                    row.status = report.status
+                    row.status = final_run_status
                     row.worker_id = None
                     row.heartbeat_at = now_dt
                     progress = compute_progress_snapshot(
                         run_id=run_id,
-                        run_status=report.status,
+                        run_status=final_run_status,
                         strategies=request.strategies,
                         sample_ids=sample_ids,
                         case_statuses=statuses,
@@ -1053,7 +1385,7 @@ async def _execute_evaluation_run(
                         completed_at=now_dt,
                         accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
                         accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
-                        stage=("Completed" if report.status == "completed" else ("Failed" if report.status == "failed" else "Partially completed")),
+                        stage=("Completed" if final_run_status == "completed" else ("Failed" if final_run_status == "failed" else "Partially completed")),
                         stall_threshold_seconds=float(
                             getattr(get_settings(), "EVALUATION_STALL_THRESHOLD_SECONDS", 120.0) or 120.0
                         ),
@@ -1063,7 +1395,7 @@ async def _execute_evaluation_run(
                     state["progress"] = progress
                     row.metrics_json = state
                     _sync_evaluation_cases_from_state(db, run_id, request.strategies, sample_ids, statuses, worker_id)
-                    is_partial = report.status != "completed"
+                    is_partial = final_run_status != "completed"
                     summaries = aggregate_strategy_summaries(
                         request.strategies,
                         list(dedup_report.values()),
@@ -1074,8 +1406,32 @@ async def _execute_evaluation_run(
                     row.summary_json = [item.model_dump(mode="json") for item in summaries]
                     row.recommended_strategy = (summaries[0].strategy_name if summaries else report.recommended_strategy) or None
                     first_error = state["failed_cases"][0].get("error") if state["failed_cases"] else None
-                    row.error_details = None if report.status == "completed" else (
+                    row.error_details = None if final_run_status == "completed" else (
                         f"{len(state['failed_cases'])} evaluation case(s) failed. {first_error or 'Completed cases are preserved.'} Resume to retry failed cases."
+                    )
+                    trigger_src = "COMPLETION"
+                    trigger_rsn = "All evaluation cases reached completion."
+                    if final_run_status != "completed":
+                        err_lower = (first_error or "").lower()
+                        if "rate limit" in err_lower or "quota" in err_lower:
+                            trigger_src = "AUTOMATIC_PAUSE"
+                            trigger_rsn = "Provider quota limit exhausted configured retries; partial progress saved."
+                        elif "timeout" in err_lower or "timed out" in err_lower:
+                            trigger_src = "EXECUTION_TIMEOUT"
+                            trigger_rsn = "One or more evaluation cases timed out."
+                        else:
+                            trigger_src = "WORKER_FAILURE"
+                            trigger_rsn = "One or more evaluation cases failed during execution."
+                    _record_run_transition(
+                        db,
+                        row,
+                        previous_status=prev_status,
+                        new_status=final_run_status,
+                        trigger_source=trigger_src,
+                        trigger_reason=trigger_rsn,
+                        worker_id=worker_id,
+                        exception_details=first_error,
+                        now_dt=now_dt,
                     )
                     db.commit()
                     run_control.publish(run_id, _lightweight_stream_payload(row))
@@ -1093,43 +1449,148 @@ async def _execute_evaluation_run(
         with _get_run_lock(run_id):
             with SessionLocal() as db:
                 row = _query_run_for_update(db, run_id)
-                if row and row.status not in {"completed", "failed"}:
-                    if row.status in {"pausing", "paused"} or (pause_event.is_set() and not cancel_event.is_set()):
-                        _finalize_paused_row(row)
+                if row and (run_epoch is None or int(getattr(row, "lifecycle_epoch", 1) or 1) == run_epoch) and (
+                    worker_id is None or row.worker_id in (None, worker_id)
+                ):
+                    if row.status in {"completed", "failed", "cancelled", "paused"}:
+                        return
+                    is_user_pause = bool(
+                        row.status in {"pausing", "paused"}
+                        or (pause_event is not None and pause_event.is_set() and (cancel_event is None or not cancel_event.is_set()))
+                    )
+                    is_user_cancel = bool(
+                        row.status in {"cancelling", "cancellation_requested"}
+                        or (cancel_event is not None and cancel_event.is_set())
+                    )
+                    if is_user_cancel:
+                        _finalize_cancelled_row(
+                            row,
+                            trigger_source="USER_CANCEL",
+                            trigger_reason="Evaluation task cancelled by user request.",
+                            worker_id=worker_id,
+                        )
+                    elif is_user_pause:
+                        _finalize_paused_row(
+                            row,
+                            trigger_source="USER_PAUSE",
+                            trigger_reason="Evaluation task paused cleanly by user request.",
+                            worker_id=worker_id,
+                        )
                     else:
-                        _finalize_cancelled_row(row)
+                        # Worker interruption without user pause/cancel -> requeue remaining pending cases, NEVER fake USER_PAUSE!
+                        prev_status = row.status
+                        now_dt = datetime.now(timezone.utc)
+                        _flush_active_slice(row, now_dt)
+                        state = dict(row.metrics_json or {})
+                        config = dict(row.configuration_json or {})
+                        statuses = dict(state.get("case_statuses") or {})
+                        for k, entry in list(statuses.items()):
+                            if isinstance(entry, dict) and entry.get("status") in {"running", "cancelled"} and k not in _persisted_result_keys(state):
+                                statuses[k] = {
+                                    **entry,
+                                    "status": "pending",
+                                    "error": None,
+                                    "stage": "Recovered after worker interruption",
+                                    "completed_at": None,
+                                    "updated_at": now_dt.isoformat(),
+                                }
+                        state["case_statuses"] = statuses
+                        req_raw = config.get("request") or {}
+                        strats = list(req_raw.get("strategies") or [])
+                        s_ids = [s.get("id") for s in (state.get("samples_snapshot") or []) if isinstance(s, dict) and s.get("id")]
+                        if strats and s_ids:
+                            _sync_evaluation_cases_from_state(db, row.id, strats, s_ids, statuses, worker_id=None)
+                            state["progress"] = compute_progress_snapshot(
+                                run_id=row.id,
+                                run_status="queued",
+                                strategies=strats,
+                                sample_ids=s_ids,
+                                case_statuses=statuses,
+                                persisted_result_keys=_persisted_result_keys(state),
+                                started_at=row.started_at,
+                                active_started_at=row.active_started_at,
+                                paused_at=row.paused_at,
+                                resumed_at=row.resumed_at,
+                                accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
+                                accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
+                                stage="Requeued after worker interruption",
+                                now=now_dt,
+                            )
+                        row.metrics_json = state
+                        row.status = "queued"
+                        row.worker_id = None
+                        row.heartbeat_at = None
+                        row.lifecycle_epoch = int(getattr(row, "lifecycle_epoch", 1) or 1) + 1
+                        row.error_details = "Worker execution was interrupted; remaining cases were requeued automatically."
+                        _record_run_transition(
+                            db,
+                            row,
+                            previous_status=prev_status,
+                            new_status="queued",
+                            trigger_source="SYSTEM_RECOVERY",
+                            trigger_reason="Worker task interrupted during execution; pending cases requeued without marking user pause.",
+                            worker_id=worker_id,
+                            now_dt=now_dt,
+                        )
                     db.commit()
                     run_control.publish(run_id, _lightweight_stream_payload(row))
-    except Exception:
+    except Exception as exc:
         logger.exception("Evaluation run %s failed", run_id)
         with _get_run_lock(run_id):
             with SessionLocal() as db:
                 row = _query_run_for_update(db, run_id)
-                if row and row.status not in TERMINAL_RUN_STATUSES:
-                    if row.status in {"cancelling", "cancellation_requested"} or cancel_event.is_set():
-                        _finalize_cancelled_row(row)
-                    elif row.status in {"pausing", "paused"} or pause_event.is_set():
-                        _finalize_paused_row(row)
+                if row and row.status not in TERMINAL_RUN_STATUSES and (
+                    run_epoch is None or int(getattr(row, "lifecycle_epoch", 1) or 1) == run_epoch
+                ) and (worker_id is None or row.worker_id in (None, worker_id)):
+                    if row.status in {"cancelling", "cancellation_requested"} or (cancel_event is not None and cancel_event.is_set()):
+                        _finalize_cancelled_row(
+                            row,
+                            trigger_source="USER_CANCEL",
+                            trigger_reason="Evaluation cancelled cleanly after stopping execution.",
+                            worker_id=worker_id,
+                        )
+                    elif row.status in {"pausing", "paused"} or (pause_event is not None and pause_event.is_set()):
+                        _finalize_paused_row(
+                            row,
+                            trigger_source="USER_PAUSE",
+                            trigger_reason="Evaluation paused at checkpoint.",
+                            worker_id=worker_id,
+                        )
                     else:
+                        prev_status = row.status
                         now_dt = datetime.now(timezone.utc)
                         _flush_active_slice(row, now_dt)
-                        row.status = "partially_completed" if (row.metrics_json or {}).get("detailed_results") else "failed"
+                        new_status = "partially_completed" if (row.metrics_json or {}).get("detailed_results") else "failed"
+                        row.status = new_status
                         row.worker_id = None
                         row.heartbeat_at = now_dt
                         row.completed_at = now_dt
+                        err_summary = f"{type(exc).__name__}: {str(exc) or 'Unexpected evaluation worker error.'}"
                         row.error_details = "Evaluation worker failed. Completed cases were saved; resume to retry remaining cases."
                         state = dict(row.metrics_json or {})
+                        statuses = dict(state.get("case_statuses") or {})
+                        for k, entry in list(statuses.items()):
+                            if isinstance(entry, dict) and entry.get("status") == "running":
+                                statuses[k] = {
+                                    **entry,
+                                    "status": "pending",
+                                    "stage": "Worker interrupted on error",
+                                    "completed_at": None,
+                                    "updated_at": now_dt.isoformat(),
+                                }
+                        state["case_statuses"] = statuses
                         config = dict(row.configuration_json or {})
                         req_raw = config.get("request") or {}
                         strats = list(req_raw.get("strategies") or [])
                         s_ids = [s.get("id") for s in (state.get("samples_snapshot") or []) if isinstance(s, dict) and s.get("id")]
                         if strats and s_ids:
+                            _sync_evaluation_cases_from_state(db, row.id, strats, s_ids, statuses, worker_id=None)
                             progress = compute_progress_snapshot(
                                 run_id=row.id,
                                 run_status=row.status,
                                 strategies=strats,
                                 sample_ids=s_ids,
-                                case_statuses=dict(state.get("case_statuses") or {}),
+                                case_statuses=statuses,
                                 persisted_result_keys=_persisted_result_keys(state),
                                 started_at=row.started_at,
                                 active_started_at=row.active_started_at,
@@ -1157,6 +1618,17 @@ async def _execute_evaluation_run(
                                 )
                                 row.summary_json = [s.model_dump(mode="json") for s in partial_sums]
                                 row.recommended_strategy = partial_sums[0].strategy_name if partial_sums else None
+                        _record_run_transition(
+                            db,
+                            row,
+                            previous_status=prev_status,
+                            new_status=new_status,
+                            trigger_source="WORKER_FAILURE",
+                            trigger_reason="Evaluation worker raised an unhandled exception; partial results preserved.",
+                            worker_id=worker_id,
+                            exception_details=err_summary,
+                            now_dt=now_dt,
+                        )
                     db.commit()
                     run_control.publish(run_id, _lightweight_stream_payload(row))
     finally:
@@ -1165,7 +1637,8 @@ async def _execute_evaluation_run(
             await asyncio.gather(control_watcher_task, return_exceptions=True)
         if current_task is not None:
             run_control.detach_task(run_id, current_task)
-        run_control.cleanup_run(run_id)
+        if run_epoch is not None:
+            run_control.cleanup_run(run_id, epoch=run_epoch)
 
 
 @router.get("/dataset", response_model=List[GoldenSample], summary="List built-in golden evaluation samples")
@@ -1359,6 +1832,9 @@ async def list_evaluation_runs(
                 cancel_requested_at=_iso(r.cancel_requested_at),
                 cancelled_at=_iso(r.cancelled_at),
                 completed_at=_iso(r.completed_at),
+                lifecycle_epoch=int(getattr(r, "lifecycle_epoch", 1) or 1),
+                last_transition_source=getattr(r, "last_transition_source", None),
+                last_transition_reason=getattr(r, "last_transition_reason", None),
                 created_at=r.created_at.isoformat(),
             )
         )
@@ -1427,6 +1903,7 @@ async def run_evaluation_benchmark(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Evaluation run {active.id} is already in progress.")
 
     run_id = f"bench-{uuid4().hex}"
+    now_dt = datetime.now(timezone.utc)
     sample_ids = [s.id for s in custom_samples]
     initial_progress = compute_progress_snapshot(
         run_id=run_id,
@@ -1435,6 +1912,7 @@ async def run_evaluation_benchmark(
         sample_ids=sample_ids,
         case_statuses={},
         stage="Queued",
+        now=now_dt,
     )
     run_row = EvaluationRunRecord(
         id=run_id,
@@ -1450,10 +1928,20 @@ async def run_evaluation_benchmark(
         },
         summary_json=[],
         status="queued",
+        lifecycle_epoch=1,
     )
     db.add(run_row)
     db.flush()
     _sync_evaluation_cases_from_state(db, run_id, payload.strategies, sample_ids, {})
+    _record_run_transition(
+        db,
+        run_row,
+        previous_status=None,
+        new_status="queued",
+        trigger_source="USER_START",
+        trigger_reason="User queued new evaluation benchmark.",
+        now_dt=now_dt,
+    )
     try:
         db.commit()
     except IntegrityError as exc:
@@ -1468,13 +1956,14 @@ async def run_evaluation_benchmark(
                 detail=f"Evaluation run {active.id} is already in progress.",
             ) from exc
         raise
+    _kick_embedded_worker()
     logger.info(
         "Evaluation run created",
         extra={
             "evaluation_run_id": run_id,
             "dataset_id": dataset_id,
             "total_cases": len(payload.strategies) * len(sample_ids),
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": now_dt.isoformat(),
         },
     )
     return _run_report(run_row)
@@ -1613,8 +2102,9 @@ async def pause_evaluation_run(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Evaluation run is currently cancelling and cannot be paused.",
             )
+        current_epoch = int(getattr(row, "lifecycle_epoch", 1) or 1)
         if row.status in {"paused", "pausing"}:
-            run_control.request_pause(run_id)
+            run_control.request_pause(run_id, epoch=current_epoch)
             return _run_report(row)
 
         now_dt = datetime.now(timezone.utc)
@@ -1626,29 +2116,49 @@ async def pause_evaluation_run(
                 "timestamp": now_dt.isoformat(),
             },
         )
-        if row.status == "queued":
+        if row.status == "queued" or (row.status == "resuming" and row.worker_id is None):
+            prev_status = row.status
             updated = db.execute(
                 update(EvaluationRunRecord)
-                .where(EvaluationRunRecord.id == run_id, EvaluationRunRecord.status == "queued")
+                .where(
+                    EvaluationRunRecord.id == run_id,
+                    EvaluationRunRecord.status == prev_status,
+                    EvaluationRunRecord.lifecycle_epoch == current_epoch,
+                )
                 .values(status="paused", paused_at=now_dt, worker_id=None)
             )
             if updated.rowcount == 1:
                 db.commit()
                 db.refresh(row)
-                _finalize_paused_row(row)
+                _finalize_paused_row(
+                    row,
+                    trigger_source="USER_PAUSE",
+                    trigger_reason="User paused queued evaluation run before execution began.",
+                )
+                # Ensure transition records the original pre-pause status cleanly
+                last_tr = (
+                    db.query(EvaluationTransitionRecord)
+                    .filter(EvaluationTransitionRecord.evaluation_run_id == run_id)
+                    .order_by(EvaluationTransitionRecord.created_at.desc())
+                    .first()
+                )
+                if last_tr is not None and last_tr.new_status == "paused":
+                    last_tr.previous_status = prev_status
                 db.commit()
-                run_control.request_pause(run_id)
+                run_control.request_pause(run_id, epoch=current_epoch)
                 run_control.publish(run_id, _lightweight_stream_payload(row))
                 return _run_report(row)
             db.rollback()
             db.refresh(row)
 
         if row.status in {"running", "resuming"}:
+            prev_status = row.status
             updated = db.execute(
                 update(EvaluationRunRecord)
                 .where(
                     EvaluationRunRecord.id == run_id,
                     EvaluationRunRecord.status.in_(["running", "resuming"]),
+                    EvaluationRunRecord.lifecycle_epoch == current_epoch,
                 )
                 .values(status="pausing")
             )
@@ -1678,8 +2188,18 @@ async def pause_evaluation_run(
                 )
                 row.metrics_json = state
                 row.error_details = "Pausing evaluation after in-flight cases..."
+                _record_run_transition(
+                    db,
+                    row,
+                    previous_status=prev_status,
+                    new_status="pausing",
+                    trigger_source="USER_PAUSE",
+                    trigger_reason="User requested cooperative pause; waiting for in-flight cases.",
+                    worker_id=row.worker_id,
+                    now_dt=now_dt,
+                )
                 db.commit()
-                run_control.request_pause(run_id)
+                run_control.request_pause(run_id, epoch=current_epoch)
                 run_control.publish(run_id, _lightweight_stream_payload(row))
                 await asyncio.sleep(0.05)
                 db.expire_all()
@@ -1715,8 +2235,9 @@ async def cancel_evaluation_run(
                 detail=f"Evaluation run has already finished with status '{row.status}' and cannot be cancelled.",
             )
 
+        current_epoch = int(getattr(row, "lifecycle_epoch", 1) or 1)
         if row.status in {"cancelled", "cancelling", "cancellation_requested"}:
-            run_control.request_cancel(run_id)
+            run_control.request_cancel(run_id, epoch=current_epoch)
             return _run_report(row)
 
         now_dt = datetime.now(timezone.utc)
@@ -1728,30 +2249,48 @@ async def cancel_evaluation_run(
                 "timestamp": now_dt.isoformat(),
             },
         )
-        if row.status in {"queued", "paused"}:
+        if row.status in {"queued", "paused"} or (row.status == "resuming" and row.worker_id is None):
             prev_status = row.status
             updated = db.execute(
                 update(EvaluationRunRecord)
-                .where(EvaluationRunRecord.id == run_id, EvaluationRunRecord.status == prev_status)
+                .where(
+                    EvaluationRunRecord.id == run_id,
+                    EvaluationRunRecord.status == prev_status,
+                    EvaluationRunRecord.lifecycle_epoch == current_epoch,
+                )
                 .values(status="cancelled", cancel_requested_at=now_dt, cancelled_at=now_dt, completed_at=now_dt, worker_id=None)
             )
             if updated.rowcount == 1:
                 db.commit()
                 db.refresh(row)
-                _finalize_cancelled_row(row)
+                _finalize_cancelled_row(
+                    row,
+                    trigger_source="USER_CANCEL",
+                    trigger_reason="User cancelled evaluation run cleanly.",
+                )
+                last_tr = (
+                    db.query(EvaluationTransitionRecord)
+                    .filter(EvaluationTransitionRecord.evaluation_run_id == run_id)
+                    .order_by(EvaluationTransitionRecord.created_at.desc())
+                    .first()
+                )
+                if last_tr is not None and last_tr.new_status == "cancelled":
+                    last_tr.previous_status = prev_status
                 db.commit()
-                run_control.request_cancel(run_id)
+                run_control.request_cancel(run_id, epoch=current_epoch)
                 run_control.publish(run_id, _lightweight_stream_payload(row))
                 return _run_report(row)
             db.rollback()
             db.refresh(row)
 
         if row.status in {"running", "pausing", "resuming"}:
+            prev_status = row.status
             updated = db.execute(
                 update(EvaluationRunRecord)
                 .where(
                     EvaluationRunRecord.id == run_id,
                     EvaluationRunRecord.status.in_(["running", "pausing", "resuming"]),
+                    EvaluationRunRecord.lifecycle_epoch == current_epoch,
                 )
                 .values(status="cancelling", cancel_requested_at=now_dt)
             )
@@ -1781,8 +2320,18 @@ async def cancel_evaluation_run(
                 )
                 row.metrics_json = state
                 row.error_details = "Cancelling evaluation..."
+                _record_run_transition(
+                    db,
+                    row,
+                    previous_status=prev_status,
+                    new_status="cancelling",
+                    trigger_source="USER_CANCEL",
+                    trigger_reason="User requested cancellation of active evaluation run.",
+                    worker_id=row.worker_id,
+                    now_dt=now_dt,
+                )
                 db.commit()
-                run_control.request_cancel(run_id)
+                run_control.request_cancel(run_id, epoch=current_epoch)
                 run_control.publish(run_id, _lightweight_stream_payload(row))
                 await asyncio.sleep(0.05)
                 db.expire_all()
@@ -1837,30 +2386,103 @@ async def resume_evaluation_run(
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This run predates resumable case persistence and cannot be resumed.")
 
         now_dt = datetime.now(timezone.utc)
-        state = dict(row.metrics_json or {})
+        prev_status = row.status
+        current_epoch = int(getattr(row, "lifecycle_epoch", 1) or 1)
+        new_epoch = current_epoch + 1
+        strats, s_ids, state, pending_count = _reconcile_unfinished_cases_for_resume(
+            db,
+            row,
+            rerun_completed=opts.rerun_completed,
+            rerun_failed=opts.rerun_failed,
+            now_dt=now_dt,
+        )
         statuses = dict(state.get("case_statuses") or {})
-        if opts.rerun_completed:
-            state["detailed_results"] = []
-            state["failed_cases"] = []
-            statuses = {}
-        else:
-            reset_statuses = {"running"}
-            if opts.rerun_failed:
-                reset_statuses.add("failed")
-                state["failed_cases"] = []
-            for key, entry in list(statuses.items()):
-                if isinstance(entry, dict) and entry.get("status") in reset_statuses:
-                    statuses[key] = {**entry, "status": "pending", "error": None, "stage": "Resuming from checkpoint", "completed_at": None}
-        state["case_statuses"] = statuses
 
-        req_raw = configuration.get("request") or {}
-        strats = list(req_raw.get("strategies") or [])
-        s_ids = [s.get("id") for s in (state.get("samples_snapshot") or []) if isinstance(s, dict) and s.get("id")]
+        # TEST G: If zero pending cases remain, finalize directly without queuing unnecessary workers
+        if pending_count == 0:
+            _flush_paused_slice(row, now_dt)
+            row.active_started_at = None
+            row.worker_id = None
+            row.heartbeat_at = now_dt
+            row.lifecycle_epoch = new_epoch
+            row.completed_at = now_dt
+            row.cancel_requested_at = None
+            row.cancelled_at = None
+
+            parsed_results: List[SampleEvaluationResult] = []
+            for item in (state.get("detailed_results") or []):
+                try:
+                    parsed_results.append(SampleEvaluationResult.model_validate(item))
+                except Exception:
+                    continue
+            has_failures = bool(state.get("failed_cases"))
+            final_status = "partially_completed" if (has_failures and parsed_results) else ("failed" if has_failures else "completed")
+            row.status = final_status
+            row.error_details = (
+                None
+                if final_status == "completed"
+                else f"{len(state.get('failed_cases') or [])} evaluation case(s) failed. Completed cases are preserved."
+            )
+
+            progress = compute_progress_snapshot(
+                run_id=row.id,
+                run_status=final_status,
+                strategies=strats,
+                sample_ids=s_ids,
+                case_statuses=statuses,
+                persisted_result_keys=_persisted_result_keys(state),
+                started_at=row.started_at,
+                active_started_at=row.active_started_at,
+                paused_at=row.paused_at,
+                resumed_at=row.resumed_at,
+                completed_at=now_dt,
+                accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
+                accumulated_paused_ms=float(row.accumulated_paused_ms or 0.0),
+                stage=("Completed" if final_status == "completed" else "Partially completed"),
+                now=now_dt,
+            )
+            state["progress"] = progress
+            req_raw = configuration.get("request") or {}
+            if strats and req_raw and parsed_results:
+                try:
+                    req_model = BenchmarkRunRequest.model_validate(req_raw)
+                    summaries = aggregate_strategy_summaries(
+                        strats,
+                        parsed_results,
+                        req_model,
+                        strategy_progress=progress.get("strategy_progress"),
+                        is_partial=(final_status != "completed"),
+                    )
+                    row.summary_json = [s.model_dump(mode="json") for s in summaries]
+                    row.recommended_strategy = summaries[0].strategy_name if summaries else None
+                    state["summary_markdown_table"] = build_markdown_summary(summaries)
+                except Exception:
+                    pass
+            row.metrics_json = state
+            run_control.reset_for_resume(run_id, epoch=new_epoch)
+            _record_run_transition(
+                db,
+                row,
+                previous_status=prev_status,
+                new_status=final_status,
+                trigger_source="COMPLETION",
+                trigger_reason="Resume requested with zero remaining pending cases; finalized evaluation from persisted checkpoint.",
+                now_dt=now_dt,
+            )
+            db.commit()
+            run_control.publish(run_id, _lightweight_stream_payload(row))
+            return _run_report(row)
+
+        # CRITICAL: Clear stale pause/cancel flags & advance epoch BEFORE committing 'resuming' to DB
+        # so an immediate worker claim never sees a stale pause event from the prior cycle.
+        run_control.reset_for_resume(run_id, epoch=new_epoch)
 
         _flush_paused_slice(row, now_dt)
         row.status = "resuming"
+        row.lifecycle_epoch = new_epoch
         row.worker_id = None
         row.heartbeat_at = None
+        row.active_started_at = None
         row.resumed_at = now_dt
         row.cancel_requested_at = None
         row.cancelled_at = None
@@ -1883,7 +2505,15 @@ async def resume_evaluation_run(
             now=now_dt,
         )
         row.metrics_json = state
-        _sync_evaluation_cases_from_state(db, row.id, strats, s_ids, statuses)
+        _record_run_transition(
+            db,
+            row,
+            previous_status=prev_status,
+            new_status="resuming",
+            trigger_source="USER_RESUME",
+            trigger_reason=f"User resumed evaluation from '{prev_status}' with {pending_count} pending case(s).",
+            now_dt=now_dt,
+        )
         try:
             db.commit()
         except IntegrityError as exc:
@@ -1892,14 +2522,17 @@ async def resume_evaluation_run(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Another evaluation run is already active for this account.",
             ) from exc
+        run_control.reset_for_resume(run_id, epoch=new_epoch)
+        _kick_embedded_worker()
         logger.info(
             "Evaluation resume requested",
             extra={
                 "evaluation_run_id": run_id,
+                "lifecycle_epoch": new_epoch,
+                "pending_cases": pending_count,
                 "timestamp": now_dt.isoformat(),
             },
         )
-        run_control.clear_cancel(run_id)
         run_control.publish(run_id, _lightweight_stream_payload(row))
         return _run_report(row)
 

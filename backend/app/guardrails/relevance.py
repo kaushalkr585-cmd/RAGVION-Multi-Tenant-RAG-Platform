@@ -5,11 +5,16 @@ before allowing LLM synthesis, preventing hallucinated answers on off-topic quer
 while properly supporting document-overview, summarization, and key-topic queries.
 """
 
+from dataclasses import dataclass, field
 import re
-from typing import List, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.schemas.chat import RetrievedChunk
+from app.schemas.guardrails import (
+    EvidenceAssessmentSummary,
+    RetrievedDocumentReference,
+)
 
 logger = get_logger(__name__)
 
@@ -48,6 +53,83 @@ OVERVIEW_INTENT_PATTERN = re.compile(
 def is_document_overview_query(query: str) -> bool:
     """Return True when the user is asking for document summary, main topics, concepts, or facts."""
     return bool(OVERVIEW_INTENT_PATTERN.search(query or ""))
+
+
+@dataclass
+class EvidenceAssessment:
+    """Rich multi-factor evidence sufficiency assessment."""
+
+    surviving_chunks: List[RetrievedChunk]
+    evidence_level: Literal["sufficient", "partial", "insufficient"]
+    is_supported: bool
+    retrieval_relevance: float
+    semantic_relevance: float
+    evidence_coverage: float
+    context_completeness: float
+    checked_document_references: List[RetrievedDocumentReference] = field(
+        default_factory=list
+    )
+    reason: Optional[str] = None
+    covered_components: List[str] = field(default_factory=list)
+    missing_components: List[str] = field(default_factory=list)
+
+    def to_summary(self) -> EvidenceAssessmentSummary:
+        return EvidenceAssessmentSummary(
+            evidence_level=self.evidence_level,
+            evidence_available=self.is_supported,
+            retrieval_relevance=round(self.retrieval_relevance, 3),
+            semantic_relevance=round(self.semantic_relevance, 3),
+            evidence_coverage=round(self.evidence_coverage, 3),
+            context_completeness=round(self.context_completeness, 3),
+            supported_chunk_count=len(self.surviving_chunks),
+            checked_document_count=len(self.checked_document_references),
+            reason=self.reason,
+        )
+
+
+def summarize_checked_documents(
+    chunks: List[RetrievedChunk],
+) -> List[RetrievedDocumentReference]:
+    """Build deterministic unique document references from retrieved candidates."""
+    by_doc: Dict[Tuple[str, str], Dict[str, object]] = {}
+    for chunk in chunks or []:
+        filename = getattr(chunk, "filename", None) or "unknown"
+        doc_id = getattr(chunk, "document_id", None)
+        key = (doc_id or "", filename)
+        entry = by_doc.setdefault(
+            key,
+            {
+                "document_id": doc_id,
+                "filename": filename,
+                "pages": set(),
+                "chunk_count": 0,
+                "max_score": None,
+            },
+        )
+        entry["chunk_count"] = int(entry["chunk_count"]) + 1  # type: ignore[arg-type]
+        if getattr(chunk, "page_number", None) is not None:
+            entry["pages"].add(int(chunk.page_number))  # type: ignore[attr-defined]
+        score = getattr(chunk, "dense_score", None)
+        if not isinstance(score, (int, float)):
+            raw_s = getattr(chunk, "score", None)
+            score = raw_s if isinstance(raw_s, (int, float)) else None
+        if score is not None:
+            prev = entry["max_score"]
+            entry["max_score"] = max(float(prev), float(score)) if prev is not None else float(score)
+
+    refs: List[RetrievedDocumentReference] = []
+    for entry in by_doc.values():
+        raw_max = entry["max_score"]
+        refs.append(
+            RetrievedDocumentReference(
+                document_id=entry["document_id"],  # type: ignore[arg-type]
+                filename=str(entry["filename"]),
+                page_numbers=sorted(entry["pages"]),  # type: ignore[arg-type]
+                chunk_count=int(entry["chunk_count"]),  # type: ignore[arg-type]
+                max_score=round(float(raw_max), 4) if raw_max is not None else None,
+            )
+        )
+    return refs
 
 
 class RelevanceGate:
@@ -131,16 +213,57 @@ class RelevanceGate:
                 missing.append(comp)
         return covered, missing
 
-    def filter_and_assess(
+    @staticmethod
+    def _normalize_retrieval_relevance(chunks: List[RetrievedChunk]) -> Tuple[float, float]:
+        """Return (retrieval_relevance [0..1], semantic_relevance [0..1]) without relying on one score."""
+        if not chunks:
+            return 0.0, 0.0
+        top = chunks[0]
+        raw_dense = getattr(top, "dense_score", None)
+        dense_val = float(raw_dense) if isinstance(raw_dense, (int, float)) else None
+        raw_score = getattr(top, "score", 0.0)
+        top_score = float(raw_score) if isinstance(raw_score, (int, float)) else 0.0
+        method = getattr(top, "retrieval_method", None) or "dense"
+        if dense_val is None and method == "dense":
+            dense_val = top_score
+        semantic_rel = max(0.0, min(1.0, dense_val)) if dense_val is not None else 0.0
+
+        if method == "dense":
+            ret_rel = max(0.0, min(1.0, top_score))
+        elif method == "bm25":
+            ret_rel = max(0.0, min(1.0, top_score / (top_score + 2.0))) if top_score > 0 else 0.0
+        elif method == "rrf":
+            ret_rel = max(semantic_rel, min(1.0, top_score * 30.0))
+        else:
+            import math
+            sigmoid = 1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, top_score / 2.5))))
+            ret_rel = max(semantic_rel, sigmoid)
+            if dense_val is None:
+                semantic_rel = sigmoid
+        return round(ret_rel, 4), round(semantic_rel, 4)
+
+    def assess_evidence(
         self,
         query: str,
         chunks: List[RetrievedChunk],
         score_threshold: Optional[float] = None,
         sub_queries: Optional[List[str]] = None,
-    ) -> Tuple[List[RetrievedChunk], bool, Optional[str]]:
-        """Gate chunks by relevance score and check if query is supported by corpus."""
-        if not chunks:
-            return [], False, "No indexed chunks matched the query within your access scope."
+    ) -> EvidenceAssessment:
+        """Evaluate retrieval relevance, semantic relevance, coverage, and completeness."""
+        chunk_list = list(chunks or [])
+        checked_refs = summarize_checked_documents(chunk_list)
+        if not chunk_list:
+            return EvidenceAssessment(
+                surviving_chunks=[],
+                evidence_level="insufficient",
+                is_supported=False,
+                retrieval_relevance=0.0,
+                semantic_relevance=0.0,
+                evidence_coverage=0.0,
+                context_completeness=0.0,
+                checked_document_references=checked_refs,
+                reason="No indexed chunks matched the query within your access scope.",
+            )
 
         overview_query = is_document_overview_query(query)
         active_sub_queries = [sq.strip() for sq in (sub_queries or []) if sq and sq.strip()]
@@ -148,7 +271,7 @@ class RelevanceGate:
         active_override = score_threshold if (score_threshold is not None and score_threshold > 0.0) else None
         surviving = [
             chunk
-            for chunk in chunks
+            for chunk in chunk_list
             if self._passes_confidence(
                 chunk,
                 overview_query=overview_query,
@@ -157,57 +280,157 @@ class RelevanceGate:
             )
         ]
 
+        ret_rel, sem_rel = self._normalize_retrieval_relevance(surviving or chunk_list)
+
         if not surviving:
-            top_score = chunks[0].score
-            top_dense = chunks[0].dense_score
-            method = chunks[0].retrieval_method
+            raw_top = getattr(chunk_list[0], "score", 0.0)
+            top_score = float(raw_top) if isinstance(raw_top, (int, float)) else 0.0
+            top_dense = getattr(chunk_list[0], "dense_score", None)
+            method = getattr(chunk_list[0], "retrieval_method", None)
             logger.info(
-                f"RelevanceGate rejected all {len(chunks)} chunks "
+                f"RelevanceGate rejected all {len(chunk_list)} chunks "
                 f"(top_score={top_score}, dense_score={top_dense}, method={method}, overview={overview_query})"
             )
-            return [], False, f"Top passage score ({top_score:.4f}) fell below minimum confidence threshold."
+            return EvidenceAssessment(
+                surviving_chunks=[],
+                evidence_level="insufficient",
+                is_supported=False,
+                retrieval_relevance=ret_rel,
+                semantic_relevance=sem_rel,
+                evidence_coverage=0.0,
+                context_completeness=0.0,
+                checked_document_references=checked_refs,
+                reason=f"Top passage score ({top_score:.4f}) fell below minimum confidence threshold.",
+            )
+
+        combined_text = " ".join((c.text or "").lower() for c in surviving)
+        query_terms = [
+            t for t in re.findall(r"\b\w+\b", (query or "").lower())
+            if len(t) >= 3 and t not in STOPWORDS
+        ]
+        term_hits = sum(1 for term in query_terms if term in combined_text) if query_terms else 0
+        hit_ratio = (term_hits / len(query_terms)) if query_terms else 1.0
+        query_nums = re.findall(r"\b\d+(?:[.,]\d+)?\b", query or "")
+        num_hits = sum(1 for n in query_nums if n in combined_text)
+        num_ratio = (num_hits / len(query_nums)) if query_nums else 1.0
+        evidence_coverage = min(
+            1.0,
+            max(hit_ratio, (0.7 * hit_ratio + 0.3 * sem_rel)) * (0.75 + 0.25 * num_ratio),
+        )
+        total_chars = sum(len((c.text or "").strip()) for c in surviving)
+        density_factor = min(1.0, total_chars / 260.0)
 
         if overview_query:
-            return surviving, True, None
+            completeness = round(min(1.0, 0.55 + 0.45 * density_factor), 4)
+            return EvidenceAssessment(
+                surviving_chunks=surviving,
+                evidence_level="sufficient",
+                is_supported=True,
+                retrieval_relevance=ret_rel,
+                semantic_relevance=max(sem_rel, 0.5),
+                evidence_coverage=max(round(evidence_coverage, 4), 0.7),
+                context_completeness=completeness,
+                checked_document_references=checked_refs,
+                reason=None,
+            )
 
-        if active_override is None:
-            combined_text = " ".join(c.text.lower() for c in surviving)
+        covered_comps: List[str] = []
+        missing_comps: List[str] = []
+        if compound_query:
+            covered_comps, missing_comps = self.assess_component_coverage(active_sub_queries, surviving)
+            comp_ratio = len(covered_comps) / max(1, len(active_sub_queries))
+            completeness = round(0.6 * comp_ratio + 0.4 * density_factor, 4)
+            if covered_comps:
+                level: Literal["sufficient", "partial", "insufficient"] = (
+                    "partial" if missing_comps else "sufficient"
+                )
+                if missing_comps:
+                    logger.info(
+                        f"Partial comparison coverage allowed: covered={len(covered_comps)}, missing={len(missing_comps)} for '{query[:60]}'"
+                    )
+                return EvidenceAssessment(
+                    surviving_chunks=surviving,
+                    evidence_level=level,
+                    is_supported=True,
+                    retrieval_relevance=ret_rel,
+                    semantic_relevance=sem_rel,
+                    evidence_coverage=round(max(evidence_coverage, comp_ratio), 4),
+                    context_completeness=completeness,
+                    checked_document_references=checked_refs,
+                    covered_components=covered_comps,
+                    missing_components=missing_comps,
+                    reason="Retrieved passages cover part of the comparison; missing component(s) could not be verified."
+                    if missing_comps
+                    else None,
+                )
+
+        if active_override is None and query_terms:
             top = surviving[0]
             effective_dense = (
                 top.dense_score
                 if top.dense_score is not None
                 else (top.score if top.retrieval_method == "dense" else 0.0)
             )
+            weak_dense = effective_dense < 0.48
+            very_weak_coverage = len(query_terms) >= 3 and hit_ratio < 0.25 and effective_dense < 0.38
+            # Also detect entity/topic mismatches where score barely cleared floor
+            # yet essential distinguishing subjects and numbers are absent.
+            specific_missing = (
+                len(query_terms) >= 3
+                and hit_ratio < 0.34
+                and effective_dense < 0.42
+                and (not query_nums or num_ratio == 0.0)
+            )
+            if (term_hits == 0 and weak_dense) or very_weak_coverage or specific_missing:
+                logger.info(
+                    f"Unsupported-question check triggered: hits={term_hits}/{len(query_terms)}, dense={effective_dense:.4f} for '{query[:60]}'"
+                )
+                return EvidenceAssessment(
+                    surviving_chunks=[],
+                    evidence_level="insufficient",
+                    is_supported=False,
+                    retrieval_relevance=ret_rel,
+                    semantic_relevance=sem_rel,
+                    evidence_coverage=round(hit_ratio, 4),
+                    context_completeness=round(0.3 * density_factor, 4),
+                    checked_document_references=checked_refs,
+                    reason="Retrieved passages do not contain evidence addressing the queried topic.",
+                )
 
-            # For comparison / compound queries, check per-component backing so valid partial
-            # or multi-document evidence passes even when no single chunk mentions all components.
-            if compound_query:
-                covered, missing = self.assess_component_coverage(active_sub_queries, surviving)
-                if covered:
-                    if missing:
-                        logger.info(
-                            f"Partial comparison coverage allowed: covered={len(covered)}, missing={len(missing)} for '{query[:60]}'"
-                        )
-                    return surviving, True, None
+        completeness = round(min(1.0, 0.45 * hit_ratio + 0.35 * density_factor + 0.2 * max(ret_rel, sem_rel)), 4)
+        is_partial = (
+            len(query_terms) >= 3
+            and hit_ratio < 0.42
+            and completeness < 0.55
+        )
+        return EvidenceAssessment(
+            surviving_chunks=surviving,
+            evidence_level="partial" if is_partial else "sufficient",
+            is_supported=True,
+            retrieval_relevance=ret_rel,
+            semantic_relevance=sem_rel,
+            evidence_coverage=round(evidence_coverage, 4),
+            context_completeness=completeness,
+            checked_document_references=checked_refs,
+            reason=(
+                "Retrieved passages provide partial context, leaving room for clearly labeled general explanation."
+                if is_partial
+                else None
+            ),
+        )
 
-            query_terms = [
-                t for t in re.findall(r"\b\w+\b", query.lower())
-                if len(t) >= 3 and t not in STOPWORDS
-            ]
-
-            if query_terms:
-                term_hits = sum(1 for term in query_terms if term in combined_text)
-                hit_ratio = term_hits / len(query_terms)
-                weak_dense = effective_dense < 0.48
-                very_weak_coverage = len(query_terms) >= 3 and hit_ratio < 0.25 and effective_dense < 0.38
-                if (term_hits == 0 and weak_dense) or very_weak_coverage:
-                    logger.info(
-                        f"Unsupported-question check triggered: hits={term_hits}/{len(query_terms)}, dense={effective_dense:.4f} for '{query[:60]}'"
-                    )
-                    return (
-                        [],
-                        False,
-                        "Retrieved passages do not contain evidence addressing the queried topic.",
-                    )
-
-        return surviving, True, None
+    def filter_and_assess(
+        self,
+        query: str,
+        chunks: List[RetrievedChunk],
+        score_threshold: Optional[float] = None,
+        sub_queries: Optional[List[str]] = None,
+    ) -> Tuple[List[RetrievedChunk], bool, Optional[str]]:
+        """Gate chunks by relevance score and check if query is supported by corpus."""
+        assessment = self.assess_evidence(
+            query=query,
+            chunks=chunks,
+            score_threshold=score_threshold,
+            sub_queries=sub_queries,
+        )
+        return assessment.surviving_chunks, assessment.is_supported, assessment.reason

@@ -590,42 +590,19 @@ export function TelemetryView({
             ? Math.max(backendActiveSec, (clockNow - new Date(startedRef).getTime()) / 1000)
             : backendActiveSec;
 
-        const backendPausedSec = Math.max(
-          0,
-          Number(prog.paused_duration_seconds ?? progressSnapshot.paused_duration_seconds ?? 0)
-        );
-        const accPausedSec =
-          typeof progressSnapshot.accumulated_paused_ms === "number"
-            ? Math.max(0, progressSnapshot.accumulated_paused_ms / 1000)
-            : null;
-        const pausedSeconds =
-          isPaused && progressSnapshot.paused_at && accPausedSec !== null
-            ? Math.max(
-                backendPausedSec,
-                accPausedSec + Math.max(0, (clockNow - new Date(progressSnapshot.paused_at).getTime()) / 1000)
-              )
-            : backendPausedSec;
-
-        const backendWallSec = Math.max(
-          0,
-          Number(prog.wall_clock_seconds ?? progressSnapshot.wall_clock_seconds ?? activeSeconds + pausedSeconds)
-        );
-        const wallClockSeconds =
-          (isActive || isPaused) && startedRef
-            ? Math.max(
-                backendWallSec,
-                activeSeconds + pausedSeconds,
-                Math.max(0, (clockNow - new Date(startedRef).getTime()) / 1000)
-              )
-            : Math.max(backendWallSec, activeSeconds + pausedSeconds);
-
         const activeTimeFormatted = formatClock(activeSeconds);
-        const pausedTimeFormatted = formatClock(pausedSeconds);
-        const wallClockFormatted = formatClock(wallClockSeconds);
 
         const etaSeconds =
           typeof prog.estimated_remaining_seconds === "number" && prog.estimated_remaining_seconds >= 0
             ? prog.estimated_remaining_seconds
+            : isActive &&
+              completedCases >= 2 &&
+              activeSeconds > 0.5 &&
+              pendingCases + runningCases > 0 &&
+              !prog.is_stalled &&
+              prog.eta_status !== "stalled" &&
+              prog.eta_status !== "insufficient_data"
+            ? Math.round((activeSeconds / completedCases) * (pendingCases + runningCases))
             : null;
         const etaFormatted =
           isCancelled || isCompleted || isFailed || isPartialDone
@@ -635,8 +612,19 @@ export function TelemetryView({
             : prog.is_stalled || prog.eta_status === "stalled"
             ? "Unavailable (stalled)"
             : etaSeconds !== null
-            ? prog.estimated_remaining_time || formatClock(etaSeconds)
+            ? formatClock(etaSeconds)
             : "Unavailable";
+
+        const isInitializingWait =
+          (runStatus === "queued" || isResuming) && runningCases === 0;
+        const initAnchorMs = isInitializingWait
+          ? Date.parse(progressSnapshot.resumed_at || progressSnapshot.last_updated || progressSnapshot.timestamp)
+          : NaN;
+        const initializingWaitSeconds =
+          isInitializingWait && Number.isFinite(initAnchorMs)
+            ? Math.max(0, (clockNow - initAnchorMs) / 1000)
+            : 0;
+        const isWorkerClaimDelayed = isInitializingWait && initializingWaitSeconds >= 25;
 
         const statusHeading = isCancelling
           ? "Cancelling evaluation..."
@@ -703,8 +691,6 @@ export function TelemetryView({
 
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted mt-1 font-mono tabular-nums">
                   <span>Active: {activeTimeFormatted}{isPaused ? " (frozen)" : ""}</span>
-                  {(pausedSeconds > 0 || isPaused) && <span>Paused: {pausedTimeFormatted}</span>}
-                  <span>Wall-clock: {wallClockFormatted}</span>
                   {etaFormatted !== null && <span>Estimated remaining: {etaFormatted}</span>}
                   {prog.stage && (isActive || isPaused) && (
                     <span className="font-sans text-muted/90 truncate max-w-[340px]">
@@ -730,7 +716,7 @@ export function TelemetryView({
                   <button
                     type="button"
                     onClick={() => void onResumeBenchmark(progressSnapshot.benchmark_id)}
-                    disabled={benchmarkLoading || isCancelling}
+                    disabled={benchmarkLoading || isResuming || isCancelling || isPausing}
                     className="h-7 px-3 rounded-lg bg-obsidian hover:opacity-90 text-alabaster text-[11px] font-medium no-underline [text-decoration:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30 active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5 transition cursor-pointer"
                   >
                     <Play className="w-3 h-3" />
@@ -752,7 +738,7 @@ export function TelemetryView({
                   <button
                     type="button"
                     onClick={() => void onResumeBenchmark(progressSnapshot.benchmark_id)}
-                    disabled={benchmarkLoading}
+                    disabled={benchmarkLoading || isResuming}
                     className="h-7 px-3 rounded-lg border border-black/[0.14] dark:border-white/[0.16] text-[11px] font-medium text-ink no-underline [text-decoration:none] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30 active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer"
                   >
                     {isFailed ? "Retry Evaluation" : "Resume Remaining"}
@@ -842,6 +828,11 @@ export function TelemetryView({
               </div>
             )}
 
+            {isWorkerClaimDelayed && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-300 m-0">
+                Waiting for evaluation worker to claim pending cases ({Math.floor(initializingWaitSeconds)}s). Ensure the background evaluation worker is active, or pause/cancel cleanly.
+              </p>
+            )}
             {isPaused && (
               <p className="text-[11px] text-muted m-0">
                 Evaluation paused at checkpoint — {completedCases} completed cases saved. Resume continues from remaining pending cases; active execution timer is frozen.

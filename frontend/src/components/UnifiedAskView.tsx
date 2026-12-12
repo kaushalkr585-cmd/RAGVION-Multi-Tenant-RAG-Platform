@@ -16,6 +16,7 @@ import {
   ChatSession,
   CitationItem,
   GroundedSuggestionItem,
+  KnowledgeMode,
   ManagedDocument,
   QueryMode,
   RetrievalStrategy,
@@ -76,6 +77,8 @@ interface UnifiedAskViewProps {
   onChangeStrategy: (s: RetrievalStrategy) => void;
   queryMode: QueryMode;
   onChangeQueryMode: (q: QueryMode) => void;
+  knowledgeMode: KnowledgeMode;
+  onChangeKnowledgeMode: (m: KnowledgeMode) => void;
   topK: number;
   onChangeTopK: (k: number) => void;
   userName: string;
@@ -120,6 +123,8 @@ export function UnifiedAskView({
   onChangeStrategy,
   queryMode,
   onChangeQueryMode,
+  knowledgeMode,
+  onChangeKnowledgeMode,
   topK,
   onChangeTopK,
   userName,
@@ -575,6 +580,8 @@ export function UnifiedAskView({
               onChangeStrategy={onChangeStrategy}
               queryMode={queryMode}
               onChangeQueryMode={onChangeQueryMode}
+              knowledgeMode={knowledgeMode}
+              onChangeKnowledgeMode={onChangeKnowledgeMode}
               topK={topK}
               onChangeTopK={onChangeTopK}
               placeholder={selectedContext ? "Ask anything about this selection..." : undefined}
@@ -869,6 +876,8 @@ export function UnifiedAskView({
                   onChangeStrategy={onChangeStrategy}
                   queryMode={queryMode}
                   onChangeQueryMode={onChangeQueryMode}
+                  knowledgeMode={knowledgeMode}
+                  onChangeKnowledgeMode={onChangeKnowledgeMode}
                   topK={topK}
                   onChangeTopK={onChangeTopK}
                   placeholder={selectedContext ? "Ask anything about this selection..." : undefined}

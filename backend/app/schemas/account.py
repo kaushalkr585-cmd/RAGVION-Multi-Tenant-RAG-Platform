@@ -5,7 +5,7 @@ from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 
 from app.chunking.factory import ChunkingStrategy
-from app.schemas.chat import QueryModeType, RetrievalStrategyType
+from app.schemas.chat import KnowledgeModeType, QueryModeType, RetrievalStrategyType
 
 
 class RagvionPreferences(BaseModel):
@@ -17,6 +17,7 @@ class RagvionPreferences(BaseModel):
     default_chunking_strategy: ChunkingStrategy = Field(default="recursive")
     default_chunk_size: int = Field(default=500, ge=100, le=2000)
     default_top_k: int = Field(default=4, ge=1, le=10)
+    knowledge_mode: KnowledgeModeType = Field(default="hybrid_knowledge")
     enable_guardrails: bool = Field(default=True)
     mask_pii_in_traces: bool = Field(default=True)
     enable_streaming: bool = Field(default=True)

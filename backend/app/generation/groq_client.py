@@ -24,6 +24,9 @@ from app.core.logging import get_logger
 from app.generation.prompt_templates import (
     CONVERSATIONAL_GAP_SYSTEM_PROMPT,
     CONVERSATIONAL_SYSTEM_PROMPT,
+    GENERAL_AI_MODE_SYSTEM_PROMPT,
+    GENERAL_FALLBACK_SYSTEM_PROMPT,
+    HYBRID_GROUNDING_PROMPT,
     SYSTEM_GROUNDING_PROMPT,
     build_rag_user_prompt,
     format_context_passages,
@@ -446,6 +449,7 @@ class GroqLLMClient:
         self,
         query: str,
         history: Optional[List[ChatMessage]] = None,
+        system_prompt_override: Optional[str] = None,
     ) -> str:
         """Generate a general conversational response using Groq with multi-turn history."""
         if re.fullmatch(r"\s*(?:hi+|hello+|hey+|yo|hola|howdy)[!.,?\s]*", query, re.IGNORECASE):
@@ -454,7 +458,7 @@ class GroqLLMClient:
             return self._offline_general_reply(query, history)
 
         messages: List[Dict[str, str]] = [
-            {"role": "system", "content": CONVERSATIONAL_SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt_override or CONVERSATIONAL_SYSTEM_PROMPT},
             *self._build_history_messages(history),
             {"role": "user", "content": query},
         ]
@@ -466,6 +470,7 @@ class GroqLLMClient:
         query: str,
         history: Optional[List[ChatMessage]] = None,
         timing_callback: TimingCallback = None,
+        system_prompt_override: Optional[str] = None,
     ) -> AsyncIterator[str]:
         """Stream a general conversational response from Groq with multi-turn history."""
         if re.fullmatch(r"\s*(?:hi+|hello+|hey+|yo|hola|howdy)[!.,?\s]*", query, re.IGNORECASE):
@@ -479,7 +484,7 @@ class GroqLLMClient:
 
         prompt_started = time.perf_counter()
         messages: List[Dict[str, str]] = [
-            {"role": "system", "content": CONVERSATIONAL_SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt_override or CONVERSATIONAL_SYSTEM_PROMPT},
             *self._build_history_messages(history),
             {"role": "user", "content": query},
         ]
@@ -491,6 +496,92 @@ class GroqLLMClient:
         async for delta in self._stream_messages(
             messages,
             mode_label="general_chat",
+            temperature=temp,
+            timing_callback=timing_callback,
+        ):
+            yield delta
+
+    @staticmethod
+    def _build_fallback_user_message(
+        query: str,
+        available_filenames: Optional[List[str]] = None,
+        fallback_reason: Optional[str] = None,
+    ) -> str:
+        files_note = (
+            f"Uploaded documents checked: {', '.join(available_filenames[:5])}"
+            if available_filenames
+            else "Uploaded documents in the active workspace were checked."
+        )
+        reason_note = f"\n[Fallback reason: {fallback_reason}]" if fallback_reason else ""
+        return f"[{files_note}]{reason_note}\n\nUser question: {query}"
+
+    async def generate_general_fallback(
+        self,
+        query: str,
+        history: Optional[List[ChatMessage]] = None,
+        available_filenames: Optional[List[str]] = None,
+        fallback_reason: Optional[str] = None,
+    ) -> str:
+        """Generate a clearly labeled general AI knowledge answer after insufficient doc retrieval."""
+        if not self._ensure_live_or_testing():
+            return (
+                "General AI knowledge: Your uploaded documents did not contain sufficient verified evidence "
+                f"for '{query[:120]}'. The actual organization-specific value or policy cannot be verified "
+                "from the uploaded documents."
+            )
+
+        user_msg = self._build_fallback_user_message(
+            query=query,
+            available_filenames=available_filenames,
+            fallback_reason=fallback_reason,
+        )
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": GENERAL_FALLBACK_SYSTEM_PROMPT},
+            *self._build_history_messages(history, limit=8),
+            {"role": "user", "content": user_msg},
+        ]
+        temp = max(self.temperature, 0.3)
+        return await self._complete_messages(messages, mode_label="general_fallback", temperature=temp)
+
+    async def generate_general_fallback_stream(
+        self,
+        query: str,
+        history: Optional[List[ChatMessage]] = None,
+        available_filenames: Optional[List[str]] = None,
+        fallback_reason: Optional[str] = None,
+        timing_callback: TimingCallback = None,
+    ) -> AsyncIterator[str]:
+        """Stream a source-aware general AI knowledge fallback answer after insufficient retrieval."""
+        if not self._ensure_live_or_testing():
+            text = await self.generate_general_fallback(
+                query=query,
+                history=history,
+                available_filenames=available_filenames,
+                fallback_reason=fallback_reason,
+            )
+            for word in text.split(" "):
+                yield word + " "
+            return
+
+        prompt_started = time.perf_counter()
+        user_msg = self._build_fallback_user_message(
+            query=query,
+            available_filenames=available_filenames,
+            fallback_reason=fallback_reason,
+        )
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": GENERAL_FALLBACK_SYSTEM_PROMPT},
+            *self._build_history_messages(history, limit=8),
+            {"role": "user", "content": user_msg},
+        ]
+        if timing_callback:
+            timing_callback(
+                "prompt_construction_ms", (time.perf_counter() - prompt_started) * 1000.0
+            )
+        temp = max(self.temperature, 0.3)
+        async for delta in self._stream_messages(
+            messages,
+            mode_label="general_fallback",
             temperature=temp,
             timing_callback=timing_callback,
         ):
@@ -551,6 +642,7 @@ class GroqLLMClient:
         query: str,
         context_chunks: List[RetrievedChunk],
         history: Optional[List[ChatMessage]] = None,
+        hybrid_mode: bool = False,
     ) -> str:
         """Generate a grounded RAG text answer for the user query using retrieved context."""
         if not self._ensure_live_or_testing():
@@ -564,12 +656,13 @@ class GroqLLMClient:
 
         context_str = format_context_passages(context_chunks)
         user_content = build_rag_user_prompt(query=query, context=context_str)
+        sys_prompt = HYBRID_GROUNDING_PROMPT if hybrid_mode else SYSTEM_GROUNDING_PROMPT
         messages: List[Dict[str, str]] = [
-            {"role": "system", "content": SYSTEM_GROUNDING_PROMPT},
+            {"role": "system", "content": sys_prompt},
             *self._build_history_messages(history, limit=8),
             {"role": "user", "content": user_content},
         ]
-        return await self._complete_messages(messages, mode_label="rag")
+        return await self._complete_messages(messages, mode_label="rag_hybrid" if hybrid_mode else "rag")
 
     async def generate_prompt(
         self,
@@ -646,10 +739,11 @@ class GroqLLMClient:
         context_chunks: List[RetrievedChunk],
         history: Optional[List[ChatMessage]] = None,
         timing_callback: TimingCallback = None,
+        hybrid_mode: bool = False,
     ) -> AsyncIterator[str]:
         """Stream grounded RAG tokens in real time from Groq LPU."""
         if not self._ensure_live_or_testing():
-            full_mock = await self.generate(query, context_chunks, history=history)
+            full_mock = await self.generate(query, context_chunks, history=history, hybrid_mode=hybrid_mode)
             for word in full_mock.split(" "):
                 yield word + " "
             return
@@ -657,14 +751,17 @@ class GroqLLMClient:
         prompt_started = time.perf_counter()
         context_str = format_context_passages(context_chunks)
         user_content = build_rag_user_prompt(query=query, context=context_str)
+        sys_prompt = HYBRID_GROUNDING_PROMPT if hybrid_mode else SYSTEM_GROUNDING_PROMPT
         messages: List[Dict[str, str]] = [
-            {"role": "system", "content": SYSTEM_GROUNDING_PROMPT},
+            {"role": "system", "content": sys_prompt},
             *self._build_history_messages(history, limit=8),
             {"role": "user", "content": user_content},
         ]
         if timing_callback:
             timing_callback("prompt_construction_ms", (time.perf_counter() - prompt_started) * 1000.0)
         async for delta in self._stream_messages(
-            messages, mode_label="rag", timing_callback=timing_callback
+            messages,
+            mode_label="rag_hybrid" if hybrid_mode else "rag",
+            timing_callback=timing_callback,
         ):
             yield delta

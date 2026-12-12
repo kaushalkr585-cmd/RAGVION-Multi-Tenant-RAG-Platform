@@ -8,7 +8,7 @@ import {
   SlidersHorizontal,
   Loader2,
 } from "@/components/icons";
-import { ManagedDocument, QueryMode, RetrievalStrategy } from "@/lib/types";
+import { KnowledgeMode, ManagedDocument, QueryMode, RetrievalStrategy } from "@/lib/types";
 import { FannedDocumentCards } from "./FannedDocumentCards";
 import { GoogleDriveIcon } from "./GoogleDriveIcon";
 
@@ -29,6 +29,8 @@ interface PromptCapsuleProps {
   onChangeStrategy: (s: RetrievalStrategy) => void;
   queryMode: QueryMode;
   onChangeQueryMode: (q: QueryMode) => void;
+  knowledgeMode: KnowledgeMode;
+  onChangeKnowledgeMode: (m: KnowledgeMode) => void;
   topK: number;
   onChangeTopK: (k: number) => void;
   compact?: boolean;
@@ -52,6 +54,8 @@ export function PromptCapsule({
   onChangeStrategy,
   queryMode,
   onChangeQueryMode,
+  knowledgeMode,
+  onChangeKnowledgeMode,
   topK,
   onChangeTopK,
   compact = false,
@@ -69,6 +73,26 @@ export function PromptCapsule({
     hybrid: "Hybrid RRF",
     dense: "Dense",
     bm25: "BM25",
+  };
+  const KNOWLEDGE_MODE_META: Record<
+    KnowledgeMode,
+    { short: string; label: string; desc: string }
+  > = {
+    hybrid_knowledge: {
+      short: "Hybrid AI",
+      label: "Hybrid Knowledge Mode",
+      desc: "Retrieves from documents first, then falls back cleanly to labeled General AI if evidence is missing.",
+    },
+    strict_document: {
+      short: "Strict Docs",
+      label: "Strict Document Mode",
+      desc: "Answers exclusively from retrieved documents and returns Insufficient Evidence when unverified.",
+    },
+    general_ai: {
+      short: "General AI",
+      label: "General AI Mode",
+      desc: "Responds directly with general model knowledge without searching uploaded documents.",
+    },
   };
 
   // ChatGPT-style auto-expanding textarea: grows smoothly with zero scrollbar until MAX_TEXTAREA_HEIGHT
@@ -199,54 +223,99 @@ export function PromptCapsule({
           />
         </div>
 
-        {/* Retrieval Strategy & Intelligence Tuning Panel */}
+        {/* Retrieval Strategy, Knowledge Mode & Intelligence Tuning Panel */}
         {showTune && (
-          <div className="my-2.5 p-3.5 rounded-xl bg-stone/50 dark:bg-white/[0.04] border border-black/[0.08] dark:border-white/[0.08] grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="my-2.5 p-3.5 rounded-xl bg-stone/50 dark:bg-white/[0.04] border border-black/[0.08] dark:border-white/[0.08] space-y-3 text-xs">
             <div>
-              <label className="block text-[11px] font-medium text-muted mb-1">
-                Retrieval Strategy
-              </label>
-              <select
-                value={strategy}
-                onChange={(e) => onChangeStrategy(e.target.value as RetrievalStrategy)}
-                className="w-full h-8 px-2.5 rounded-lg bg-paper border border-black/10 dark:border-white/10 text-ink font-medium outline-none cursor-pointer"
+              <div className="flex items-center justify-between mb-1.5 gap-2">
+                <label className="text-[11px] font-medium text-muted">
+                  Answer Knowledge Mode
+                </label>
+                <span className="text-[10.5px] text-muted truncate">
+                  {KNOWLEDGE_MODE_META[knowledgeMode].desc}
+                </span>
+              </div>
+              <div
+                className="grid grid-cols-1 sm:grid-cols-3 gap-1.5"
+                role="radiogroup"
+                aria-label="Answer Knowledge Mode"
               >
-                <option value="hybrid_rerank">Hybrid + Rerank (Best)</option>
-                <option value="hybrid">Hybrid (Dense + BM25)</option>
-                <option value="dense">Dense Vector Only</option>
-                <option value="bm25">Sparse BM25 Keyword</option>
-              </select>
+                {(["hybrid_knowledge", "strict_document", "general_ai"] as KnowledgeMode[]).map(
+                  (modeOpt) => {
+                    const active = knowledgeMode === modeOpt;
+                    return (
+                      <button
+                        key={modeOpt}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => onChangeKnowledgeMode(modeOpt)}
+                        className={`h-8 px-2.5 rounded-lg border text-left text-[11.5px] font-medium transition cursor-pointer flex items-center justify-between ${
+                          active
+                            ? "border-ink/40 bg-paper text-ink shadow-2xs"
+                            : "border-black/[0.08] dark:border-white/[0.08] bg-transparent text-secondary hover:text-ink hover:bg-paper/60"
+                        }`}
+                      >
+                        <span className="truncate">{KNOWLEDGE_MODE_META[modeOpt].label}</span>
+                        {modeOpt === "hybrid_knowledge" && (
+                          <span className="ml-1 text-[9.5px] uppercase tracking-wide text-muted shrink-0">
+                            Default
+                          </span>
+                        )}
+                      </button>
+                    );
+                  }
+                )}
+              </div>
             </div>
 
-            <div>
-              <label className="block text-[11px] font-medium text-muted mb-1">
-                Query Intelligence
-              </label>
-              <select
-                value={queryMode}
-                onChange={(e) => onChangeQueryMode(e.target.value as QueryMode)}
-                className="w-full h-8 px-2.5 rounded-lg bg-paper border border-black/10 dark:border-white/10 text-ink font-medium outline-none cursor-pointer"
-              >
-                <option value="rewrite">Contextual Rewrite</option>
-                <option value="decompose">Multi-Hop Decompose</option>
-                <option value="hyde">HyDE Hypothetical</option>
-                <option value="step_back">Step-Back Abstraction</option>
-                <option value="direct">Direct (No Transform)</option>
-              </select>
-            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-muted mb-1">
+                  Retrieval Strategy
+                </label>
+                <select
+                  value={strategy}
+                  onChange={(e) => onChangeStrategy(e.target.value as RetrievalStrategy)}
+                  className="w-full h-8 px-2.5 rounded-lg bg-paper border border-black/10 dark:border-white/10 text-ink font-medium outline-none cursor-pointer"
+                >
+                  <option value="hybrid_rerank">Hybrid + Rerank (Best)</option>
+                  <option value="hybrid">Hybrid (Dense + BM25)</option>
+                  <option value="dense">Dense Vector Only</option>
+                  <option value="bm25">Sparse BM25 Keyword</option>
+                </select>
+              </div>
 
-            <div>
-              <label className="block text-[11px] font-medium text-muted mb-1">
-                Top-K Passages: <span className="font-mono text-ink font-semibold">{topK}</span>
-              </label>
-              <input
-                type="range"
-                min={1}
-                max={10}
-                value={topK}
-                onChange={(e) => onChangeTopK(Number(e.target.value))}
-                className="w-full accent-obsidian mt-1.5 cursor-pointer"
-              />
+              <div>
+                <label className="block text-[11px] font-medium text-muted mb-1">
+                  Query Intelligence
+                </label>
+                <select
+                  value={queryMode}
+                  onChange={(e) => onChangeQueryMode(e.target.value as QueryMode)}
+                  className="w-full h-8 px-2.5 rounded-lg bg-paper border border-black/10 dark:border-white/10 text-ink font-medium outline-none cursor-pointer"
+                >
+                  <option value="rewrite">Contextual Rewrite</option>
+                  <option value="decompose">Multi-Hop Decompose</option>
+                  <option value="hyde">HyDE Hypothetical</option>
+                  <option value="step_back">Step-Back Abstraction</option>
+                  <option value="direct">Direct (No Transform)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-muted mb-1">
+                  Top-K Passages: <span className="font-mono text-ink font-semibold">{topK}</span>
+                </label>
+                <input
+                  type="range"
+                  min={1}
+                  max={10}
+                  value={topK}
+                  onChange={(e) => onChangeTopK(Number(e.target.value))}
+                  className="w-full accent-obsidian mt-1.5 cursor-pointer"
+                />
+              </div>
             </div>
           </div>
         )}
@@ -304,12 +373,14 @@ export function PromptCapsule({
             <button
               type="button"
               onClick={() => setShowTune((p) => !p)}
-              className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11.5px] text-muted hover:text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer"
-              title="Configure retrieval strategy & top-k"
+              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11.5px] text-muted hover:text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer"
+              title="Configure knowledge mode, retrieval strategy & top-k"
             >
-              <span>{STRATEGY_SHORT[strategy]}</span>
-              <span className="opacity-50">&middot;</span>
-              <span className="font-mono text-[11px]">k={topK}</span>
+              <span>{KNOWLEDGE_MODE_META[knowledgeMode].short}</span>
+              <span className="hidden sm:inline opacity-50">&middot;</span>
+              <span className="hidden sm:inline">{STRATEGY_SHORT[strategy]}</span>
+              <span className="hidden sm:inline opacity-50">&middot;</span>
+              <span className="hidden sm:inline font-mono text-[11px]">k={topK}</span>
             </button>
 
             {isLoading && onStop ? (

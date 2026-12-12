@@ -11,7 +11,7 @@ import re
 from typing import List, Literal, Optional
 
 from app.core.logging import get_logger
-from app.schemas.chat import ChatMessage
+from app.schemas.chat import ChatMessage, KnowledgeModeType
 
 logger = get_logger(__name__)
 
@@ -149,6 +149,13 @@ _GENERAL_KNOWLEDGE_PATTERN = re.compile(
 )
 
 
+_GENERAL_FOLLOWUP_CONTINUATION_CUE = re.compile(
+    r"^\s*(?:yes|yeah|sure|please|okay|ok)\b|"
+    r"\b(?:explain\s+(?:it|its|that|those|more|some\s+common)|common\s+recommendations?|practical\s+example|more\s+detail)\b",
+    flags=re.IGNORECASE,
+)
+
+
 @dataclass(frozen=True)
 class RouteDecision:
     """Routing decision determining whether to answer via Groq general chat or RAG."""
@@ -161,6 +168,9 @@ class RouteDecision:
     intent_category: IntentCategoryType = "general"
     confidence: float = 1.0
     uses_conversation_context: bool = False
+    explicit_user_doc_reference: bool = False
+    is_policy_or_specific_fact: bool = False
+    is_open_domain_general: bool = False
 
 
 class QueryRouter:
@@ -206,19 +216,30 @@ class QueryRouter:
         selected_document: bool = False,
         cached_last_mode: Optional[ConversationModeType] = None,
         is_llm_live: bool = True,
+        knowledge_mode: Optional[KnowledgeModeType] = None,
     ) -> RouteDecision:
-        """Route a query deterministically with 4-tier classification and confidence."""
+        """Route a query deterministically honoring Strict, Hybrid Knowledge, and General AI modes."""
         cleaned = (query or "").strip()
+        effective_mode: KnowledgeModeType = (
+            knowledge_mode
+            if knowledge_mode in ("strict_document", "hybrid_knowledge", "general_ai")
+            else "hybrid_knowledge"
+        )
         explicit_document_request = selected_document or bool(
             _EXPLICIT_DOC_PATTERN.search(cleaned)
         )
         has_corpus_cue = bool(_RAGVION_CORPUS_PATTERN.search(cleaned))
         has_followup_cue = self.needs_conversation_context(cleaned)
         has_general_knowledge_cue = bool(_GENERAL_KNOWLEDGE_PATTERN.search(cleaned))
-        has_doc_cues = explicit_document_request
         has_explicit_user_document_reference = bool(
             _EXPLICIT_USER_DOCUMENT_REFERENCE_PATTERN.search(cleaned)
         )
+        is_policy_fact = bool(
+            _SPECIFIC_FACT_OR_POLICY_PATTERN.search(cleaned)
+            and not has_corpus_cue
+            and not has_general_knowledge_cue
+        )
+        is_open_general = bool(has_corpus_cue or has_general_knowledge_cue)
 
         # 1. Greetings, casual small talk & assistant identity NEVER trigger vector search
         if _GREETING_OR_CASUAL_PATTERN.match(cleaned) or _IDENTITY_PATTERN.search(cleaned):
@@ -233,32 +254,31 @@ class QueryRouter:
                 uses_conversation_context=has_followup_cue,
             )
 
-        # Questions about Ragvion's supported formats or chunking capabilities are
-        # product questions, even though they contain the word "document". Keep
-        # them on the verified general-knowledge path unless the user explicitly
-        # asks what a selected/uploaded document says.
-        if (
-            has_corpus_cue
-            and not selected_document
-            and not has_explicit_user_document_reference
-        ):
+        # 2. Explicit General AI Mode: bypass retrieval cleanly and answer via general knowledge
+        if effective_mode == "general_ai":
             return RouteDecision(
                 mode="general_chat",
-                reason="ragvion_capability_or_general_knowledge",
+                reason="user_selected_general_ai_mode",
                 skip_retrieval=True,
                 explicit_doc_intent=False,
-                allow_general_fallback=False,
+                allow_general_fallback=True,
                 intent_category="general",
-                confidence=0.95,
+                confidence=1.0,
                 uses_conversation_context=has_followup_cue,
+                is_open_domain_general=True,
             )
 
-        # With no available workspace documents, ordinary questions—including
-        # questions about Ragvion's public concepts—must not be forced through RAG.
-        # Preserve an honest missing-file response only for requests that explicitly
-        # require analysis of an uploaded/attached document.
+        # 3. With no active workspace documents:
+        #    Explicit document analysis prompts cannot skip retrieval/verification;
+        #    general capability/conceptual prompts (e.g. "How does document-grounded question answering work?")
+        #    answer directly via general chat without pointless retrieval.
         if not has_user_documents:
-            if explicit_document_request:
+            requires_missing_doc_check = bool(
+                selected_document
+                or has_explicit_user_document_reference
+                or (explicit_document_request and not has_corpus_cue and not has_general_knowledge_cue)
+            )
+            if requires_missing_doc_check:
                 return RouteDecision(
                     mode="rag",
                     reason="explicit_document_request_without_workspace_documents",
@@ -267,19 +287,59 @@ class QueryRouter:
                     allow_general_fallback=False,
                     intent_category="document",
                     confidence=1.0,
+                    explicit_user_doc_reference=has_explicit_user_document_reference,
                 )
             return RouteDecision(
                 mode="general_chat",
                 reason="no_workspace_documents",
                 skip_retrieval=True,
                 explicit_doc_intent=False,
-                allow_general_fallback=False,
+                allow_general_fallback=True,
                 intent_category="general",
                 confidence=1.0,
                 uses_conversation_context=has_followup_cue,
+                is_open_domain_general=is_open_general,
             )
 
-        # 2. Mixed queries explicitly compare user-provided material with general context.
+        # 4. Strict Document Mode with active documents:
+        #    Always run retrieval first and NEVER fall back to general knowledge.
+        if effective_mode == "strict_document":
+            return RouteDecision(
+                mode="rag",
+                reason="strict_document_mode",
+                skip_retrieval=False,
+                explicit_doc_intent=True,
+                allow_general_fallback=False,
+                intent_category="document",
+                confidence=1.0,
+                uses_conversation_context=has_followup_cue,
+                explicit_user_doc_reference=has_explicit_user_document_reference,
+                is_policy_or_specific_fact=is_policy_fact,
+            )
+
+        # 5. Hybrid Knowledge Mode with active documents:
+        #    Follow-ups continuing an active general-chat exchange (anaphora or accepting a gap prompt)
+        #    keep conversational continuity without breaking multi-turn pronouns.
+        last_mode = self.infer_last_mode(history=history, cached_last_mode=cached_last_mode)
+        if (
+            last_mode == "general_chat"
+            and not explicit_document_request
+            and not has_explicit_user_document_reference
+            and (has_followup_cue or bool(_GENERAL_FOLLOWUP_CONTINUATION_CUE.search(cleaned)))
+        ):
+            return RouteDecision(
+                mode="general_chat",
+                reason="general_chat_followup_continuity",
+                skip_retrieval=True,
+                explicit_doc_intent=False,
+                allow_general_fallback=False,
+                intent_category="followup" if has_followup_cue else "general",
+                confidence=0.95,
+                uses_conversation_context=True,
+            )
+
+        # Mixed queries comparing active files with external/industry context always run retrieval
+        # first and enable labeled hybrid/general synthesis.
         if explicit_document_request and _MIXED_INTENT_PATTERN.search(cleaned):
             return RouteDecision(
                 mode="rag",
@@ -290,35 +350,35 @@ class QueryRouter:
                 intent_category="mixed",
                 confidence=0.95,
                 uses_conversation_context=has_followup_cue,
+                explicit_user_doc_reference=has_explicit_user_document_reference,
+                is_open_domain_general=is_open_general,
             )
 
-        # 3. Explicit references to user files stay strictly document-grounded.
-        if explicit_document_request:
+        # Explicit requests asking strictly what a user's uploaded file says/contains/summarizes
+        # cannot be answered by general AI if missing from those files. However, policy/quota/SLA
+        # questions in Hybrid Knowledge Mode (e.g. "attachment storage quota") fall back cleanly
+        # when live LLM is enabled so the assistant states org policy cannot be verified.
+        if has_explicit_user_document_reference or (explicit_document_request and not is_policy_fact):
+            allow_fb = bool(
+                is_llm_live
+                and selected_document
+                and not has_explicit_user_document_reference
+                and not _EXPLICIT_DOC_PATTERN.search(cleaned)
+            )
             return RouteDecision(
                 mode="rag",
                 reason="explicit_document_intent",
                 skip_retrieval=False,
                 explicit_doc_intent=True,
-                allow_general_fallback=False,
+                allow_general_fallback=allow_fb,
                 intent_category="document",
                 confidence=1.0,
                 uses_conversation_context=has_followup_cue,
+                explicit_user_doc_reference=has_explicit_user_document_reference,
+                is_policy_or_specific_fact=is_policy_fact,
             )
 
-        # 4. Conversation-mode continuity for multi-turn follow-ups
-        last_mode = self.infer_last_mode(history=history, cached_last_mode=cached_last_mode)
-
-        if last_mode == "general_chat" and not explicit_document_request:
-            return RouteDecision(
-                mode="general_chat",
-                reason="general_chat_followup_continuity",
-                skip_retrieval=True,
-                explicit_doc_intent=False,
-                allow_general_fallback=False,
-                intent_category="followup" if has_followup_cue else "general",
-                confidence=0.95,
-                uses_conversation_context=has_followup_cue,
-            )
+        # Document-context follow-ups keep multi-turn continuity through retrieval.
         if last_mode == "rag" and has_followup_cue:
             return RouteDecision(
                 mode="rag",
@@ -331,60 +391,26 @@ class QueryRouter:
                 uses_conversation_context=True,
             )
 
-        # Specific policy/retention/SLA/threshold/entity fact queries must stay evidence-first
-        # and report insufficient evidence cleanly instead of falling back to generic estimates.
-        if (
-            _SPECIFIC_FACT_OR_POLICY_PATTERN.search(cleaned)
-            and not has_corpus_cue
-            and not has_general_knowledge_cue
-        ):
-            return RouteDecision(
-                mode="rag",
-                reason="document_fact_or_policy_query",
-                skip_retrieval=False,
-                explicit_doc_intent=True,
-                allow_general_fallback=False,
-                intent_category="document",
-                confidence=0.95,
-                uses_conversation_context=has_followup_cue,
-            )
-
-        # Product-architecture and common open-domain questions are answered from
-        # the verified assistant knowledge base. Probe workspace files only when
-        # the user explicitly asks about those files.
-        if has_corpus_cue or has_general_knowledge_cue:
-            return RouteDecision(
-                mode="general_chat",
-                reason=("ragvion_architecture_general_knowledge" if has_corpus_cue else "general_knowledge_query"),
-                skip_retrieval=True,
-                explicit_doc_intent=False,
-                allow_general_fallback=False,
-                intent_category="general",
-                confidence=0.9,
-                uses_conversation_context=has_followup_cue,
-            )
-
-        # Open-domain queries with workspace documents probe the current workspace,
-        # and permit graceful general fallback if retrieval is irrelevant.
-        if is_llm_live:
-            return RouteDecision(
-                mode="rag",
-                reason="domain_probe_with_general_fallback",
-                skip_retrieval=False,
-                explicit_doc_intent=False,
-                allow_general_fallback=True,
-                intent_category="document",
-                confidence=0.75,
-                uses_conversation_context=has_followup_cue,
-            )
-
-        # Offline testing mode preserves strict document-scoped refusal semantics on non-greeting queries
+        # RETRIEVAL-FIRST ARCHITECTURE for Hybrid Knowledge Mode:
+        # Never bypass document retrieval when documents are active! Run Dense + BM25 + RRF + Rerank
+        # first, evaluate evidence sufficiency, and allow clearly labeled General AI fallback if docs
+        # lack sufficient evidence (keeping offline test policy probes safe when no live LLM exists).
+        allow_fallback_after_retrieval = bool(
+            is_llm_live or (is_open_general and not is_policy_fact)
+        )
         return RouteDecision(
             mode="rag",
-            reason="offline_default_rag",
+            reason=(
+                "retrieval_first_policy_with_hybrid_fallback"
+                if is_policy_fact
+                else "retrieval_first_hybrid_knowledge"
+            ),
             skip_retrieval=False,
-            explicit_doc_intent=True,
-            allow_general_fallback=False,
+            explicit_doc_intent=False,
+            allow_general_fallback=allow_fallback_after_retrieval,
             intent_category="document",
-            confidence=0.8,
+            confidence=0.9,
+            uses_conversation_context=has_followup_cue,
+            is_policy_or_specific_fact=is_policy_fact,
+            is_open_domain_general=is_open_general,
         )

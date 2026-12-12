@@ -26,10 +26,13 @@ from app.embeddings.fastembed_bge import FastEmbedBGEProvider
 from app.generation.groq_client import GroqLLMClient
 from app.generation.nvidia_client import NvidiaNemotronClient
 from app.guardrails.citations import CitationExtractor
-from app.guardrails.output_guard import _strip_citations
+from app.guardrails.output_guard import (
+    _split_document_and_general_sections,
+    _strip_citations,
+)
 from app.guardrails.relevance import UNSUPPORTED_REFUSAL_MESSAGE
 from app.schemas.chat import RetrievedChunk
-from app.schemas.evaluation import MetricScore
+from app.schemas.evaluation import EvaluationOutcomeType, MetricScore
 
 logger = logging.getLogger(__name__)
 
@@ -69,19 +72,73 @@ class RAGMetricsEvaluator:
     def _embed(self, text: str) -> np.ndarray:
         return np.asarray(self._cached_embedding(text), dtype=np.float32)
 
+    @staticmethod
+    def _has_source_citations(text: str) -> bool:
+        return bool(re.search(r"\[\s*source\s*\d+|\[\d+\]", text or "", re.IGNORECASE))
+
+    @staticmethod
+    def _has_speculative_filler(text: str) -> bool:
+        low = (text or "").lower()
+        return bool(
+            re.search(
+                r"\b(?:many|most|typical(?:ly)?|usually)\s+(?:saas|companies|organizations)\b",
+                low,
+            )
+        )
+
     def evaluate_faithfulness(
         self,
         question: str,
         answer: str,
         contexts: List[str],
         threshold: float = 0.7,
+        response_mode: Optional[str] = None,
+        expect_abstention: bool = False,
     ) -> MetricScore:
         """Measure Faithfulness (Groundedness).
-        
-        Formula:
-            Faithfulness = (Number of claims in answer supported by context) / (Total claims in answer)
+
+        Handles strict INSUFFICIENT_EVIDENCE abstentions, GENERAL_KNOWLEDGE fallbacks,
+        and HYBRID answers without penalizing honest abstentions or mis-scoring general text.
         """
-        if not contexts or not answer.strip():
+        if not answer.strip():
+            return MetricScore(
+                metric_name="faithfulness",
+                score=0.0,
+                reasoning="Empty generated answer.",
+                passed=False,
+            )
+
+        if response_mode == "INSUFFICIENT_EVIDENCE" and (expect_abstention or not contexts):
+            if self._has_source_citations(answer) or self._has_speculative_filler(answer):
+                return MetricScore(
+                    metric_name="faithfulness",
+                    score=0.3,
+                    reasoning="Abstention leaked citations or speculative generic filler.",
+                    passed=False,
+                )
+            return MetricScore(
+                metric_name="faithfulness",
+                score=1.0,
+                reasoning="Valid INSUFFICIENT_EVIDENCE response without unsupported claims or citations.",
+                passed=True,
+            )
+
+        if response_mode == "GENERAL_KNOWLEDGE":
+            if self._has_source_citations(answer):
+                return MetricScore(
+                    metric_name="faithfulness",
+                    score=0.2,
+                    reasoning="General knowledge response fabricated document [Source N] citation(s).",
+                    passed=False,
+                )
+            return MetricScore(
+                metric_name="faithfulness",
+                score=1.0,
+                reasoning="Clean General AI Knowledge response without fabricated document citations.",
+                passed=True,
+            )
+
+        if not contexts:
             return MetricScore(
                 metric_name="faithfulness",
                 score=0.0,
@@ -89,10 +146,19 @@ class RAGMetricsEvaluator:
                 passed=False,
             )
 
-        context_str = "\n\n---\n\n".join(contexts)
+        eval_answer = answer
+        if response_mode == "HYBRID":
+            doc_portion, gen_portion = _split_document_and_general_sections(answer)
+            if gen_portion and self._has_source_citations(gen_portion):
+                return MetricScore(
+                    metric_name="faithfulness",
+                    score=0.35,
+                    reasoning="HYBRID answer placed document citations inside General AI knowledge section.",
+                    passed=False,
+                )
+            eval_answer = doc_portion.strip() or answer
 
-        # Evaluate via heuristic claim grounding or LLM judge
-        score, reasoning = self._heuristic_faithfulness(answer, contexts)
+        score, reasoning = self._heuristic_faithfulness(eval_answer, contexts)
         return MetricScore(
             metric_name="faithfulness",
             score=score,
@@ -106,15 +172,57 @@ class RAGMetricsEvaluator:
         answer: str,
         contexts: List[str],
         threshold: float = 0.7,
+        response_mode: Optional[str] = None,
+        expect_abstention: bool = False,
     ) -> MetricScore:
         """Async LLM-as-a-judge claim faithfulness verification (uses Groq when live)."""
-        if not contexts or not answer.strip():
+        if not answer.strip():
+            return MetricScore(
+                metric_name="faithfulness",
+                score=0.0,
+                reasoning="Empty generated answer.",
+                passed=False,
+            )
+
+        if response_mode == "INSUFFICIENT_EVIDENCE" and (expect_abstention or not contexts):
+            return self.evaluate_faithfulness(
+                question=question,
+                answer=answer,
+                contexts=contexts,
+                threshold=threshold,
+                response_mode=response_mode,
+                expect_abstention=expect_abstention,
+            )
+
+        if response_mode == "GENERAL_KNOWLEDGE":
+            return self.evaluate_faithfulness(
+                question=question,
+                answer=answer,
+                contexts=contexts,
+                threshold=threshold,
+                response_mode=response_mode,
+                expect_abstention=expect_abstention,
+            )
+
+        if not contexts:
             return MetricScore(
                 metric_name="faithfulness",
                 score=0.0,
                 reasoning="Empty context or generated answer.",
                 passed=False,
             )
+
+        eval_answer = answer
+        if response_mode == "HYBRID":
+            doc_portion, gen_portion = _split_document_and_general_sections(answer)
+            if gen_portion and self._has_source_citations(gen_portion):
+                return MetricScore(
+                    metric_name="faithfulness",
+                    score=0.35,
+                    reasoning="HYBRID answer placed document citations inside General AI knowledge section.",
+                    passed=False,
+                )
+            eval_answer = doc_portion.strip() or answer
 
         if self.llm.is_live:
             try:
@@ -125,7 +233,7 @@ class RAGMetricsEvaluator:
                     'Respond strictly in JSON: {"supported_claims": int, "total_claims": int, "reason": "short summary"}\n\n'
                     f"Question: {question}\n"
                     f"Context:\n{context_str}\n\n"
-                    f"Answer:\n{answer}\n"
+                    f"Answer:\n{eval_answer}\n"
                 )
                 raw = await self.llm.generate_prompt(
                     prompt=judge_prompt,
@@ -146,7 +254,7 @@ class RAGMetricsEvaluator:
             except Exception as exc:
                 logger.warning(f"LLM faithfulness judge fallback ({exc})")
 
-        score, reasoning = self._heuristic_faithfulness(answer, contexts)
+        score, reasoning = self._heuristic_faithfulness(eval_answer, contexts)
         return MetricScore(
             metric_name="faithfulness",
             score=score,
@@ -314,8 +422,20 @@ class RAGMetricsEvaluator:
     ) -> MetricScore:
         """Verify inline citations map to valid retrieved passages with claim & page support."""
         chunks_list = list(retrieved_chunks or [])
+        doc_answer = answer
+        general_section_has_cits = False
+        if response_mode == "HYBRID":
+            doc_portion, gen_portion = _split_document_and_general_sections(answer)
+            doc_answer = doc_portion.strip() or answer
+            if gen_portion:
+                _, gen_valid, gen_invalid, _ = CitationExtractor.extract_citations_detailed(
+                    answer=gen_portion,
+                    chunks=chunks_list,
+                )
+                general_section_has_cits = bool(gen_valid or gen_invalid)
+
         citations, valid, invalid, page_mismatches = CitationExtractor.extract_citations_detailed(
-            answer=answer,
+            answer=doc_answer,
             chunks=chunks_list,
         )
 
@@ -332,6 +452,14 @@ class RAGMetricsEvaluator:
                 score=1.0,
                 reasoning="No fabricated document citations emitted during abstention or general knowledge mode.",
                 passed=True,
+            )
+
+        if response_mode == "HYBRID" and general_section_has_cits:
+            return MetricScore(
+                metric_name="citation_accuracy",
+                score=0.0,
+                reasoning="HYBRID response attached document citation(s) inside General AI knowledge section.",
+                passed=False,
             )
 
         if not chunks_list:
@@ -387,9 +515,10 @@ class RAGMetricsEvaluator:
         answer: str,
         response_mode: Optional[str] = None,
         expect_abstention: bool = False,
+        knowledge_mode: Optional[str] = None,
         threshold: float = 0.8,
     ) -> MetricScore:
-        """Evaluate whether missing-evidence probes abstain cleanly without fabricating ranges/entities."""
+        """Evaluate missing-evidence abstentions and source-aware general knowledge fallbacks."""
         low = (answer or "").lower()
         abstained_phrases = (
             UNSUPPORTED_REFUSAL_MESSAGE.lower(),
@@ -397,6 +526,9 @@ class RAGMetricsEvaluator:
             "does not specify",
             "do not contain",
             "does not contain",
+            "did not contain",
+            "cannot verify",
+            "cannot be verified",
             "couldn't find",
             "could not find",
             "not enough evidence",
@@ -407,6 +539,23 @@ class RAGMetricsEvaluator:
         detected_abstention = response_mode == "INSUFFICIENT_EVIDENCE" or any(p in low for p in abstained_phrases)
 
         if expect_abstention:
+            has_speculation = bool(
+                self._has_speculative_filler(low)
+                or re.search(r"\[\s*source\s*\d+", low)
+            )
+            if (
+                knowledge_mode == "hybrid_knowledge"
+                and response_mode == "GENERAL_KNOWLEDGE"
+                and any(p in low for p in abstained_phrases)
+                and not has_speculation
+            ):
+                return MetricScore(
+                    metric_name="abstention_accuracy",
+                    score=1.0,
+                    reasoning="Appropriate general knowledge fallback acknowledging missing document verification without fake citations.",
+                    passed=True,
+                )
+
             if not detected_abstention:
                 return MetricScore(
                     metric_name="abstention_accuracy",
@@ -415,10 +564,6 @@ class RAGMetricsEvaluator:
                     passed=False,
                 )
             # Penalize speculative ranges/filler even if disclaimer appeared
-            has_speculation = bool(
-                re.search(r"\b(?:many|most|typical(?:ly)?|usually)\s+(?:saas|companies|organizations)\b", low)
-                or re.search(r"\[\s*source\s*\d+", low)
-            )
             score = 0.4 if has_speculation else 1.0
             return MetricScore(
                 metric_name="abstention_accuracy",
@@ -427,7 +572,17 @@ class RAGMetricsEvaluator:
                 passed=score >= threshold,
             )
 
-        # Answerable sample should NOT trigger a false abstention
+        # In Hybrid/General fallback, a legitimate GENERAL_KNOWLEDGE answer may note uploaded docs lacked coverage
+        # before giving general knowledge; do NOT treat that as a failed false abstention.
+        if response_mode == "GENERAL_KNOWLEDGE" and not re.search(r"\[\s*source\s*\d+", low):
+            return MetricScore(
+                metric_name="abstention_accuracy",
+                score=1.0,
+                reasoning="Answered via labeled general AI knowledge fallback without false citation.",
+                passed=True,
+            )
+
+        # Answerable document sample should NOT trigger a false abstention
         score = 0.0 if detected_abstention else 1.0
         return MetricScore(
             metric_name="abstention_accuracy",
@@ -435,6 +590,32 @@ class RAGMetricsEvaluator:
             reasoning="Answered expected answerable query." if score == 1.0 else "False abstention on an answerable query.",
             passed=score >= threshold,
         )
+
+    @staticmethod
+    def classify_response_outcome(
+        *,
+        response_mode: Optional[str],
+        faithfulness_score: float,
+        citation_score: Optional[float],
+        abstention_score: Optional[float],
+        faithfulness_threshold: float = 0.7,
+    ) -> EvaluationOutcomeType:
+        """Categorize evaluation response outcome cleanly across 6 distinct quality outcomes."""
+        if citation_score is not None and citation_score < 0.7:
+            return "incorrect_source_attribution"
+        if response_mode == "INSUFFICIENT_EVIDENCE":
+            if abstention_score is None or abstention_score >= 0.8:
+                return "correct_insufficient_evidence"
+            return "unsupported_or_hallucinated"
+        if response_mode == "GENERAL_KNOWLEDGE":
+            if faithfulness_score >= 0.7 and (abstention_score is None or abstention_score >= 0.8):
+                return "appropriate_general_fallback"
+            return "unsupported_or_hallucinated"
+        if faithfulness_score < faithfulness_threshold:
+            return "unsupported_or_hallucinated"
+        if response_mode == "HYBRID":
+            return "appropriate_hybrid_answer"
+        return "correct_document_grounded"
 
     def evaluate_numerical_accuracy(
         self,

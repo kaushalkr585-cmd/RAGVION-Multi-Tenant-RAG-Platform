@@ -5,7 +5,7 @@ citation integrity, detect system-prompt leakage, and quantify hallucination ris
 """
 
 import re
-from typing import List, Literal, Optional
+from typing import AsyncIterator, List, Literal, Optional
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.guardrails.citations import (
@@ -70,6 +70,70 @@ def _split_document_and_general_sections(answer: str) -> tuple[str, str]:
         else:
             doc_lines.append(line)
     return "\n".join(doc_lines), "\n".join(gen_lines)
+
+
+def sanitize_non_document_citations(answer: str) -> str:
+    """Strip any stray [Source N] / [N] markers from purely general or gap answers without stripping markdown brackets."""
+    if not answer:
+        return ""
+    cleaned = _strip_citations(answer, max_chunks=999)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+([.,;:])", r"\1", cleaned)
+    return cleaned.strip()
+
+
+async def strip_citations_from_stream(
+    token_iter: AsyncIterator[str],
+) -> AsyncIterator[str]:
+    """Filter stray document citation markers out of streamed general-knowledge tokens with minimal buffering."""
+    pending = ""
+
+    def _next_open_idx(s: str) -> int:
+        i1 = s.find("[")
+        i2 = s.find("【")
+        if i1 == -1:
+            return i2
+        if i2 == -1:
+            return i1
+        return min(i1, i2)
+
+    async for tok in token_iter:
+        buf = pending + tok
+        pending = ""
+        emit_parts: List[str] = []
+        pos = 0
+        while pos < len(buf):
+            open_rel = _next_open_idx(buf[pos:])
+            if open_rel == -1:
+                emit_parts.append(buf[pos:])
+                pos = len(buf)
+                break
+            open_idx = pos + open_rel
+            if open_idx > pos:
+                emit_parts.append(buf[pos:open_idx])
+            tail = buf[open_idx:]
+            close_char = "]" if tail[0] == "[" else "】"
+            close_rel = tail.find(close_char, 1)
+            if close_rel == -1:
+                if len(tail) > 72 or "\n" in tail:
+                    emit_parts.append(tail)
+                    pos = len(buf)
+                else:
+                    pending = tail
+                    pos = len(buf)
+                break
+            block = tail[: close_rel + 1]
+            inner = block[1:-1]
+            if not _extract_refs_from_block(inner, max_chunks=999):
+                emit_parts.append(block)
+            pos = open_idx + close_rel + 1
+
+        out = "".join(emit_parts)
+        if out:
+            yield out
+
+    if pending:
+        yield _strip_citations(pending, max_chunks=999)
 
 
 class OutputGuardrail:

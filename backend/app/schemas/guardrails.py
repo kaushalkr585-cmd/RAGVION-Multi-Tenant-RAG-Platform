@@ -9,8 +9,9 @@ from pydantic import BaseModel, Field
 
 
 ResponseModeType = Literal[
-    "DOCUMENT_GROUNDED", "GENERAL_KNOWLEDGE", "INSUFFICIENT_EVIDENCE"
+    "DOCUMENT_GROUNDED", "GENERAL_KNOWLEDGE", "HYBRID", "INSUFFICIENT_EVIDENCE"
 ]
+KnowledgeModeType = Literal["strict_document", "hybrid_knowledge", "general_ai"]
 
 
 class CitationItem(BaseModel):
@@ -66,6 +67,46 @@ class OutputValidationResult(BaseModel):
     leakage_detected: bool = Field(default=False, description="True if internal system instructions leaked")
 
 
+class EvidenceAssessmentSummary(BaseModel):
+    """Multi-criteria evidence sufficiency summary evaluated prior to generation."""
+
+    evidence_level: Literal["sufficient", "partial", "insufficient"] = Field(
+        default="sufficient"
+    )
+    evidence_available: bool = Field(default=True)
+    retrieval_relevance: float = Field(default=0.0, ge=0.0, le=1.0)
+    semantic_relevance: float = Field(default=0.0, ge=0.0, le=1.0)
+    evidence_coverage: float = Field(default=0.0, ge=0.0, le=1.0)
+    context_completeness: float = Field(default=0.0, ge=0.0, le=1.0)
+    supported_chunk_count: int = Field(default=0, ge=0)
+    checked_document_count: int = Field(default=0, ge=0)
+    reason: Optional[str] = Field(default=None)
+
+
+class RetrievedDocumentReference(BaseModel):
+    """Traceable reference to an inspected uploaded document and matched pages/chunks."""
+
+    document_id: Optional[str] = Field(default=None)
+    filename: str
+    page_numbers: List[int] = Field(default_factory=list)
+    chunk_count: int = Field(default=0, ge=0)
+    max_score: Optional[float] = Field(default=None)
+
+
+class ResponseProvenance(BaseModel):
+    """Structured provenance metadata identifying how an assistant response was grounded."""
+
+    answer_source: ResponseModeType = Field(default="DOCUMENT_GROUNDED")
+    knowledge_mode: KnowledgeModeType = Field(default="hybrid_knowledge")
+    retrieved_document_references: List[RetrievedDocumentReference] = Field(
+        default_factory=list
+    )
+    evidence_available: bool = Field(default=False)
+    general_knowledge_used: bool = Field(default=False)
+    fallback_reason: Optional[str] = Field(default=None)
+    evidence_assessment: Optional[EvidenceAssessmentSummary] = Field(default=None)
+
+
 class GuardrailReport(BaseModel):
     """Unified security, grounding, and traceability audit report attached to ChatResponse."""
 
@@ -78,3 +119,4 @@ class GuardrailReport(BaseModel):
     violations: List[str] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
     tenant_user_id: str = Field(default="default", description="Isolated user/tenant scope enforced during retrieval")
+    provenance: Optional[ResponseProvenance] = Field(default=None)

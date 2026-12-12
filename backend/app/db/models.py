@@ -132,6 +132,9 @@ class UserPreference(Base):
         Integer, default=50, nullable=False
     )
     default_top_k: Mapped[int] = mapped_column(Integer, default=4, nullable=False)
+    knowledge_mode: Mapped[str] = mapped_column(
+        String(32), default="hybrid_knowledge", nullable=False
+    )
     similarity_threshold: Mapped[float] = mapped_column(
         Float, default=0.0, nullable=False
     )
@@ -535,6 +538,9 @@ class EvaluationRunRecord(Base):
     error_details: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     worker_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
     heartbeat_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    lifecycle_epoch: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    last_transition_source: Mapped[Optional[str]] = mapped_column(String(48), nullable=True)
+    last_transition_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     paused_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     resumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -602,6 +608,30 @@ class ExperimentRecord(Base):
         JSON, default=list, nullable=False
     )
     tags_json: Mapped[List[str]] = mapped_column(JSON, default=list, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+class EvaluationTransitionRecord(Base):
+    """Durable structured lifecycle transition audit trail for evaluation runs."""
+
+    __tablename__ = "evaluation_transitions"
+    __table_args__ = (
+        Index("ix_eval_transition_run_created", "evaluation_run_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    evaluation_run_id: Mapped[str] = mapped_column(
+        ForeignKey("evaluation_runs.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    previous_status: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    new_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    lifecycle_epoch: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    trigger_source: Mapped[str] = mapped_column(String(48), nullable=False)
+    trigger_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    worker_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    exception_details: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )

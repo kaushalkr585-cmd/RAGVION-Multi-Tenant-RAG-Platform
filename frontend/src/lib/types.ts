@@ -1,6 +1,12 @@
 export type RetrievalStrategy = "dense" | "bm25" | "hybrid" | "hybrid_rerank";
 export type QueryMode = "direct" | "rewrite" | "decompose" | "hyde" | "step_back" | "multi_query";
 export type ChunkingStrategy = "fixed" | "recursive" | "semantic" | "agentic";
+export type KnowledgeMode = "strict_document" | "hybrid_knowledge" | "general_ai";
+export type ResponseMode =
+  | "DOCUMENT_GROUNDED"
+  | "GENERAL_KNOWLEDGE"
+  | "HYBRID"
+  | "INSUFFICIENT_EVIDENCE";
 export type ActiveTab = "ask" | "documents" | "eval" | "settings";
 export type ThemeMode = "light" | "dark";
 
@@ -32,6 +38,7 @@ export interface RagvionPreferences {
   default_chunking_strategy: ChunkingStrategy;
   default_chunk_size: number;
   default_top_k: number;
+  knowledge_mode?: KnowledgeMode;
   enable_guardrails: boolean;
   mask_pii_in_traces: boolean;
   enable_streaming: boolean;
@@ -121,15 +128,47 @@ export interface RetrievedChunk {
   retrieval_method?: string;
 }
 
+export interface EvidenceAssessmentSummary {
+  evidence_level: "sufficient" | "partial" | "insufficient";
+  evidence_available: boolean;
+  retrieval_relevance: number;
+  semantic_relevance: number;
+  evidence_coverage: number;
+  context_completeness: number;
+  supported_chunk_count: number;
+  checked_document_count: number;
+  reason?: string | null;
+}
+
+export interface RetrievedDocumentReference {
+  document_id?: string | null;
+  filename: string;
+  page_numbers: number[];
+  chunk_count: number;
+  max_score?: number | null;
+}
+
+export interface ResponseProvenance {
+  answer_source: ResponseMode;
+  knowledge_mode: KnowledgeMode;
+  retrieved_document_references: RetrievedDocumentReference[];
+  evidence_available: boolean;
+  general_knowledge_used: boolean;
+  fallback_reason?: string | null;
+  evidence_assessment?: EvidenceAssessmentSummary | null;
+}
+
 export interface GuardrailReport {
   input_safe: boolean;
   unsupported_question: boolean;
   is_grounded: boolean;
+  response_mode?: ResponseMode;
   hallucination_risk: "low" | "medium" | "high";
   grounding_score: number;
   violations: string[];
   warnings: string[];
   tenant_user_id: string;
+  provenance?: ResponseProvenance | null;
 }
 
 export interface ChatResponse {
@@ -141,6 +180,8 @@ export interface ChatResponse {
   model: string;
   conversation_mode?: "general_chat" | "rag";
   source_types?: Array<"document" | "general_knowledge" | "conversation_context">;
+  knowledge_mode_used?: KnowledgeMode;
+  provenance?: ResponseProvenance | null;
   retrieval_count: number;
   strategy_used: string;
   query_mode_used: string;
@@ -160,6 +201,7 @@ export interface GenerationConfig {
   top_k?: number;
   strategy?: RetrievalStrategy;
   query_mode?: QueryMode;
+  knowledge_mode?: KnowledgeMode;
 }
 
 export interface ChatThreadItem {
@@ -374,6 +416,9 @@ export interface BenchmarkRunResponse {
   cancelled_at?: string | null;
   completed_at?: string | null;
   last_updated?: string | null;
+  lifecycle_epoch?: number | null;
+  last_transition_source?: string | null;
+  last_transition_reason?: string | null;
   failed_cases?: { case_id: string; strategy: string; error: string }[];
   progress?: EvaluationProgress;
   error_details?: string | null;
@@ -477,6 +522,9 @@ export interface EvaluationRunSummary {
   cancel_requested_at?: string | null;
   cancelled_at?: string | null;
   completed_at?: string | null;
+  lifecycle_epoch?: number | null;
+  last_transition_source?: string | null;
+  last_transition_reason?: string | null;
   created_at: string;
 }
 

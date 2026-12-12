@@ -1,7 +1,7 @@
 """Add dedicated evaluation_cases relational table for atomic case tracking.
 
 Revision ID: 20261211_evaluation_cases_table
-Revises: 20261211_evaluation_lifecycle_pause_timing
+Revises: 20261211_eval_lifecycle_timing
 Create Date: 2026-12-11
 """
 
@@ -12,7 +12,7 @@ import sqlalchemy as sa
 
 
 revision: str = "20261211_evaluation_cases_table"
-down_revision: Union[str, Sequence[str], None] = "20261211_evaluation_lifecycle_pause_timing"
+down_revision: Union[str, Sequence[str], None] = "20261211_eval_lifecycle_timing"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

@@ -30,14 +30,14 @@ CANCELLABLE_RUN_STATUSES = frozenset({"queued", "running", "pausing", "paused", 
 VALID_RUN_TRANSITIONS: Dict[str, Set[str]] = {
     "created": {"queued", "cancelled", "failed"},
     "queued": {"running", "pausing", "paused", "cancelling", "cancellation_requested", "cancelled", "failed"},
-    "running": {"pausing", "paused", "cancelling", "cancellation_requested", "cancelled", "completed", "partially_completed", "failed"},
+    "running": {"queued", "pausing", "paused", "cancelling", "cancellation_requested", "cancelled", "completed", "partially_completed", "failed"},
     "pausing": {"paused", "cancelling", "cancellation_requested", "cancelled", "completed", "partially_completed", "failed"},
-    "paused": {"resuming", "queued", "cancelling", "cancellation_requested", "cancelled"},
+    "paused": {"resuming", "queued", "cancelling", "cancellation_requested", "cancelled", "completed", "partially_completed"},
     "resuming": {"running", "queued", "pausing", "paused", "cancelling", "cancellation_requested", "cancelled", "failed"},
     "cancelling": {"cancelled"},
     "cancellation_requested": {"cancelled"},
-    "partially_completed": {"resuming", "queued", "cancelled"},
-    "failed": {"resuming", "queued"},
+    "partially_completed": {"resuming", "queued", "completed", "cancelled"},
+    "failed": {"resuming", "queued", "completed", "partially_completed"},
     "cancelled": set(),
     "completed": set(),
 }
@@ -180,7 +180,9 @@ def compute_progress_snapshot(
     cancelled_cases = 0
     running_cases = 0
     active_keys: List[str] = []
-    completed_samples_meta: List[Tuple[float, Optional[datetime], Optional[float]]] = []
+    # Track active-ms checkpoints and completed_at timestamps in separate slots so relative active ms
+    # and Unix epoch timestamps are never subtracted from each other across upgrades/resumes.
+    completed_samples_meta: List[Tuple[Optional[float], Optional[datetime], Optional[float]]] = []
 
     for key in valid_keys:
         entry = case_statuses.get(key) or {}
@@ -191,7 +193,7 @@ def compute_progress_snapshot(
             comp_active_ms = entry.get("completed_active_ms")
             exec_dur_ms = entry.get("execution_duration_ms")
             completed_samples_meta.append((
-                float(comp_active_ms) if isinstance(comp_active_ms, (int, float)) else (comp_dt.timestamp() * 1000.0 if comp_dt else 0.0),
+                float(comp_active_ms) if isinstance(comp_active_ms, (int, float)) else None,
                 comp_dt,
                 float(exec_dur_ms) if isinstance(exec_dur_ms, (int, float)) else None,
             ))
@@ -232,8 +234,15 @@ def compute_progress_snapshot(
 
     completed_dts = [item[1] for item in completed_samples_meta if item[1] is not None]
     last_completion_dt = max(completed_dts) if completed_dts else None
+    recent_ordered = sorted(
+        completed_samples_meta,
+        key=lambda item: (
+            item[0] if item[0] is not None else -1.0,
+            item[1].timestamp() if item[1] is not None else 0.0,
+        ),
+    )
     recent_durations_sec = sorted(
-        item[2] / 1000.0 for item in completed_samples_meta[-10:] if item[2] is not None and item[2] > 0
+        item[2] / 1000.0 for item in recent_ordered[-10:] if item[2] is not None and item[2] > 0
     )
     median_recent_sec = (
         recent_durations_sec[len(recent_durations_sec) // 2] if recent_durations_sec else 0.0
@@ -268,12 +277,17 @@ def compute_progress_snapshot(
         estimated_remaining_seconds = None
         eta_status = "insufficient_data"
     else:
-        rolling_window = sorted(completed_samples_meta, key=lambda item: item[0])[-10:]
         rolling_rate: Optional[float] = None
-        if len(rolling_window) >= 2 and rolling_window[-1][0] > rolling_window[0][0]:
-            span_sec = (rolling_window[-1][0] - rolling_window[0][0]) / 1000.0
-            if span_sec >= 0.25:
-                rolling_rate = (len(rolling_window) - 1) / span_sec
+        active_window = sorted(
+            (m for m in completed_samples_meta if m[0] is not None),
+            key=lambda item: float(item[0] or 0.0),
+        )[-10:]
+        if len(active_window) >= 2:
+            first_ms = float(active_window[0][0] or 0.0)
+            last_ms = float(active_window[-1][0] or 0.0)
+            span_sec = (last_ms - first_ms) / 1000.0
+            if 0.25 <= span_sec <= max(active_seconds + 1.0, 1.0):
+                rolling_rate = (len(active_window) - 1) / span_sec
         if rolling_rate is None and active_seconds > 0.05:
             rolling_rate = completed_cases / active_seconds
         if rolling_rate is not None and rolling_rate > 0.0:
@@ -534,6 +548,7 @@ def build_markdown_summary(summaries: Sequence[StrategyBenchmarkSummary]) -> str
 
 class _RunControlState:
     def __init__(self) -> None:
+        self.epoch: int = 1
         self.cancel_requested: bool = False
         self.pause_requested: bool = False
         self.cancel_events: Set[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
@@ -548,6 +563,7 @@ class RunControlRegistry:
     def __init__(self) -> None:
         self._lock = Lock()
         self._runs: Dict[str, _RunControlState] = {}
+        self._worker_wakeups: Set[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
 
     def _get_or_create(self, run_id: str) -> _RunControlState:
         state = self._runs.get(run_id)
@@ -556,24 +572,82 @@ class RunControlRegistry:
             self._runs[run_id] = state
         return state
 
-    def register_run(self, run_id: str) -> asyncio.Event:
+    def _advance_epoch_locked(self, state: _RunControlState, epoch: int) -> None:
+        if epoch > state.epoch:
+            state.epoch = epoch
+            state.cancel_requested = False
+            state.pause_requested = False
+            state.cancel_events.clear()
+            state.pause_events.clear()
+            state.tasks.clear()
+
+    def get_epoch(self, run_id: str) -> int:
+        with self._lock:
+            state = self._runs.get(run_id)
+            return state.epoch if state is not None else 1
+
+    def notify_worker(self) -> None:
+        """Wake waiting in-process evaluation worker loops immediately on enqueue/resume."""
+        with self._lock:
+            wakeups = list(self._worker_wakeups)
+        for loop, ev in wakeups:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(ev.set)
+
+    async def wait_worker_wakeup(self, stop: asyncio.Event, timeout: float) -> None:
+        """Sleep until stop is set, a worker wakeup arrives, or timeout elapses."""
+        if stop.is_set():
+            return
+        loop = asyncio.get_running_loop()
+        wake_ev = asyncio.Event()
+        entry = (loop, wake_ev)
+        with self._lock:
+            self._worker_wakeups.add(entry)
+        try:
+            stop_wait = asyncio.create_task(stop.wait())
+            wake_wait = asyncio.create_task(wake_ev.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {stop_wait, wake_wait},
+                    timeout=timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            except asyncio.CancelledError:
+                for t in (stop_wait, wake_wait):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(stop_wait, wake_wait, return_exceptions=True)
+                raise
+        finally:
+            with self._lock:
+                self._worker_wakeups.discard(entry)
+
+    def register_run(self, run_id: str, *, epoch: Optional[int] = None) -> asyncio.Event:
         """Create/attach an asyncio.Event for cancellation on the current loop and return it."""
         loop = asyncio.get_running_loop()
         event = asyncio.Event()
         with self._lock:
             state = self._get_or_create(run_id)
-            if state.cancel_requested:
+            if epoch is not None:
+                self._advance_epoch_locked(state, epoch)
+            if state.cancel_requested and (epoch is None or epoch >= state.epoch):
                 event.set()
             state.cancel_events.add((loop, event))
         return event
 
-    def register_pause(self, run_id: str) -> asyncio.Event:
+    def register_pause(self, run_id: str, *, epoch: Optional[int] = None) -> asyncio.Event:
         """Create/attach an asyncio.Event for cooperative pausing on the current loop."""
         loop = asyncio.get_running_loop()
         event = asyncio.Event()
         with self._lock:
             state = self._get_or_create(run_id)
-            if state.pause_requested:
+            if epoch is not None:
+                self._advance_epoch_locked(state, epoch)
+            if state.pause_requested and (epoch is None or epoch >= state.epoch):
                 event.set()
             state.pause_events.add((loop, event))
         return event
@@ -594,20 +668,33 @@ class RunControlRegistry:
             if state is not None:
                 state.tasks = {(lp, t) for lp, t in state.tasks if t is not task}
 
-    def is_cancelled(self, run_id: str) -> bool:
+    def is_cancelled(self, run_id: str, *, epoch: Optional[int] = None) -> bool:
         with self._lock:
             state = self._runs.get(run_id)
-            return bool(state and state.cancel_requested)
+            if state is None:
+                return False
+            if epoch is not None and epoch != state.epoch:
+                return False
+            return bool(state.cancel_requested)
 
-    def is_pause_requested(self, run_id: str) -> bool:
+    def is_pause_requested(self, run_id: str, *, epoch: Optional[int] = None) -> bool:
         with self._lock:
             state = self._runs.get(run_id)
-            return bool(state and state.pause_requested)
+            if state is None:
+                return False
+            if epoch is not None and epoch != state.epoch:
+                return False
+            return bool(state.pause_requested)
 
-    def request_pause(self, run_id: str) -> bool:
+    def request_pause(self, run_id: str, *, epoch: Optional[int] = None) -> bool:
         """Signal cooperative pause without aborting currently executing cases."""
         with self._lock:
             state = self._get_or_create(run_id)
+            if epoch is not None:
+                if epoch < state.epoch:
+                    return False
+                if epoch > state.epoch:
+                    self._advance_epoch_locked(state, epoch)
             already = state.pause_requested
             state.pause_requested = True
             events = list(state.pause_events)
@@ -625,10 +712,15 @@ class RunControlRegistry:
                 state.pause_requested = False
                 state.pause_events.clear()
 
-    def request_cancel(self, run_id: str) -> bool:
+    def request_cancel(self, run_id: str, *, epoch: Optional[int] = None) -> bool:
         """Signal cooperative cancellation and cancel every tracked in-process task."""
         with self._lock:
             state = self._get_or_create(run_id)
+            if epoch is not None:
+                if epoch < state.epoch:
+                    return False
+                if epoch > state.epoch:
+                    self._advance_epoch_locked(state, epoch)
             already = state.cancel_requested
             state.cancel_requested = True
             events = list(state.cancel_events)
@@ -643,6 +735,19 @@ class RunControlRegistry:
                 loop.call_soon_threadsafe(task.cancel)
 
         return not already
+
+    def reset_for_resume(self, run_id: str, *, epoch: Optional[int] = None) -> int:
+        """Clear stale pause/cancel state and bump generation epoch atomically on Resume."""
+        with self._lock:
+            state = self._get_or_create(run_id)
+            next_epoch = max(state.epoch + 1, epoch) if epoch is not None else (state.epoch + 1)
+            state.epoch = next_epoch
+            state.cancel_requested = False
+            state.pause_requested = False
+            state.cancel_events.clear()
+            state.pause_events.clear()
+            state.tasks.clear()
+            return state.epoch
 
     def subscribe(self, run_id: str) -> asyncio.Queue[Dict[str, Any]]:
         loop = asyncio.get_running_loop()
@@ -682,21 +787,18 @@ class RunControlRegistry:
 
             loop.call_soon_threadsafe(_put)
 
-    def clear_cancel(self, run_id: str) -> None:
+    def clear_cancel(self, run_id: str, *, epoch: Optional[int] = None) -> int:
         """Reset pause/cancellation flags when a run is explicitly resumed."""
+        return self.reset_for_resume(run_id, epoch=epoch)
+
+    def cleanup_run(self, run_id: str, *, epoch: Optional[int] = None) -> None:
         with self._lock:
             state = self._runs.get(run_id)
             if state is not None:
+                if epoch is not None and state.epoch != epoch:
+                    return
                 state.cancel_requested = False
                 state.pause_requested = False
-                state.cancel_events.clear()
-                state.pause_events.clear()
-                state.tasks.clear()
-
-    def cleanup_run(self, run_id: str) -> None:
-        with self._lock:
-            state = self._runs.get(run_id)
-            if state is not None:
                 state.cancel_events.clear()
                 state.pause_events.clear()
                 state.tasks.clear()

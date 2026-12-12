@@ -98,6 +98,7 @@ class RAGEvaluator:
         cancel_event: Optional[asyncio.Event] = None,
         pause_event: Optional[asyncio.Event] = None,
         run_id: Optional[str] = None,
+        run_epoch: Optional[int] = None,
     ) -> BenchmarkRunResponse:
         """Run full evaluation suite across requested strategies."""
         samples = custom_samples if custom_samples is not None else get_golden_samples(request.sample_ids)
@@ -131,13 +132,13 @@ class RAGEvaluator:
         def is_cancelled() -> bool:
             return bool(
                 (cancel_event is not None and cancel_event.is_set())
-                or (run_id is not None and run_control.is_cancelled(run_id))
+                or (run_id is not None and run_control.is_cancelled(run_id, epoch=run_epoch))
             )
 
         def is_paused() -> bool:
             return bool(
                 (pause_event is not None and pause_event.is_set())
-                or (run_id is not None and run_control.is_pause_requested(run_id))
+                or (run_id is not None and run_control.is_pause_requested(run_id, epoch=run_epoch))
             )
 
         max_retries = (
@@ -176,16 +177,27 @@ class RAGEvaluator:
                 raise asyncio.CancelledError()
             if is_paused() or pause_for_rate_limit.is_set():
                 return None
+            claimed_case = False
             if on_case_claim is not None:
                 claimed = await on_case_claim(case_key, strat, sample.id)
                 if not claimed:
                     return None
+                claimed_case = True
             async with concurrency:
                 if is_cancelled():
                     await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
                     raise asyncio.CancelledError()
                 if is_paused() or pause_for_rate_limit.is_set():
+                    if claimed_case:
+                        await update_case(
+                            case_key,
+                            "pending",
+                            None,
+                            None,
+                            "Paused at checkpoint" if is_paused() else "Deferred for provider backoff",
+                        )
                     return None
+                effective_eval_km = getattr(request, "knowledge_mode", None)
                 graph_input = {
                     "query": sample.question,
                     "conversation_id": f"eval-{benchmark_id}-{strat}-{sample.id}",
@@ -195,7 +207,8 @@ class RAGEvaluator:
                     "user_id": user_id,
                     "workspace_id": workspace_id,
                     "has_user_documents": bool(workspace_id),
-                    "force_rag": True,
+                    "force_rag": True if effective_eval_km in (None, "strict_document") else False,
+                    "knowledge_mode": effective_eval_km or "strict_document",
                     "skip_follow_up_generation": True,
                     "score_threshold": None,
                     "enable_guardrails": True,
@@ -209,6 +222,14 @@ class RAGEvaluator:
                         await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
                         raise asyncio.CancelledError()
                     if is_paused() or pause_for_rate_limit.is_set():
+                        if claimed_case:
+                            await update_case(
+                                case_key,
+                                "pending",
+                                None,
+                                None,
+                                "Paused at checkpoint" if is_paused() else "Deferred for provider backoff",
+                            )
                         return None
                     t0 = time.perf_counter()
                     case_completed = False
@@ -237,25 +258,32 @@ class RAGEvaluator:
                         generated_answer = state_result.get("answer", "")
                         sources = state_result.get("retrieved_chunks", [])
                         contexts = [source.text for source in sources]
+                        guard_report = state_result.get("guardrail_report")
+                        resp_mode = getattr(guard_report, "response_mode", None)
 
                         faithfulness_stage = "Evaluating faithfulness"
                         if self.generation_llm:
                             faithfulness_stage = "Evaluating faithfulness with Nemotron"
                         await update_case(case_key, "running", None, None, faithfulness_stage)
+                        faith_kwargs: Dict[str, Any] = {
+                            "question": sample.question,
+                            "answer": generated_answer,
+                            "contexts": contexts,
+                            "threshold": request.faithfulness_threshold,
+                        }
+                        if resp_mode is not None:
+                            faith_kwargs["response_mode"] = resp_mode
+                        if getattr(sample, "expect_abstention", False):
+                            faith_kwargs["expect_abstention"] = True
                         faith_score = await _await_with_cancel(
-                            self.metrics.evaluate_faithfulness_async(
-                                question=sample.question,
-                                answer=generated_answer,
-                                contexts=contexts,
-                                threshold=request.faithfulness_threshold,
-                            ),
+                            self.metrics.evaluate_faithfulness_async(**faith_kwargs),
                             cancel_event,
                         )
                         if is_cancelled():
                             raise asyncio.CancelledError()
                         def calculate_embedding_metrics():
-                            guard_report = state_result.get("guardrail_report")
-                            resp_mode = getattr(guard_report, "response_mode", None)
+                            guard_report_local = state_result.get("guardrail_report")
+                            resp_mode_local = getattr(guard_report_local, "response_mode", None)
                             faith = faith_score
                             rel = self.metrics.evaluate_answer_relevance(
                                 question=sample.question,
@@ -280,12 +308,24 @@ class RAGEvaluator:
                             cit_fn = getattr(self.metrics, "evaluate_citation_accuracy", None)
                             abs_fn = getattr(self.metrics, "evaluate_abstention_accuracy", None)
                             num_fn = getattr(self.metrics, "evaluate_numerical_accuracy", None)
-                            cit = cit_fn(answer=generated_answer, retrieved_chunks=sources, response_mode=resp_mode) if cit_fn else None
-                            abstain = abs_fn(answer=generated_answer, response_mode=resp_mode, expect_abstention=getattr(sample, "expect_abstention", False)) if abs_fn else None
+                            outcome_fn = getattr(self.metrics, "classify_response_outcome", None)
+                            cit = cit_fn(answer=generated_answer, retrieved_chunks=sources, response_mode=resp_mode_local) if cit_fn else None
+                            abstain = abs_fn(answer=generated_answer, response_mode=resp_mode_local, expect_abstention=getattr(sample, "expect_abstention", False)) if abs_fn else None
                             num = num_fn(answer=generated_answer, ground_truth=sample.ground_truth, contexts=contexts) if num_fn else None
-                            return faith, rel, prec, rec, sim, cit, abstain, num, resp_mode
+                            outcome = (
+                                outcome_fn(
+                                    response_mode=resp_mode_local,
+                                    faithfulness_score=faith.score,
+                                    citation_score=cit.score if cit is not None else None,
+                                    abstention_score=abstain.score if abstain is not None else None,
+                                    faithfulness_threshold=request.faithfulness_threshold,
+                                )
+                                if outcome_fn
+                                else None
+                            )
+                            return faith, rel, prec, rec, sim, cit, abstain, num, resp_mode_local, outcome
 
-                        faith_score, relevance_score, precision_score, recall_score, sim_score, citation_score, abstention_score, numerical_score, resp_mode = await asyncio.to_thread(
+                        faith_score, relevance_score, precision_score, recall_score, sim_score, citation_score, abstention_score, numerical_score, resp_mode, eval_outcome = await asyncio.to_thread(
                             calculate_embedding_metrics
                         )
                         details = [faith_score, relevance_score, precision_score, recall_score, sim_score]
@@ -310,6 +350,8 @@ class RAGEvaluator:
                             abstention_accuracy=abstention_score.score if abstention_score is not None else None,
                             numerical_accuracy=numerical_score.score if numerical_score is not None else None,
                             response_mode=resp_mode,
+                            knowledge_mode=effective_eval_km or "strict_document",
+                            evaluation_outcome=eval_outcome,
                             metric_details=details,
                         )
                         case_completed = True
@@ -339,7 +381,12 @@ class RAGEvaluator:
                     except asyncio.CancelledError:
                         if not case_completed:
                             try:
-                                await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
+                                if is_cancelled():
+                                    await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
+                                elif is_paused():
+                                    await update_case(case_key, "pending", None, None, "Paused at checkpoint")
+                                else:
+                                    await update_case(case_key, "pending", None, None, "Recovered after worker interruption")
                             except asyncio.CancelledError:
                                 pass
                         raise
@@ -351,6 +398,19 @@ class RAGEvaluator:
                             for token in ("rate limit", "rate_limit", "429", "too many requests")
                         )
                         if is_rate_limit:
+                            if attempt <= max_retries and not is_cancelled() and not is_paused():
+                                logger.warning(
+                                    "Evaluation case transient rate limit; retrying cleanly",
+                                    extra={
+                                        "evaluation_run_id": run_id or benchmark_id,
+                                        "case_id": sample.id,
+                                        "strategy_id": strat,
+                                        "attempt_count": attempt,
+                                        "execution_duration_ms": elapsed_ms,
+                                    },
+                                )
+                                await asyncio.sleep(min(2.0, 0.25 * (2 ** (attempt - 1))))
+                                continue
                             pause_for_rate_limit.set()
                             provider = "NVIDIA Nemotron" if self.generation_llm else "Groq"
                             error = (
@@ -473,6 +533,13 @@ class RAGEvaluator:
                     error = f"Case exceeded the {int(settings.EVALUATION_CASE_TIMEOUT_SECONDS)} second execution timeout."
                 failures.append({"case_id": sample.id, "strategy": strat, "error": error})
                 await update_case(case_key, "failed", None, error, "Paused for Groq quota" if timed_out_during_quota_wait else "Timed out")
+                return None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                error_msg = getattr(exc, "message", None) or str(exc) or type(exc).__name__
+                failures.append({"case_id": sample.id, "strategy": strat, "error": error_msg[:500]})
+                await update_case(case_key, "failed", None, error_msg[:500], "Failed")
                 return None
             finally:
                 stop_heartbeat.set()

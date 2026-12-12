@@ -186,6 +186,12 @@ def _build_account_state(user: User, db: Session) -> UserAccountState:
         default_chunking_strategy=prefs_row.default_chunking_strategy,
         default_chunk_size=prefs_row.default_chunk_size,
         default_top_k=prefs_row.default_top_k,
+        knowledge_mode=(
+            getattr(prefs_row, "knowledge_mode", None)
+            if getattr(prefs_row, "knowledge_mode", None)
+            in ("strict_document", "hybrid_knowledge", "general_ai")
+            else "hybrid_knowledge"
+        ),
         enable_guardrails=prefs_row.enable_guardrails,
         mask_pii_in_traces=prefs_row.mask_pii_in_traces,
         enable_streaming=prefs_row.enable_streaming,
@@ -324,6 +330,7 @@ async def update_preferences(
     prefs_row.default_chunking_strategy = prefs.default_chunking_strategy
     prefs_row.default_chunk_size = prefs.default_chunk_size
     prefs_row.default_top_k = prefs.default_top_k
+    prefs_row.knowledge_mode = prefs.knowledge_mode
     prefs_row.enable_guardrails = prefs.enable_guardrails
     prefs_row.mask_pii_in_traces = prefs.mask_pii_in_traces
     prefs_row.enable_streaming = prefs.enable_streaming

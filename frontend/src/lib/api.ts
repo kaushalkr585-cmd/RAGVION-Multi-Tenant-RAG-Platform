@@ -570,6 +570,7 @@ export async function sendChatCompletion(params: {
   history?: { role: "user" | "assistant"; content: string }[];
   strategy: RetrievalStrategy;
   queryMode: QueryMode;
+  knowledgeMode?: import("./types").KnowledgeMode;
   topK: number;
   documentId?: string;
   documentIds?: string[];
@@ -591,6 +592,7 @@ export async function sendChatCompletion(params: {
       history: params.history || null,
       strategy: params.strategy,
       query_mode: params.queryMode,
+      knowledge_mode: params.knowledgeMode || null,
       top_k: params.topK,
       document_id: params.documentId || null,
       document_ids: params.documentIds?.length ? params.documentIds : null,
@@ -736,6 +738,7 @@ export async function streamChatCompletion(
     history?: { role: "user" | "assistant"; content: string }[];
     strategy: RetrievalStrategy;
     queryMode: QueryMode;
+    knowledgeMode?: import("./types").KnowledgeMode;
     topK: number;
     documentId?: string;
     documentIds?: string[];
@@ -761,6 +764,7 @@ export async function streamChatCompletion(
         history: params.history || null,
         strategy: params.strategy,
         query_mode: params.queryMode,
+        knowledge_mode: params.knowledgeMode || null,
         top_k: params.topK,
         document_id: params.documentId || null,
         document_ids: params.documentIds?.length ? params.documentIds : null,
@@ -1103,7 +1107,10 @@ export async function resumeEvaluationRun(
   );
   const queued: BenchmarkRunResponse = await parseJsonOrThrow(res, "Failed to resume evaluation run");
   onProgress?.(queued);
-  return watchEvaluationRun(runId, onProgress, options);
+  if (queued.status && WATCH_STOP_EVAL_STATUSES.has(queued.status) && queued.status !== "paused") {
+    return queued;
+  }
+  return watchEvaluationRun(runId, onProgress, { ...options, initialSnapshot: queued });
 }
 
 const WATCH_STOP_EVAL_STATUSES = new Set([
@@ -1198,6 +1205,9 @@ async function streamEvaluationRunSSE(
         cancelled_at: payload.cancelled_at,
         completed_at: payload.completed_at,
         last_updated: payload.last_updated,
+        lifecycle_epoch: payload.lifecycle_epoch,
+        last_transition_source: payload.last_transition_source,
+        last_transition_reason: payload.last_transition_reason,
         failed_cases: payload.failed_cases || [],
         progress: payload.progress || {},
         error_details: payload.error_details,
@@ -1267,11 +1277,11 @@ async function streamEvaluationRunSSE(
 export async function watchEvaluationRun(
   runId: string,
   onProgress?: (run: BenchmarkRunResponse) => void,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; initialSnapshot?: BenchmarkRunResponse }
 ): Promise<BenchmarkRunResponse> {
   let consecutiveFailures = 0;
   let pollCyclesSinceSse = 0;
-  let latestSnapshot: BenchmarkRunResponse | null = null;
+  let latestSnapshot: BenchmarkRunResponse | null = options?.initialSnapshot ?? null;
 
   const emitReconciled = (next: BenchmarkRunResponse): BenchmarkRunResponse => {
     latestSnapshot = reconcileEvaluationSnapshot(latestSnapshot, next);
@@ -1345,7 +1355,7 @@ export async function runEvaluationBenchmark(
   });
   const queued: BenchmarkRunResponse = await parseJsonOrThrow(res, "Evaluation benchmark failed");
   onProgress?.(queued);
-  return watchEvaluationRun(queued.benchmark_id, onProgress, options);
+  return watchEvaluationRun(queued.benchmark_id, onProgress, { ...options, initialSnapshot: queued });
 }
 
 export async function fetchExperimentReport(experimentId = "rag_retrieval_v1"): Promise<ExperimentReport> {
@@ -1481,6 +1491,7 @@ export async function guestStreamChatCompletion(
     history?: { role: "user" | "assistant"; content: string }[];
     strategy: RetrievalStrategy;
     queryMode: QueryMode;
+    knowledgeMode?: import("./types").KnowledgeMode;
     topK: number;
     documentId?: string;
     documentIds?: string[];
@@ -1504,6 +1515,7 @@ export async function guestStreamChatCompletion(
         history: params.history || [],
         strategy: params.strategy,
         query_mode: params.queryMode,
+        knowledge_mode: params.knowledgeMode || "hybrid_knowledge",
         top_k: params.topK,
         document_id: params.documentId || null,
         document_ids: params.documentIds?.length ? params.documentIds : null,

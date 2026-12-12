@@ -102,6 +102,39 @@ test("reconcileEvaluationSnapshot prevents stale polling/SSE responses from over
   assert.equal(shouldAcceptEvaluationSnapshot(completed, staleRunning), false);
 });
 
+test("reconcileEvaluationSnapshot uses lifecycle_epoch to accept resumes and reject pre-resume paused frames", () => {
+  const pausedEpoch1 = {
+    benchmark_id: "bench-epoch",
+    timestamp: "2026-12-12T10:00:00Z",
+    total_test_samples: 20,
+    strategy_summaries: [],
+    recommended_strategy: "",
+    summary_markdown_table: "",
+    status: "paused",
+    lifecycle_epoch: 1,
+    paused_at: "2026-12-12T10:05:00Z",
+    last_updated: "2026-12-12T10:05:00Z",
+    progress: { total_cases: 80, completed_cases: 60, running_cases: 0, pending_cases: 20 },
+  };
+  const resumingEpoch2 = {
+    ...pausedEpoch1,
+    status: "resuming",
+    lifecycle_epoch: 2,
+    paused_at: null,
+    resumed_at: "2026-12-12T10:05:01Z",
+    last_updated: "2026-12-12T10:05:01Z",
+  };
+  // Resuming epoch 2 must override paused epoch 1
+  assert.equal(shouldAcceptEvaluationSnapshot(pausedEpoch1, resumingEpoch2), true);
+  // Stale epoch 1 paused poll must NEVER flip epoch 2 resuming/running back to paused
+  assert.equal(shouldAcceptEvaluationSnapshot(resumingEpoch2, pausedEpoch1), false);
+
+  // Without epoch metadata, older paused timestamp still cannot overwrite newer resuming state
+  const pausedNoEpoch = { ...pausedEpoch1, lifecycle_epoch: undefined };
+  const resumingNoEpoch = { ...resumingEpoch2, lifecycle_epoch: undefined };
+  assert.equal(shouldAcceptEvaluationSnapshot(resumingNoEpoch, pausedNoEpoch), false);
+});
+
 test("Pause icon font subset and MaterialIcon/button rendering do not trigger strikethrough overlap", async () => {
   const layoutSrc = await readFile(new URL("../src/app/layout.tsx", import.meta.url), "utf8");
   const iconNamesMatch = layoutSrc.match(/icon_names=([^&"]+)/);
@@ -126,4 +159,8 @@ test("Pause icon font subset and MaterialIcon/button rendering do not trigger st
   assert.ok(telemetrySrc.includes('"Cancelling..."'), "TelemetryView must show Cancelling... state");
   assert.ok(telemetrySrc.includes("Pause"), "TelemetryView must render Pause action");
   assert.ok(telemetrySrc.includes("Resume"), "TelemetryView must render Resume action");
+  assert.ok(telemetrySrc.includes("Active:"), "TelemetryView must display Active time");
+  assert.ok(telemetrySrc.includes("Estimated remaining:"), "TelemetryView must display Estimated remaining time");
+  assert.ok(!telemetrySrc.includes("Wall-clock:"), "TelemetryView must keep only Active and Estimated time");
+  assert.ok(!telemetrySrc.includes("Paused: {"), "TelemetryView must keep only Active and Estimated time");
 });
