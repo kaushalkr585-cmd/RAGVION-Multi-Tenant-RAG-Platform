@@ -64,6 +64,7 @@ import {
   fetchAccountProfile,
   fetchDocumentSuggestions,
   fetchEvaluationHistoryStats,
+  fetchEvaluationRun,
   cancelEvaluationRun,
   pauseEvaluationRun,
   resumeEvaluationRun,
@@ -1236,8 +1237,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   }, []);
 
   useEffect(() => {
-    if (!isAuthenticated || activeTab !== "eval") {
-      if (benchmarkWatchAbortRef.current && (!isAuthenticated || activeTab !== "eval")) {
+    if (!isAuthenticated) {
+      if (benchmarkWatchAbortRef.current) {
         benchmarkWatchAbortRef.current.abort();
         benchmarkWatchAbortRef.current = null;
         benchmarkWatchRunIdRef.current = null;
@@ -1366,7 +1367,66 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       }
       setBenchmarkLoading(false);
     });
-  }, [activeEvaluationRunId, activeTab, benchmarkLoading, isAuthenticated, loadTelemetry, runs]);
+  }, [activeEvaluationRunId, benchmarkLoading, isAuthenticated, loadTelemetry, runs]);
+
+  useEffect(() => {
+    if (!isAuthenticated || typeof document === "undefined" || typeof window === "undefined") {
+      return;
+    }
+    let disposed = false;
+    let lastReconcileAt = 0;
+
+    const handleResumeVisibility = () => {
+      if (disposed) return;
+      if (document.visibilityState !== "visible") return;
+      const nowMs = Date.now();
+      if (nowMs - lastReconcileAt < 1200) return;
+      lastReconcileAt = nowMs;
+
+      if (activeEvaluationRunId) {
+        void fetchEvaluationRun(activeEvaluationRunId)
+          .then(async (latest) => {
+            if (disposed) return;
+            setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, latest));
+            const st = latest.status;
+            if (st === "pausing") {
+              setPausingBenchmark(true);
+            } else if (st === "paused" || st === "running" || st === "resuming") {
+              setPausingBenchmark(false);
+            }
+            if (st === "cancelling" || st === "cancellation_requested") {
+              setCancellingBenchmark(true);
+            } else if (st === "cancelled" || st === "completed" || st === "partially_completed" || st === "failed") {
+              setPausingBenchmark(false);
+              setCancellingBenchmark(false);
+              setBenchmarkReport(latest);
+              setActiveEvaluationRunId(null);
+              await loadTelemetry();
+            } else if (!benchmarkWatchAbortRef.current) {
+              await loadTelemetry();
+            }
+          })
+          .catch(() => {
+            if (!disposed && activeTab === "eval") {
+              void loadTelemetry();
+            }
+          });
+        return;
+      }
+
+      if (activeTab === "eval") {
+        void loadTelemetry();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleResumeVisibility);
+    window.addEventListener("focus", handleResumeVisibility);
+    return () => {
+      disposed = true;
+      document.removeEventListener("visibilitychange", handleResumeVisibility);
+      window.removeEventListener("focus", handleResumeVisibility);
+    };
+  }, [activeEvaluationRunId, activeTab, isAuthenticated, loadTelemetry]);
 
   const handleSelectTab = useCallback((tab: ActiveTab) => {
     setActiveTab(tab);

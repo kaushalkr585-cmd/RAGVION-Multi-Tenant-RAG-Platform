@@ -30,6 +30,7 @@ from app.core.logging import setup_logging
 from app.db.database import SessionLocal, init_db
 from app.db.models import EvaluationCaseRecord, EvaluationRunRecord
 from app.evaluation.progress import compute_progress_snapshot, run_control
+from app.retrieval.sparse_bm25 import sync_bm25_index_from_db
 
 logger = logging.getLogger(__name__)
 
@@ -391,6 +392,11 @@ async def serve() -> None:
     setup_logging(log_level="DEBUG" if settings.DEBUG else "INFO")
     init_db()
     evaluator = build_rag_evaluator()
+    bm25_index = getattr(getattr(evaluator, "retriever", None), "bm25_index", None)
+    if bm25_index is not None and hasattr(bm25_index, "sync_scope_chunks"):
+        with SessionLocal() as db:
+            hydrated = sync_bm25_index_from_db(db, bm25_index)
+            logger.info("Hydrated worker BM25 index", extra={"indexed_chunks": hydrated})
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

@@ -163,4 +163,37 @@ test("Pause icon font subset and MaterialIcon/button rendering do not trigger st
   assert.ok(telemetrySrc.includes("Estimated remaining:"), "TelemetryView must display Estimated remaining time");
   assert.ok(!telemetrySrc.includes("Wall-clock:"), "TelemetryView must keep only Active and Estimated time");
   assert.ok(!telemetrySrc.includes("Paused: {"), "TelemetryView must keep only Active and Estimated time");
+  assert.ok(!telemetrySrc.includes("prog.stage"), "TelemetryView must not display internal stage/active timer string");
+});
+
+test("Evaluation watcher survives app tab switches, browser visibility changes, and timeoutMs=0 SSE", async () => {
+  const apiSrc = await readFile(new URL("../src/lib/api.ts", import.meta.url), "utf8");
+  assert.ok(
+    apiSrc.includes("if (timeoutMs > 0)"),
+    "linkAbortSignals must skip creating a timer when timeoutMs <= 0 so SSE streams do not self-abort"
+  );
+  assert.ok(
+    apiSrc.includes("options?.signal?.aborted") && apiSrc.includes("isTransientAbort"),
+    "watchEvaluationRun must ignore transient background AbortError when caller signal is not aborted"
+  );
+  assert.ok(
+    apiSrc.includes("visibilitychange"),
+    "abortableDelay must wake immediately when returning to browser tab"
+  );
+
+  const homeSrc = await readFile(
+    new URL("../src/app/RagvionHomeClient.tsx", import.meta.url),
+    "utf8"
+  );
+  const watchEffectIdx = homeSrc.indexOf("const activeRun = runs.find");
+  assert.ok(watchEffectIdx > 0, "Watcher effect should exist in RagvionHomeClient");
+  const preWatchBlock = homeSrc.slice(Math.max(0, watchEffectIdx - 320), watchEffectIdx);
+  assert.ok(
+    !preWatchBlock.includes('activeTab !== "eval"'),
+    "Watcher effect must not abort active evaluation watching when switching app tabs"
+  );
+  assert.ok(
+    homeSrc.includes('document.addEventListener("visibilitychange", handleResumeVisibility)'),
+    "RagvionHomeClient must reconcile evaluation run state on browser tab/window visibility restoration"
+  );
 });

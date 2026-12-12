@@ -45,6 +45,7 @@ from app.evaluation.progress import (
     compute_progress_snapshot,
     run_control,
 )
+from app.retrieval.sparse_bm25 import sync_bm25_index_from_db
 from app.schemas.evaluation import (
     BenchmarkRunRequest,
     BenchmarkRunResponse,
@@ -1263,6 +1264,27 @@ async def _execute_evaluation_run(
             extra_kwargs["run_epoch"] = run_epoch
         if "on_case_claim" in run_sig.parameters:
             extra_kwargs["on_case_claim"] = on_case_claim
+
+        def _sync_bm25_scope() -> None:
+            bm25_index = getattr(getattr(evaluator, "retriever", None), "bm25_index", None)
+            if bm25_index is None or not hasattr(bm25_index, "sync_scope_chunks"):
+                return
+            with SessionLocal() as sync_db:
+                sync_bm25_index_from_db(
+                    sync_db,
+                    bm25_index,
+                    owner_id=owner_id,
+                    workspace_id=workspace_id,
+                )
+
+        try:
+            await asyncio.to_thread(_sync_bm25_scope)
+        except Exception:
+            logger.warning(
+                "BM25 workspace synchronization skipped prior to benchmark execution",
+                extra={"evaluation_run_id": run_id, "owner_id": owner_id, "workspace_id": workspace_id},
+                exc_info=True,
+            )
 
         report = await evaluator.run_benchmark(
             request,

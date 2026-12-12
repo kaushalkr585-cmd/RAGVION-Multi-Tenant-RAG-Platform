@@ -33,8 +33,7 @@ from app.core.config import get_settings
 from app.core.errors import AppException
 from app.core.logging import get_logger, setup_logging
 from app.db.database import SessionLocal, init_db
-from app.db.models import DocumentChunkRecord, DocumentRecord
-from app.schemas.document import TextChunk
+from app.retrieval.sparse_bm25 import sync_bm25_index_from_db
 
 _perf_logger = get_logger("app.perf")
 
@@ -111,31 +110,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
 
         with SessionLocal() as db:
-            rows = (
-                db.query(DocumentChunkRecord)
-                .join(DocumentRecord, DocumentChunkRecord.document_id == DocumentRecord.id)
-                .filter(DocumentRecord.is_deleted.is_(False), DocumentRecord.status == "completed")
-                .all()
-            )
-            if rows:
-                chunks = [
-                    TextChunk(
-                        chunk_id=r.id,
-                        document_id=r.document_id,
-                        text=r.text,
-                        chunk_index=r.chunk_index,
-                        page_number=r.page_number,
-                        char_count=r.char_count,
-                        metadata={
-                            **(r.metadata_json or {}),
-                            "user_id": r.owner_id,
-                            "workspace_id": r.workspace_id,
-                        },
-                    )
-                    for r in rows
-                ]
-                bm25_index.index_chunks(chunks)
-                logger.info(f"Hydrated BM25 index with {len(chunks)} persisted chunks.")
+            hydrated_count = sync_bm25_index_from_db(db, bm25_index)
+            if hydrated_count:
+                logger.info(f"Hydrated BM25 index with {hydrated_count} persisted chunks.")
 
         try:
             ingestion = get_ingestion_pipeline()

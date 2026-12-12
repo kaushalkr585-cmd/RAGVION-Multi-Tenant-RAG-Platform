@@ -89,10 +89,13 @@ function linkAbortSignals(
   const controller = new AbortController();
   let timedOut = false;
 
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
 
   const onExternalAbort = () => controller.abort();
   if (externalSignal) {
@@ -107,7 +110,9 @@ function linkAbortSignals(
     signal: controller.signal,
     didTimeout: () => timedOut,
     cleanup: () => {
-      clearTimeout(timer);
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
       if (externalSignal) {
         externalSignal.removeEventListener("abort", onExternalAbort);
       }
@@ -1121,24 +1126,55 @@ const WATCH_STOP_EVAL_STATUSES = new Set([
   "paused",
 ]);
 
-function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
-  if (!signal) {
-    return new Promise((resolve) => window.setTimeout(resolve, ms));
-  }
-  if (signal.aborted) {
+function abortableDelay(ms: number, signal?: AbortSignal, wakeOnVisible = false): Promise<void> {
+  if (signal?.aborted) {
     return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
   }
   return new Promise((resolve, reject) => {
-    const timer = window.setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
+    let settled = false;
+    const cleanup = () => {
       window.clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+      if (wakeOnVisible && typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityWake);
+      }
+      if (wakeOnVisible && typeof window !== "undefined") {
+        window.removeEventListener("focus", onFocusWake);
+      }
+    };
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(new DOMException("The operation was aborted.", "AbortError"));
     };
-    signal.addEventListener("abort", onAbort, { once: true });
+    const onVisibilityWake = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        finishResolve();
+      }
+    };
+    const onFocusWake = () => {
+      finishResolve();
+    };
+
+    const timer = window.setTimeout(finishResolve, ms);
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (wakeOnVisible && typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityWake);
+    }
+    if (wakeOnVisible && typeof window !== "undefined") {
+      window.addEventListener("focus", onFocusWake);
+    }
   });
 }
 
@@ -1302,10 +1338,10 @@ export async function watchEvaluationRun(
           return emitReconciled(sseResult);
         }
       } catch (err) {
-        if (err instanceof DOMException && err.name === "AbortError") {
+        if (options?.signal?.aborted) {
           throw err;
         }
-        // Cleanly fall back to bounded polling and retry SSE periodically on disconnect
+        // Cleanly fall back to bounded polling and retry SSE on disconnect or background tab throttling
       }
     }
 
@@ -1315,13 +1351,17 @@ export async function watchEvaluationRun(
       pollCyclesSinceSse += 1;
       const reconciled = emitReconciled(run);
       if (reconciled.status && WATCH_STOP_EVAL_STATUSES.has(reconciled.status)) return reconciled;
-      await abortableDelay(1500, options?.signal);
+      await abortableDelay(1500, options?.signal, true);
     } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") {
+      if (options?.signal?.aborted) {
         throw error;
       }
       pollCyclesSinceSse += 1;
+      const isTransientAbort =
+        (error instanceof DOMException || error instanceof Error) &&
+        error.name === "AbortError";
       const retryable =
+        isTransientAbort ||
         !(error instanceof ApiError) ||
         error.status === 408 ||
         error.status === 429 ||
@@ -1329,7 +1369,7 @@ export async function watchEvaluationRun(
       if (!retryable) throw error;
       consecutiveFailures += 1;
       const delay = Math.min(10000, 1500 * 2 ** Math.min(consecutiveFailures, 3));
-      await abortableDelay(delay, options?.signal);
+      await abortableDelay(delay, options?.signal, true);
     }
   }
 }

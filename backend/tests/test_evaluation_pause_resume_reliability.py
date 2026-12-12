@@ -13,13 +13,18 @@ from fastapi.testclient import TestClient
 from app.api.v1.evaluation import _execute_evaluation_run
 from app.db.database import SessionLocal
 from app.db.models import (
+    DocumentChunkRecord,
+    DocumentRecord,
     EvaluationCaseRecord,
     EvaluationRunRecord,
     EvaluationTransitionRecord,
+    Workspace,
 )
 import app.evaluation.evaluator as evaluator_module
 from app.evaluation.evaluator import RAGEvaluator
 from app.evaluation.progress import run_control
+from app.retrieval.sparse_bm25 import BM25Index, sync_bm25_index_from_db
+from app.schemas.chat import RetrievedChunk
 from app.schemas.evaluation import MetricScore
 from app.worker import claim_next_run, recover_stale_runs
 from tests.helpers import register_and_login
@@ -678,3 +683,178 @@ async def test_m_worker_exception_logs_worker_failure_without_user_pause(
         assert tr is not None
         assert tr.trigger_source == "WORKER_FAILURE"
         assert tr.exception_details and "Fatal worker dependency failure" in tr.exception_details
+
+
+@pytest.mark.asyncio
+async def test_n_worker_syncs_bm25_and_resumes_unfinished_bm25_strategy_to_completion(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TEST N: Multi-process worker with empty BM25Index hydrates workspace DB chunks and completes paused/resumed BM25 cases."""
+    _patch_eval_settings(monkeypatch)
+    base = TestClient(client.app)
+    uid, headers = register_and_login(base, name="Owner BM25 Sync")
+
+    with SessionLocal() as db:
+        ws = db.query(Workspace).filter(Workspace.owner_id == uid).first()
+        ws_id = ws.id if ws else f"ws-bm25-{uuid4().hex[:8]}"
+        if not ws:
+            db.add(Workspace(id=ws_id, owner_id=uid, name="BM25 Sync Workspace"))
+            db.flush()
+        doc_id = f"doc-bm25-{uuid4().hex[:8]}"
+        deleted_doc_id = f"doc-bm25-del-{uuid4().hex[:8]}"
+        chunk_id = f"chunk-bm25-{uuid4().hex[:8]}"
+        doc = DocumentRecord(
+            id=doc_id,
+            owner_id=uid,
+            workspace_id=ws_id,
+            filename="bm25_handbook.pdf",
+            file_type="pdf",
+            sha256_hash="abc123",
+            status="completed",
+            chunk_count=1,
+            embedding_status="completed",
+            is_deleted=False,
+        )
+        deleted_doc = DocumentRecord(
+            id=deleted_doc_id,
+            owner_id=uid,
+            workspace_id=ws_id,
+            filename="old.pdf",
+            file_type="pdf",
+            sha256_hash="def456",
+            status="completed",
+            chunk_count=1,
+            embedding_status="completed",
+            is_deleted=True,
+        )
+        db.add_all([doc, deleted_doc])
+        db.flush()
+        db.add(
+            DocumentChunkRecord(
+                id=chunk_id,
+                document_id=doc_id,
+                owner_id=uid,
+                workspace_id=ws_id,
+                chunk_index=0,
+                page_number=1,
+                text="Question handbook: Ragvion benchmark case retention window is 180 days.",
+                char_count=71,
+                metadata_json={"filename": "bm25_handbook.pdf"},
+            )
+        )
+        db.commit()
+
+    ds_id = _create_dataset(base, headers, 3, "BM25SyncDataset")
+    run_id = base.post(
+        f"/api/v1/evaluation/benchmark?dataset_id={ds_id}&workspace_id={ws_id}",
+        json={"strategies": ["dense", "bm25"], "top_k": 2},
+        headers=headers,
+    ).json()["benchmark_id"]
+
+    # Seed dense: 3/3 completed and bm25: 0/3 failed (simulating pre-fix 60/80 stuck on BM25)
+    with SessionLocal() as db:
+        row = db.get(EvaluationRunRecord, run_id)
+        assert row is not None
+        state = dict(row.metrics_json or {})
+        statuses = dict(state.get("case_statuses") or {})
+        dense_results = []
+        failed_list = []
+        for idx, sample in enumerate(state.get("samples_snapshot") or []):
+            sid = sample["id"]
+            dense_key = f"dense:{sid}"
+            bm25_key = f"bm25:{sid}"
+            statuses[dense_key] = {**(statuses.get(dense_key) or {}), "status": "completed", "stage": "Completed"}
+            statuses[bm25_key] = {**(statuses.get(bm25_key) or {}), "status": "failed", "error": "TypeError", "stage": "Failed"}
+            failed_list.append({"case_id": sid, "strategy": "bm25", "error": "TypeError"})
+            dense_results.append(
+                {
+                    "sample_id": sid,
+                    "question": sample["question"],
+                    "ground_truth": sample["ground_truth"],
+                    "generated_answer": "Dense answer [Source 1]",
+                    "retrieved_contexts": ["Dense context"],
+                    "retrieval_strategy": "dense",
+                    "latency_ms": 100.0 + idx,
+                    "faithfulness": 0.9,
+                    "answer_relevance": 0.9,
+                    "context_precision": 0.9,
+                    "context_recall": 0.9,
+                    "semantic_similarity": 0.9,
+                    "passed": True,
+                }
+            )
+        state["detailed_results"] = dense_results
+        state["failed_cases"] = failed_list
+        state["case_statuses"] = statuses
+        row.metrics_json = state
+        db.commit()
+
+    # Pause then resume -> must recover unfinished/failed BM25 cases using DB-hydrated BM25Index
+    pause_res = base.post(f"/api/v1/evaluation/runs/{run_id}/pause", headers=headers)
+    assert pause_res.status_code == 200
+
+    empty_bm25 = BM25Index()
+    seen_bm25_counts: list[int] = []
+    seen_strategies: list[str] = []
+
+    class _SyncRetriever:
+        def __init__(self, bm25_index: BM25Index) -> None:
+            self.bm25_index = bm25_index
+
+    class _SyncOrchestrator:
+        def __init__(self, bm25_index: BM25Index) -> None:
+            self.bm25_index = bm25_index
+
+        async def ainvoke(self, graph_input):
+            seen_strategies.append(graph_input["strategy"])
+            hits = self.bm25_index.search(
+                query=graph_input["query"],
+                top_k=graph_input.get("top_k", 2),
+                user_id=graph_input["user_id"],
+                workspace_id=graph_input.get("workspace_id"),
+            )
+            seen_bm25_counts.append(len(hits))
+            return {
+                "answer": "Answer [Source 1]",
+                "retrieved_chunks": hits
+                or [
+                    RetrievedChunk(
+                        chunk_id="fallback",
+                        document_id=doc_id,
+                        text="fallback",
+                        score=0.5,
+                        filename="bm25_handbook.pdf",
+                        chunk_index=0,
+                        retrieval_method="bm25",
+                    )
+                ],
+                "guardrail_report": SimpleNamespace(response_mode="document_grounded"),
+            }
+
+    assert base.post(f"/api/v1/evaluation/runs/{run_id}/resume", headers=headers).status_code == 202
+    claimed = claim_next_run("worker-bm25-hydrate")
+    assert claimed is not None
+
+    evaluator = RAGEvaluator(
+        orchestrator=_SyncOrchestrator(empty_bm25),  # type: ignore[arg-type]
+        retriever=_SyncRetriever(empty_bm25),  # type: ignore[arg-type]
+        metrics_evaluator=_StubMetrics(),  # type: ignore[arg-type]
+    )
+    assert empty_bm25.count() == 0
+    await asyncio.wait_for(_execute_evaluation_run(*claimed, evaluator, "worker-bm25-hydrate"), timeout=15.0)
+
+    final_view = base.get(f"/api/v1/evaluation/runs/{run_id}", headers=headers).json()
+    assert final_view["status"] == "completed"
+    assert final_view["progress"]["completed_cases"] == 6
+    assert final_view["progress"]["strategy_progress"]["bm25"]["completed"] == 3
+    assert set(seen_strategies) == {"bm25"}
+    assert len(seen_bm25_counts) == 3
+    assert empty_bm25.count() >= 1
+    assert all(c >= 1 for c in seen_bm25_counts)
+
+    # Purging soft-deleted doc chunks leaves live chunks intact
+    with SessionLocal() as db:
+        db.query(DocumentRecord).filter(DocumentRecord.id == doc_id).update({"is_deleted": True})
+        db.commit()
+        remaining = sync_bm25_index_from_db(db, empty_bm25, owner_id=uid, workspace_id=ws_id)
+        assert remaining == 0

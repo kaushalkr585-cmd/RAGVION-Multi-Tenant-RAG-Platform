@@ -692,11 +692,6 @@ export function TelemetryView({
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted mt-1 font-mono tabular-nums">
                   <span>Active: {activeTimeFormatted}{isPaused ? " (frozen)" : ""}</span>
                   {etaFormatted !== null && <span>Estimated remaining: {etaFormatted}</span>}
-                  {prog.stage && (isActive || isPaused) && (
-                    <span className="font-sans text-muted/90 truncate max-w-[340px]">
-                      {prog.stage}
-                    </span>
-                  )}
                 </div>
               </div>
 

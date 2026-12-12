@@ -509,10 +509,14 @@ class RAGEvaluator:
 
             heartbeat_task = asyncio.create_task(heartbeat())
             try:
+                provider_wait_extra = (
+                    getattr(settings, "EVALUATION_PROVIDER_WAIT_TIMEOUT_SECONDS", 0.0)
+                    if self.evaluation_provider_name == "Groq"
+                    else 0.0
+                )
                 return await asyncio.wait_for(
                     evaluate_sample(strat, sample),
-                    timeout=settings.EVALUATION_CASE_TIMEOUT_SECONDS
-                    + getattr(settings, "EVALUATION_PROVIDER_WAIT_TIMEOUT_SECONDS", 0.0),
+                    timeout=settings.EVALUATION_CASE_TIMEOUT_SECONDS + provider_wait_extra,
                 )
             except asyncio.TimeoutError:
                 groq_quota_wait = (
