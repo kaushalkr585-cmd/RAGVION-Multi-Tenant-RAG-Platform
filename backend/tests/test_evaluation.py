@@ -249,7 +249,7 @@ async def test_benchmark_resume_retries_only_failed_cases() -> None:
         GoldenSample(id=f"sample-{i}", question=f"Question {i}?", ground_truth="reference answer")
         for i in range(2)
     ]
-    request = BenchmarkRunRequest(strategies=["dense"], top_k=1)
+    request = BenchmarkRunRequest(strategies=["dense"], top_k=1, max_retries=0)
     first = await evaluator.run_benchmark(request, custom_samples=samples)
     assert first.status == "partially_completed"
     assert len(first.detailed_results) == 1
@@ -263,22 +263,47 @@ async def test_benchmark_resume_retries_only_failed_cases() -> None:
 
 
 @pytest.mark.asyncio
-async def test_benchmark_pauses_pending_cases_after_persistent_groq_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_benchmark_retries_rate_limited_cases_without_auto_pausing_remaining_cases(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(evaluator_module, "get_settings", lambda: SimpleNamespace(
         EVALUATION_MAX_CONCURRENCY=1,
         EVALUATION_CASE_TIMEOUT_SECONDS=180,
         EVALUATION_HEARTBEAT_INTERVAL_SECONDS=10,
+        EVALUATION_CASE_MAX_RETRIES=0,
+        EVALUATION_RATE_LIMIT_RETRIES=1,
+        APP_ENV="testing",
     ))
 
     class RateLimitedOrchestrator:
-        calls = 0
+        def __init__(self) -> None:
+            self.calls: dict[str, int] = {}
 
-        async def ainvoke(self, _state):
-            self.calls += 1
-            raise LLMInferenceError("Groq API rate limit reached temporarily.")
+        async def ainvoke(self, state):
+            q = state["query"]
+            self.calls[q] = self.calls.get(q, 0) + 1
+            if q == "Question 0?" and self.calls[q] == 1:
+                raise LLMInferenceError("Groq API rate limit reached temporarily.")
+            if q == "Question 1?":
+                raise LLMInferenceError("Groq API rate limit reached temporarily.")
+            return {"answer": "Recovered grounded answer", "retrieved_chunks": []}
+
+    class FakeMetrics:
+        async def evaluate_faithfulness_async(self, **_):
+            return MetricScore(metric_name="faithfulness", score=0.9, passed=True)
+
+        def evaluate_answer_relevance(self, **_):
+            return MetricScore(metric_name="answer_relevance", score=0.9, passed=True)
+
+        def evaluate_context_precision(self, **_):
+            return MetricScore(metric_name="context_precision", score=0.9, passed=True)
+
+        def evaluate_context_recall(self, **_):
+            return MetricScore(metric_name="context_recall", score=0.9, passed=True)
+
+        def evaluate_semantic_similarity(self, **_):
+            return MetricScore(metric_name="semantic_similarity", score=0.9, passed=True)
 
     orchestrator = RateLimitedOrchestrator()
-    evaluator = RAGEvaluator(orchestrator, retriever=None, metrics_evaluator=object())
+    evaluator = RAGEvaluator(orchestrator, retriever=None, metrics_evaluator=FakeMetrics())
     samples = [
         GoldenSample(id=f"sample-{i}", question=f"Question {i}?", ground_truth="reference answer")
         for i in range(3)
@@ -289,10 +314,14 @@ async def test_benchmark_pauses_pending_cases_after_persistent_groq_rate_limit(m
         custom_samples=samples,
     )
 
-    assert orchestrator.calls == 1
-    assert report.status == "failed"
-    assert report.progress["pending"] == 2
-    assert "paused" in report.failed_cases[0]["error"]
+    assert orchestrator.calls == {"Question 0?": 2, "Question 1?": 2, "Question 2?": 1}
+    assert report.status == "partially_completed"
+    assert report.lifecycle_state == "FAILED"
+    assert report.progress["pending"] == 0
+    assert report.progress["completed"] == 2
+    assert report.progress["failed"] == 1
+    assert len(report.failed_cases) == 1
+    assert "paused" not in report.failed_cases[0]["error"].lower()
 
 
 @pytest.mark.asyncio

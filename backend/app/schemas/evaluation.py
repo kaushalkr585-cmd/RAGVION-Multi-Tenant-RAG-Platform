@@ -180,6 +180,7 @@ class BenchmarkRunResponse(BaseModel):
         "failed",
         "cancelled",
     ] = "completed"
+    lifecycle_state: Optional[str] = None
     is_partial: bool = False
     started_at: Optional[str] = None
     paused_at: Optional[str] = None

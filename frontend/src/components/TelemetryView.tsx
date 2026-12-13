@@ -19,6 +19,7 @@ import {
 } from "@/components/icons";
 import {
   normalizeEvaluationCounters,
+  normalizeLifecycleStatus,
   normalizeStrategyProgress,
 } from "@/lib/evaluationSync";
 import {
@@ -529,7 +530,7 @@ export function TelemetryView({
         if (!progressSnapshot) return null;
 
         const prog = progressSnapshot.progress || {};
-        const runStatus = progressSnapshot.status || (benchmarkLoading ? "running" : "completed");
+        const runStatus = normalizeLifecycleStatus(progressSnapshot.status || (benchmarkLoading ? "running" : "completed"));
         const isPausing = pausingBenchmark || runStatus === "pausing";
         const isPaused = runStatus === "paused";
         const isResuming = runStatus === "resuming";

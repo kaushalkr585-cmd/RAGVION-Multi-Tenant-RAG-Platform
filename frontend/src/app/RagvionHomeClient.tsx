@@ -11,7 +11,8 @@ import {
   OLDER_MESSAGE_PAGE_SIZE,
 } from "@/lib/conversationCache";
 import { recordPerfMetric } from "@/lib/perfTelemetry";
-import { reconcileEvaluationSnapshot } from "@/lib/evaluationSync";
+import { reconcileEvaluationSnapshot, normalizeLifecycleStatus } from "@/lib/evaluationSync";
+import { evaluationWatcher } from "@/lib/evaluationWatcher";
 import {
   buildFallbackDocumentSuggestions,
   clearCachedDocumentSuggestionsForScope,
@@ -61,13 +62,13 @@ import {
   deleteUserAccount,
   deleteWorkspace,
   disconnectDriveConnector,
+  enqueueEvaluationBenchmark,
+  enqueueResumeEvaluationRun,
   fetchAccountProfile,
   fetchDocumentSuggestions,
   fetchEvaluationHistoryStats,
-  fetchEvaluationRun,
   cancelEvaluationRun,
   pauseEvaluationRun,
-  resumeEvaluationRun,
   fetchGuestDocumentSuggestions,
   fetchGuestEvalDataset,
   fetchObservabilityStats,
@@ -93,14 +94,12 @@ import {
   removeUserAvatar,
   renameConversation,
   retryDocument,
-  runEvaluationBenchmark,
   runGuestEvaluationBenchmark,
   saveUserPreferences,
   sendChatCompletion,
   streamChatCompletion,
   updateConversationState,
   updateEvalDataset,
-  watchEvaluationRun,
   submitResponseFeedback,
   submitGuestResponseFeedback,
   syncGoogleDrive,
@@ -385,8 +384,6 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [benchmarkLoading, setBenchmarkLoading] = useState(false);
   const [pausingBenchmark, setPausingBenchmark] = useState(false);
   const [cancellingBenchmark, setCancellingBenchmark] = useState(false);
-  const benchmarkWatchAbortRef = useRef<AbortController | null>(null);
-  const benchmarkWatchRunIdRef = useRef<string | null>(null);
   const pauseInFlightRef = useRef(false);
   const cancelInFlightRef = useRef(false);
   const resumeInFlightRef = useRef(false);
@@ -771,6 +768,14 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     loadedConversationIdsRef.current.clear();
     setConversationsLoading(false);
     setActiveSessionId("");
+    evaluationWatcher.stopLocalWatch(true);
+    setRuns([]);
+    setBenchmarkProgress(null);
+    setBenchmarkReport(null);
+    setActiveEvaluationRunId(null);
+    setPausingBenchmark(false);
+    setCancellingBenchmark(false);
+    setBenchmarkLoading(false);
   };
 
   const loadWorkspaceData = useCallback(
@@ -855,6 +860,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
           else setGlobalError(error instanceof Error ? error.message : "Couldn’t load archived conversations.");
         });
       await Promise.all([docsRequest, recentRequest, archivedRequest]);
+      void listEvalRuns(wsId)
+        .then((wsRuns) => {
+          if (isCurrent()) setRuns(wsRuns);
+        })
+        .catch(() => {});
     },
     []
   );
@@ -1180,13 +1190,13 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }
   };
 
-  const loadTelemetry = useCallback(async () => {
+  const loadTelemetry = useCallback(async (wsId: string = activeWorkspaceIdRef.current) => {
     if (!isAuthenticated) return;
     const [s, t, ds, r, historyStats, gs] = await Promise.all([
       fetchObservabilityStats().catch(() => null),
       fetchRecentTraces(25).catch(() => []),
       listEvalDatasets().catch(() => []),
-      listEvalRuns().catch(() => []),
+      listEvalRuns(wsId || undefined).catch(() => []),
       fetchEvaluationHistoryStats().catch(() => null),
       fetchGuestEvalDataset().catch(() => []),
     ]);
@@ -1221,212 +1231,100 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     if (activeTab === "eval") {
       if (!evalTabLoadedRef.current) {
         evalTabLoadedRef.current = true;
-        void loadTelemetry();
+        void loadTelemetry(activeWorkspaceIdRef.current);
       }
     } else {
       evalTabLoadedRef.current = false;
     }
   }, [activeTab, bootstrapping, isGuest, refreshDriveFiles, loadTelemetry, benchmarkReport, benchmarkLoading]);
 
+  // Subscribe to module-level evaluation watcher cleanly (component unmount never pauses/cancels backend runs)
   useEffect(() => {
-    return () => {
-      benchmarkWatchAbortRef.current?.abort();
-      benchmarkWatchAbortRef.current = null;
-      benchmarkWatchRunIdRef.current = null;
-    };
+    return evaluationWatcher.subscribe((watchState) => {
+      const snap = watchState.snapshot;
+      if (snap) {
+        setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, snap));
+        const st = normalizeLifecycleStatus(snap.status);
+        if (st === "pausing") {
+          setPausingBenchmark(true);
+        } else if (["paused", "running", "resuming", "completed", "partially_completed", "failed", "cancelled"].includes(st)) {
+          setPausingBenchmark(false);
+        }
+        if (st === "cancelling" || st === "cancellation_requested") {
+          setCancellingBenchmark(true);
+        } else if (["cancelled", "completed", "partially_completed", "failed", "paused"].includes(st)) {
+          setCancellingBenchmark(false);
+        }
+        if (st === "paused") {
+          setActiveEvaluationRunId(snap.benchmark_id);
+        } else if (["completed", "partially_completed", "failed", "cancelled"].includes(st)) {
+          setBenchmarkReport(snap);
+          setActiveEvaluationRunId(null);
+        } else {
+          setActiveEvaluationRunId(snap.benchmark_id);
+        }
+      }
+      setBenchmarkLoading(watchState.isWatching);
+      if (watchState.error) {
+        setGlobalError(watchState.error);
+      }
+    });
   }, []);
 
   useEffect(() => {
     if (!isAuthenticated) {
-      if (benchmarkWatchAbortRef.current) {
-        benchmarkWatchAbortRef.current.abort();
-        benchmarkWatchAbortRef.current = null;
-        benchmarkWatchRunIdRef.current = null;
-      }
+      evaluationWatcher.stopLocalWatch(true);
       return;
     }
+
+    const toSnapshot = (run: EvaluationRunSummary): BenchmarkRunResponse => ({
+      benchmark_id: run.id,
+      timestamp: run.started_at || run.created_at,
+      total_test_samples: Number(run.configuration?.total_samples || run.progress?.total_cases || 0),
+      strategy_summaries: run.strategy_summaries || [],
+      recommended_strategy: run.recommended_strategy || "",
+      summary_markdown_table: "",
+      status: run.status as BenchmarkRunResponse["status"],
+      lifecycle_state: run.lifecycle_state ?? undefined,
+      is_partial: run.is_partial,
+      started_at: run.started_at,
+      paused_at: run.paused_at,
+      resumed_at: run.resumed_at,
+      active_execution_seconds: run.active_execution_seconds,
+      paused_duration_seconds: run.paused_duration_seconds,
+      wall_clock_seconds: run.wall_clock_seconds,
+      cancel_requested_at: run.cancel_requested_at,
+      cancelled_at: run.cancelled_at,
+      completed_at: run.completed_at,
+      lifecycle_epoch: run.lifecycle_epoch,
+      last_transition_source: run.last_transition_source,
+      last_transition_reason: run.last_transition_reason,
+      progress: run.progress,
+      error_details: run.error_details,
+    });
 
     const activeRun = runs.find((run) =>
-      ["queued", "running", "pausing", "resuming", "cancelling", "cancellation_requested"].includes(run.status)
+      ["queued", "running", "pausing", "pause_requested", "resuming", "resume_requested", "cancelling", "cancellation_requested"].includes(run.status)
     );
-    if (!activeRun) {
-      const pausedRun = runs[0]?.status === "paused" ? runs[0] : null;
-      if (pausedRun && activeEvaluationRunId !== pausedRun.id && !benchmarkWatchAbortRef.current) {
-        setActiveEvaluationRunId(pausedRun.id);
-        setPausingBenchmark(false);
-        setCancellingBenchmark(false);
-        setBenchmarkProgress((prev) => {
-          if (prev && prev.benchmark_id === pausedRun.id) return prev;
-          return {
-            benchmark_id: pausedRun.id,
-            timestamp: pausedRun.started_at || pausedRun.created_at,
-            total_test_samples: Number((pausedRun as any).configuration?.total_samples || pausedRun.progress?.total_cases || 0),
-            strategy_summaries: pausedRun.strategy_summaries || [],
-            recommended_strategy: pausedRun.recommended_strategy || "",
-            summary_markdown_table: "",
-            status: "paused",
-            is_partial: pausedRun.is_partial ?? true,
-            started_at: pausedRun.started_at,
-            paused_at: pausedRun.paused_at,
-            resumed_at: pausedRun.resumed_at,
-            active_execution_seconds: pausedRun.active_execution_seconds,
-            paused_duration_seconds: pausedRun.paused_duration_seconds,
-            wall_clock_seconds: pausedRun.wall_clock_seconds,
-            cancel_requested_at: pausedRun.cancel_requested_at,
-            cancelled_at: pausedRun.cancelled_at,
-            completed_at: pausedRun.completed_at,
-            lifecycle_epoch: pausedRun.lifecycle_epoch,
-            last_transition_source: pausedRun.last_transition_source,
-            last_transition_reason: pausedRun.last_transition_reason,
-            progress: pausedRun.progress,
-            error_details: pausedRun.error_details,
-          };
-        });
-      }
+    if (activeRun) {
+      evaluationWatcher.startWatch(activeRun.id, {
+        workspaceId: activeWorkspaceIdRef.current || undefined,
+        initialSnapshot: toSnapshot(activeRun),
+        onSettled: async () => {
+          await loadTelemetry(activeWorkspaceIdRef.current);
+        },
+      });
       return;
     }
 
-    // Do not abort or duplicate an already-running watcher for this same runId
-    if (benchmarkWatchAbortRef.current && benchmarkWatchRunIdRef.current === activeRun.id) {
-      return;
+    const pausedRun = runs[0]?.status === "paused" ? runs[0] : null;
+    if (pausedRun) {
+      const watchState = evaluationWatcher.getState();
+      if (!watchState.isWatching && watchState.runId !== pausedRun.id) {
+        evaluationWatcher.reconcileSnapshot(toSnapshot(pausedRun));
+      }
     }
-    if (benchmarkLoading) return;
-
-    benchmarkWatchAbortRef.current?.abort();
-    const controller = new AbortController();
-    benchmarkWatchAbortRef.current = controller;
-    benchmarkWatchRunIdRef.current = activeRun.id;
-
-    setBenchmarkLoading(true);
-    setActiveEvaluationRunId(activeRun.id);
-    setPausingBenchmark(activeRun.status === "pausing");
-    setCancellingBenchmark(
-      activeRun.status === "cancelling" || activeRun.status === "cancellation_requested"
-    );
-    const initialSnap: BenchmarkRunResponse = {
-      benchmark_id: activeRun.id,
-      timestamp: activeRun.started_at || activeRun.created_at,
-      total_test_samples: Number((activeRun as any).configuration?.total_samples || 0),
-      strategy_summaries: activeRun.strategy_summaries || [],
-      recommended_strategy: activeRun.recommended_strategy || "",
-      summary_markdown_table: "",
-      status: activeRun.status as BenchmarkRunResponse["status"],
-      is_partial: activeRun.is_partial,
-      started_at: activeRun.started_at,
-      paused_at: activeRun.paused_at,
-      resumed_at: activeRun.resumed_at,
-      active_execution_seconds: activeRun.active_execution_seconds,
-      paused_duration_seconds: activeRun.paused_duration_seconds,
-      wall_clock_seconds: activeRun.wall_clock_seconds,
-      cancel_requested_at: activeRun.cancel_requested_at,
-      cancelled_at: activeRun.cancelled_at,
-      completed_at: activeRun.completed_at,
-      lifecycle_epoch: activeRun.lifecycle_epoch,
-      last_transition_source: activeRun.last_transition_source,
-      last_transition_reason: activeRun.last_transition_reason,
-      progress: activeRun.progress,
-      error_details: activeRun.error_details,
-    };
-    setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, initialSnap));
-
-    void watchEvaluationRun(
-      activeRun.id,
-      (progress) => {
-        setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, progress));
-        if (progress.status === "pausing") {
-          setPausingBenchmark(true);
-        } else if (progress.status === "paused" || progress.status === "running" || progress.status === "resuming") {
-          setPausingBenchmark(false);
-        }
-        if (progress.status === "cancelling" || progress.status === "cancellation_requested") {
-          setCancellingBenchmark(true);
-        }
-      },
-      { signal: controller.signal, initialSnapshot: initialSnap }
-    ).then(async (report) => {
-      setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, report));
-      setPausingBenchmark(false);
-      setCancellingBenchmark(false);
-      if (report.status === "paused") {
-        setActiveEvaluationRunId(report.benchmark_id);
-      } else {
-        setBenchmarkReport(report);
-        setActiveEvaluationRunId(null);
-      }
-      await loadTelemetry();
-    }).catch((err: any) => {
-      if (err instanceof DOMException && err.name === "AbortError") return;
-      setActiveEvaluationRunId(null);
-      setPausingBenchmark(false);
-      setCancellingBenchmark(false);
-      setGlobalError(err?.message || "Could not reconnect to the evaluation run.");
-    }).finally(() => {
-      if (benchmarkWatchAbortRef.current === controller) {
-        benchmarkWatchAbortRef.current = null;
-        benchmarkWatchRunIdRef.current = null;
-      }
-      setBenchmarkLoading(false);
-    });
-  }, [activeEvaluationRunId, benchmarkLoading, isAuthenticated, loadTelemetry, runs]);
-
-  useEffect(() => {
-    if (!isAuthenticated || typeof document === "undefined" || typeof window === "undefined") {
-      return;
-    }
-    let disposed = false;
-    let lastReconcileAt = 0;
-
-    const handleResumeVisibility = () => {
-      if (disposed) return;
-      if (document.visibilityState !== "visible") return;
-      const nowMs = Date.now();
-      if (nowMs - lastReconcileAt < 1200) return;
-      lastReconcileAt = nowMs;
-
-      if (activeEvaluationRunId) {
-        void fetchEvaluationRun(activeEvaluationRunId)
-          .then(async (latest) => {
-            if (disposed) return;
-            setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, latest));
-            const st = latest.status;
-            if (st === "pausing") {
-              setPausingBenchmark(true);
-            } else if (st === "paused" || st === "running" || st === "resuming") {
-              setPausingBenchmark(false);
-            }
-            if (st === "cancelling" || st === "cancellation_requested") {
-              setCancellingBenchmark(true);
-            } else if (st === "cancelled" || st === "completed" || st === "partially_completed" || st === "failed") {
-              setPausingBenchmark(false);
-              setCancellingBenchmark(false);
-              setBenchmarkReport(latest);
-              setActiveEvaluationRunId(null);
-              await loadTelemetry();
-            } else if (!benchmarkWatchAbortRef.current) {
-              await loadTelemetry();
-            }
-          })
-          .catch(() => {
-            if (!disposed && activeTab === "eval") {
-              void loadTelemetry();
-            }
-          });
-        return;
-      }
-
-      if (activeTab === "eval") {
-        void loadTelemetry();
-      }
-    };
-
-    document.addEventListener("visibilitychange", handleResumeVisibility);
-    window.addEventListener("focus", handleResumeVisibility);
-    return () => {
-      disposed = true;
-      document.removeEventListener("visibilitychange", handleResumeVisibility);
-      window.removeEventListener("focus", handleResumeVisibility);
-    };
-  }, [activeEvaluationRunId, activeTab, isAuthenticated, loadTelemetry]);
+  }, [isAuthenticated, loadTelemetry, runs]);
 
   const handleSelectTab = useCallback((tab: ActiveTab) => {
     setActiveTab(tab);
@@ -1456,6 +1354,14 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     if (!isAuthenticated) return;
     activeWorkspaceIdRef.current = wsId;
     setActiveWorkspaceId(wsId);
+    evaluationWatcher.stopLocalWatch(true);
+    setRuns([]);
+    setBenchmarkProgress(null);
+    setBenchmarkReport(null);
+    setActiveEvaluationRunId(null);
+    setPausingBenchmark(false);
+    setCancellingBenchmark(false);
+    setBenchmarkLoading(false);
     if (routeConversationIdRef.current) {
       navigateConversationRoute(null, { replace: true });
     }
@@ -2566,6 +2472,14 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     loadedConversationIdsRef.current.clear();
     setConversationsLoading(false);
     setActiveSessionId("");
+    evaluationWatcher.stopLocalWatch(true);
+    setRuns([]);
+    setBenchmarkProgress(null);
+    setBenchmarkReport(null);
+    setActiveEvaluationRunId(null);
+    setPausingBenchmark(false);
+    setCancellingBenchmark(false);
+    setBenchmarkLoading(false);
     if (routeConversationIdRef.current) navigateConversationRoute(null, { replace: true });
     setActiveTab("ask");
   };
@@ -2591,6 +2505,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setHasOlderById({});
     loadedConversationIdsRef.current.clear();
     setConversationsLoading(false);
+    evaluationWatcher.stopLocalWatch(true);
+    setRuns([]);
+    setBenchmarkProgress(null);
+    setBenchmarkReport(null);
+    setActiveEvaluationRunId(null);
     router.replace("/auth?mode=login");
   };
 
@@ -3046,76 +2965,33 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 setGlobalError(null);
                 setPausingBenchmark(false);
                 setCancellingBenchmark(false);
-                benchmarkWatchAbortRef.current?.abort();
-                const controller = new AbortController();
-                benchmarkWatchAbortRef.current = controller;
-                benchmarkWatchRunIdRef.current = null;
-                setBenchmarkLoading(true);
                 try {
                   if (isGuest) {
-                    const rep = await runGuestEvaluationBenchmark();
-                    setBenchmarkReport(rep);
+                    setBenchmarkLoading(true);
+                    try {
+                      const rep = await runGuestEvaluationBenchmark();
+                      setBenchmarkReport(rep);
+                    } finally {
+                      setBenchmarkLoading(false);
+                    }
                   } else {
-                    const rep = await runEvaluationBenchmark(
-                      dsId,
-                      activeWorkspaceId || undefined,
-                      (progress) => {
-                        benchmarkWatchRunIdRef.current = progress.benchmark_id;
-                        setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, progress));
-                        if (
-                          progress.status === "queued" ||
-                          progress.status === "running" ||
-                          progress.status === "pausing" ||
-                          progress.status === "paused" ||
-                          progress.status === "resuming" ||
-                          progress.status === "cancelling" ||
-                          progress.status === "cancellation_requested"
-                        ) {
-                          setActiveEvaluationRunId(progress.benchmark_id);
-                        }
-                        if (progress.status === "pausing") {
-                          setPausingBenchmark(true);
-                        } else if (progress.status === "paused" || progress.status === "running" || progress.status === "resuming") {
-                          setPausingBenchmark(false);
-                        }
-                        if (
-                          progress.status === "cancelling" ||
-                          progress.status === "cancellation_requested"
-                        ) {
-                          setCancellingBenchmark(true);
+                    const wsId = activeWorkspaceId || undefined;
+                    setBenchmarkLoading(true);
+                    const queued = await enqueueEvaluationBenchmark(dsId, wsId);
+                    evaluationWatcher.startWatch(queued.benchmark_id, {
+                      workspaceId: wsId,
+                      initialSnapshot: queued,
+                      onSettled: async (rep) => {
+                        await loadTelemetry(wsId || "");
+                        if (rep.status === "failed") {
+                          setGlobalError(`Evaluation failed: ${rep.error_details || "No cases completed."}`);
                         }
                       },
-                      { signal: controller.signal }
-                    );
-                    setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, rep));
-                    setPausingBenchmark(false);
-                    setCancellingBenchmark(false);
-                    if (rep.status === "paused") {
-                      setActiveEvaluationRunId(rep.benchmark_id);
-                    } else {
-                      setBenchmarkReport(rep);
-                      setActiveEvaluationRunId(null);
-                    }
-                    await loadTelemetry();
-                    if (rep.status === "failed") {
-                      setGlobalError(`Evaluation failed: ${rep.error_details || "No cases completed."}`);
-                    }
+                    });
                   }
                 } catch (err: any) {
-                  if (!(err instanceof DOMException && err.name === "AbortError")) {
-                    setActiveEvaluationRunId(null);
-                    setPausingBenchmark(false);
-                    setCancellingBenchmark(false);
-                    setGlobalError(err?.message || "Evaluation benchmark failed");
-                  }
-                } finally {
-                  if (benchmarkWatchAbortRef.current === controller) {
-                    benchmarkWatchAbortRef.current = null;
-                    benchmarkWatchRunIdRef.current = null;
-                  }
-                  setPausingBenchmark(false);
-                  setCancellingBenchmark(false);
                   setBenchmarkLoading(false);
+                  setGlobalError(err?.message || "Evaluation benchmark failed");
                 }
               }}
               onPauseBenchmark={activeEvaluationRunId ? async () => {
@@ -3125,14 +3001,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 setPausingBenchmark(true);
                 try {
                   const res = await pauseEvaluationRun(activeEvaluationRunId, activeWorkspaceId || undefined);
-                  setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, res));
+                  evaluationWatcher.reconcileSnapshot(res);
                   if (res.status === "paused") {
-                    benchmarkWatchAbortRef.current?.abort();
-                    benchmarkWatchAbortRef.current = null;
-                    benchmarkWatchRunIdRef.current = null;
                     setPausingBenchmark(false);
                     setBenchmarkLoading(false);
-                    await loadTelemetry();
+                    await loadTelemetry(activeWorkspaceId || "");
                   }
                 } catch (err: any) {
                   setPausingBenchmark(false);
@@ -3149,16 +3022,13 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 setCancellingBenchmark(true);
                 try {
                   const res = await cancelEvaluationRun(activeEvaluationRunId, activeWorkspaceId || undefined);
-                  setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, res));
+                  evaluationWatcher.reconcileSnapshot(res);
                   if (res.status === "cancelled") {
-                    benchmarkWatchAbortRef.current?.abort();
-                    benchmarkWatchAbortRef.current = null;
-                    benchmarkWatchRunIdRef.current = null;
                     setBenchmarkReport(res);
                     setActiveEvaluationRunId(null);
                     setBenchmarkLoading(false);
                     setCancellingBenchmark(false);
-                    await loadTelemetry();
+                    await loadTelemetry(activeWorkspaceId || "");
                   }
                 } catch (err: any) {
                   setCancellingBenchmark(false);
@@ -3173,68 +3043,28 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 setGlobalError(null);
                 setPausingBenchmark(false);
                 setCancellingBenchmark(false);
-                benchmarkWatchAbortRef.current?.abort();
-                const controller = new AbortController();
-                benchmarkWatchAbortRef.current = controller;
-                benchmarkWatchRunIdRef.current = runId;
-                setBenchmarkLoading(true);
-                setActiveEvaluationRunId(runId);
+                const wsId = activeWorkspaceId || undefined;
                 try {
-                  const report = await resumeEvaluationRun(
-                    runId,
-                    (progress) => {
-                      setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, progress));
-                      if (
-                        progress.status === "queued" ||
-                        progress.status === "running" ||
-                        progress.status === "pausing" ||
-                        progress.status === "paused" ||
-                        progress.status === "resuming" ||
-                        progress.status === "cancelling" ||
-                        progress.status === "cancellation_requested"
-                      ) {
-                        setActiveEvaluationRunId(runId);
-                      }
-                      if (progress.status === "pausing") {
-                        setPausingBenchmark(true);
-                      } else if (progress.status === "paused" || progress.status === "running" || progress.status === "resuming") {
-                        setPausingBenchmark(false);
-                      }
-                      if (
-                        progress.status === "cancelling" ||
-                        progress.status === "cancellation_requested"
-                      ) {
-                        setCancellingBenchmark(true);
-                      }
-                    },
-                    { signal: controller.signal }
-                  );
-                  setBenchmarkProgress((prev) => reconcileEvaluationSnapshot(prev, report));
-                  setPausingBenchmark(false);
-                  setCancellingBenchmark(false);
-                  if (report.status === "paused") {
-                    setActiveEvaluationRunId(report.benchmark_id);
+                  const resumed = await enqueueResumeEvaluationRun(runId, { workspaceId: wsId });
+                  evaluationWatcher.reconcileSnapshot(resumed);
+                  if (
+                    resumed.status &&
+                    ["completed", "partially_completed", "failed", "cancelled"].includes(resumed.status)
+                  ) {
+                    await loadTelemetry(wsId || "");
                   } else {
-                    setBenchmarkReport(report);
-                    setActiveEvaluationRunId(null);
+                    evaluationWatcher.startWatch(runId, {
+                      workspaceId: wsId,
+                      initialSnapshot: resumed,
+                      onSettled: async () => {
+                        await loadTelemetry(wsId || "");
+                      },
+                    });
                   }
-                  await loadTelemetry();
                 } catch (err: any) {
-                  if (!(err instanceof DOMException && err.name === "AbortError")) {
-                    setActiveEvaluationRunId(null);
-                    setPausingBenchmark(false);
-                    setCancellingBenchmark(false);
-                    setGlobalError(err?.message || "Could not resume evaluation run.");
-                  }
+                  setGlobalError(err?.message || "Could not resume evaluation run.");
                 } finally {
                   resumeInFlightRef.current = false;
-                  if (benchmarkWatchAbortRef.current === controller) {
-                    benchmarkWatchAbortRef.current = null;
-                    benchmarkWatchRunIdRef.current = null;
-                  }
-                  setPausingBenchmark(false);
-                  setCancellingBenchmark(false);
-                  setBenchmarkLoading(false);
                 }
               }}
               onCreateDataset={async (payload) => {

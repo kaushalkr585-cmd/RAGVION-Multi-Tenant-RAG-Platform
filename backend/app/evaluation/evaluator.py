@@ -16,6 +16,7 @@ from app.evaluation.dataset import get_golden_samples
 from app.evaluation.metrics import RAGMetricsEvaluator
 from app.evaluation.progress import (
     aggregate_strategy_summaries,
+    canonical_lifecycle_state,
     compute_progress_snapshot,
     run_control,
 )
@@ -126,7 +127,6 @@ class RAGEvaluator:
         case_statuses_local: dict[str, dict[str, str]] = {
             k: {"status": "completed"} for k in completed_results.keys()
         }
-        pause_for_rate_limit = asyncio.Event()
         started_at = datetime.now(timezone.utc)
 
         def is_cancelled() -> bool:
@@ -144,7 +144,11 @@ class RAGEvaluator:
         max_retries = (
             int(request.max_retries)
             if getattr(request, "max_retries", None) is not None
-            else int(getattr(settings, "EVALUATION_CASE_MAX_RETRIES", 0) or 0)
+            else int(getattr(settings, "EVALUATION_CASE_MAX_RETRIES", 2) or 0)
+        )
+        rate_limit_retries = max(
+            max_retries,
+            int(getattr(settings, "EVALUATION_RATE_LIMIT_RETRIES", 2) or 0),
         )
         stall_threshold = float(getattr(settings, "EVALUATION_STALL_THRESHOLD_SECONDS", 120.0) or 120.0)
 
@@ -175,7 +179,7 @@ class RAGEvaluator:
             if is_cancelled():
                 await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
                 raise asyncio.CancelledError()
-            if is_paused() or pause_for_rate_limit.is_set():
+            if is_paused():
                 return None
             claimed_case = False
             if on_case_claim is not None:
@@ -187,14 +191,14 @@ class RAGEvaluator:
                 if is_cancelled():
                     await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
                     raise asyncio.CancelledError()
-                if is_paused() or pause_for_rate_limit.is_set():
+                if is_paused():
                     if claimed_case:
                         await update_case(
                             case_key,
                             "pending",
                             None,
                             None,
-                            "Paused at checkpoint" if is_paused() else "Deferred for provider backoff",
+                            "Paused at checkpoint",
                         )
                     return None
                 effective_eval_km = getattr(request, "knowledge_mode", None)
@@ -217,18 +221,19 @@ class RAGEvaluator:
                 if self.generation_llm:
                     graph_input["generation_llm"] = self.generation_llm
 
-                for attempt in range(1, max_retries + 2):
+                max_case_attempts = max(max_retries, rate_limit_retries) + 1
+                for attempt in range(1, max_case_attempts + 1):
                     if is_cancelled():
                         await update_case(case_key, "cancelled", None, "Cancelled", "Cancelled")
                         raise asyncio.CancelledError()
-                    if is_paused() or pause_for_rate_limit.is_set():
+                    if is_paused():
                         if claimed_case:
                             await update_case(
                                 case_key,
                                 "pending",
                                 None,
                                 None,
-                                "Paused at checkpoint" if is_paused() else "Deferred for provider backoff",
+                                "Paused at checkpoint",
                             )
                         return None
                     t0 = time.perf_counter()
@@ -398,29 +403,27 @@ class RAGEvaluator:
                             for token in ("rate limit", "rate_limit", "429", "too many requests")
                         )
                         if is_rate_limit:
-                            if attempt <= max_retries and not is_cancelled() and not is_paused():
+                            if attempt <= rate_limit_retries and not is_cancelled() and not is_paused():
+                                backoff_sec = min(12.0, 0.5 * (2 ** (attempt - 1)))
                                 logger.warning(
-                                    "Evaluation case transient rate limit; retrying cleanly",
+                                    "Evaluation case transient rate limit; retrying with backoff",
                                     extra={
                                         "evaluation_run_id": run_id or benchmark_id,
                                         "case_id": sample.id,
                                         "strategy_id": strat,
                                         "attempt_count": attempt,
+                                        "backoff_seconds": backoff_sec,
                                         "execution_duration_ms": elapsed_ms,
                                     },
                                 )
-                                await asyncio.sleep(min(2.0, 0.25 * (2 ** (attempt - 1))))
+                                await _await_with_cancel(asyncio.sleep(backoff_sec), cancel_event)
                                 continue
-                            pause_for_rate_limit.set()
                             provider = "NVIDIA Nemotron" if self.generation_llm else "Groq"
-                            error = (
-                                f"{provider} rate limit persisted after the reset retry. This run was paused; "
-                                "wait for the provider quota to reset, then resume to continue pending cases."
-                            )
+                            error = f"{provider} rate limit persisted after retries for case {sample.id}."
                             failures.append({"case_id": sample.id, "strategy": strat, "error": error[:500]})
                             await update_case(case_key, "failed", None, error[:500], "Failed")
                             logger.warning(
-                                "Evaluation case failed due to provider rate limit",
+                                "Evaluation case failed due to provider rate limit; continuing remaining cases",
                                 extra={
                                     "evaluation_run_id": run_id or benchmark_id,
                                     "case_id": sample.id,
@@ -519,24 +522,9 @@ class RAGEvaluator:
                     timeout=settings.EVALUATION_CASE_TIMEOUT_SECONDS + provider_wait_extra,
                 )
             except asyncio.TimeoutError:
-                groq_quota_wait = (
-                    self.evaluation_provider_name == "Groq"
-                    and get_groq_cooldown_remaining() >= 1
-                )
-                timed_out_during_quota_wait = groq_quota_wait or (
-                    "rate limit reset" in case_stages.get(case_key, "").lower()
-                )
-                if timed_out_during_quota_wait:
-                    pause_for_rate_limit.set()
-                    provider = "NVIDIA Nemotron" if self.generation_llm else "Groq"
-                    error = (
-                        f"{provider} quota reset took longer than the case time budget. This run was paused; "
-                        "wait for the provider quota to reset, then resume to continue pending cases."
-                    )
-                else:
-                    error = f"Case exceeded the {int(settings.EVALUATION_CASE_TIMEOUT_SECONDS)} second execution timeout."
+                error = f"Case exceeded the {int(settings.EVALUATION_CASE_TIMEOUT_SECONDS)} second execution timeout."
                 failures.append({"case_id": sample.id, "strategy": strat, "error": error})
-                await update_case(case_key, "failed", None, error, "Paused for Groq quota" if timed_out_during_quota_wait else "Timed out")
+                await update_case(case_key, "failed", None, error, "Timed out")
                 return None
             except asyncio.CancelledError:
                 raise
@@ -553,7 +541,7 @@ class RAGEvaluator:
         async def worker() -> List[Optional[SampleEvaluationResult]]:
             completed: List[Optional[SampleEvaluationResult]] = []
             while True:
-                if pause_for_rate_limit.is_set() or is_paused() or is_cancelled():
+                if is_paused() or is_cancelled():
                     return completed
                 try:
                     strat, sample = case_queue.get_nowait()
@@ -596,11 +584,19 @@ class RAGEvaluator:
             if result is not None:
                 dedup_results[f"{result.retrieval_strategy}:{result.sample_id}"] = result
         all_sample_results = list(dedup_results.values())
+        failed_keys = {f"{item['strategy']}:{item['case_id']}" for item in failures} - set(dedup_results.keys())
+        failures = [item for item in failures if f"{item['strategy']}:{item['case_id']}" in failed_keys]
         total_expected = len(request.strategies) * len(samples)
-        if is_paused() and len(all_sample_results) < total_expected:
+        if is_cancelled():
+            final_status = "cancelled"
+        elif is_paused() and len(all_sample_results) < total_expected:
             final_status = "paused"
+        elif not failures and len(dedup_results) >= total_expected:
+            final_status = "completed"
+        elif all_sample_results:
+            final_status = "partially_completed"
         else:
-            final_status = "completed" if not failures else ("partially_completed" if all_sample_results else "failed")
+            final_status = "failed"
         now_utc = datetime.now(timezone.utc)
         progress_snapshot = compute_progress_snapshot(
             run_id=run_id or benchmark_id,
@@ -638,6 +634,7 @@ class RAGEvaluator:
             recommended_strategy=recommended,
             summary_markdown_table=markdown_table,
             status=final_status,
+            lifecycle_state=canonical_lifecycle_state(final_status),
             is_partial=(final_status != "completed"),
             started_at=started_at.isoformat(),
             paused_at=now_utc.isoformat() if final_status == "paused" else None,

@@ -399,6 +399,7 @@ export interface BenchmarkRunResponse {
   recommended_strategy: string;
   summary_markdown_table: string;
   status?: EvaluationRunStatus;
+  lifecycle_state?: string | null;
   is_partial?: boolean;
   started_at?: string | null;
   paused_at?: string | null;
@@ -442,6 +443,7 @@ export interface StrategyProgressEntry {
 export interface EvaluationProgress {
   evaluation_run_id?: string;
   status?: EvaluationRunStatus;
+  lifecycle_state?: string | null;
   total?: number;
   total_cases?: number;
   completed?: number;
@@ -509,9 +511,11 @@ export interface EvaluationRunSummary {
   dataset_id?: string | null;
   recommended_strategy?: string | null;
   status: string;
+  lifecycle_state?: string | null;
   is_partial?: boolean;
   error_details?: string | null;
   strategy_summaries: StrategyBenchmarkSummary[];
+  configuration?: { workspace_id?: string | null; total_samples?: number } | null;
   progress?: EvaluationProgress;
   started_at?: string | null;
   paused_at?: string | null;

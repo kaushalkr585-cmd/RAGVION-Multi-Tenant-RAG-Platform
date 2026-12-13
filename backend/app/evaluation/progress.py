@@ -42,6 +42,28 @@ VALID_RUN_TRANSITIONS: Dict[str, Set[str]] = {
     "completed": set(),
 }
 
+CANONICAL_LIFECYCLE_MAP: Dict[str, str] = {
+    "created": "QUEUED",
+    "queued": "QUEUED",
+    "running": "RUNNING",
+    "pausing": "PAUSE_REQUESTED",
+    "pause_requested": "PAUSE_REQUESTED",
+    "paused": "PAUSED",
+    "resuming": "RESUME_REQUESTED",
+    "resume_requested": "RESUME_REQUESTED",
+    "cancelling": "CANCELLING",
+    "cancellation_requested": "CANCELLING",
+    "cancelled": "CANCELLED",
+    "completed": "COMPLETED",
+    "partially_completed": "FAILED",
+    "failed": "FAILED",
+}
+
+
+def canonical_lifecycle_state(status: Optional[str]) -> str:
+    """Map internal evaluation run status strings to canonical uppercase lifecycle state names."""
+    return CANONICAL_LIFECYCLE_MAP.get(str(status or "queued").lower(), "QUEUED")
+
 VALID_CASE_TRANSITIONS: Dict[str, Set[str]] = {
     "pending": {"running", "cancelled", "skipped"},
     "running": {"completed", "failed", "cancelled", "skipped", "pending"},
@@ -412,6 +434,7 @@ def compute_progress_snapshot(
     return {
         "evaluation_run_id": run_id,
         "status": run_status,
+        "lifecycle_state": canonical_lifecycle_state(run_status),
         # Canonical counters
         "total": total_cases,
         "total_cases": total_cases,

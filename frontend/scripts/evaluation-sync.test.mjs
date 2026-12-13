@@ -166,8 +166,12 @@ test("Pause icon font subset and MaterialIcon/button rendering do not trigger st
   assert.ok(!telemetrySrc.includes("prog.stage"), "TelemetryView must not display internal stage/active timer string");
 });
 
-test("Evaluation watcher survives app tab switches, browser visibility changes, and timeoutMs=0 SSE", async () => {
+test("Evaluation watcher has zero visibility/focus/unmount abort hooks and survives tab/SSE disconnects", async () => {
   const apiSrc = await readFile(new URL("../src/lib/api.ts", import.meta.url), "utf8");
+  const homeSrc = await readFile(new URL("../src/app/RagvionHomeClient.tsx", import.meta.url), "utf8");
+  const telemetrySrc = await readFile(new URL("../src/components/TelemetryView.tsx", import.meta.url), "utf8");
+  const watcherSrc = await readFile(new URL("../src/lib/evaluationWatcher.ts", import.meta.url), "utf8");
+
   assert.ok(
     apiSrc.includes("if (timeoutMs > 0)"),
     "linkAbortSignals must skip creating a timer when timeoutMs <= 0 so SSE streams do not self-abort"
@@ -176,24 +180,107 @@ test("Evaluation watcher survives app tab switches, browser visibility changes, 
     apiSrc.includes("options?.signal?.aborted") && apiSrc.includes("isTransientAbort"),
     "watchEvaluationRun must ignore transient background AbortError when caller signal is not aborted"
   );
+
+  // Requirement Section 2: Audit & remove all visibility, focus, blur, pagehide, beforeunload, and unmount AbortController hooks
+  for (const [label, src] of [
+    ["api.ts", apiSrc],
+    ["RagvionHomeClient.tsx", homeSrc],
+    ["TelemetryView.tsx", telemetrySrc],
+    ["evaluationWatcher.ts", watcherSrc],
+  ]) {
+    assert.ok(!src.includes("visibilitychange"), `${label} must not listen to visibilitychange`);
+    assert.ok(!src.includes("document.visibilityState"), `${label} must not branch on document.visibilityState`);
+    assert.ok(!src.includes("window.addEventListener(\"focus\""), `${label} must not hook window focus for eval control`);
+    assert.ok(!src.includes("window.addEventListener(\"blur\""), `${label} must not hook window blur for eval control`);
+    assert.ok(!src.includes("beforeunload"), `${label} must not hook beforeunload for eval control`);
+    assert.ok(!src.includes("pagehide"), `${label} must not hook pagehide for eval control`);
+  }
   assert.ok(
-    apiSrc.includes("visibilitychange"),
-    "abortableDelay must wake immediately when returning to browser tab"
+    !homeSrc.includes("benchmarkWatchAbortRef"),
+    "RagvionHomeClient must delegate evaluation watching to EvaluationWatchManager rather than component-lifecycle AbortController refs"
+  );
+  assert.ok(
+    homeSrc.includes("listEvalRuns(wsId)"),
+    "RagvionHomeClient must restore persisted workspace evaluation runs on refresh/workspace load"
   );
 
-  const homeSrc = await readFile(
-    new URL("../src/app/RagvionHomeClient.tsx", import.meta.url),
-    "utf8"
+  // Test EvaluationWatchManager behavior: UI subscriber unmount never aborts or pauses active watch
+  const modSrc = watcherSrc.replace(
+    'import { watchEvaluationRun } from "./api";',
+    'const watchEvaluationRun = async () => ({ benchmark_id: "noop", timestamp: "", total_test_samples: 0, strategy_summaries: [], recommended_strategy: "", summary_markdown_table: "", status: "completed" });'
+  ).replace(
+    'import { reconcileEvaluationSnapshot } from "./evaluationSync";',
+    ""
   );
-  const watchEffectIdx = homeSrc.indexOf("const activeRun = runs.find");
-  assert.ok(watchEffectIdx > 0, "Watcher effect should exist in RagvionHomeClient");
-  const preWatchBlock = homeSrc.slice(Math.max(0, watchEffectIdx - 320), watchEffectIdx);
-  assert.ok(
-    !preWatchBlock.includes('activeTab !== "eval"'),
-    "Watcher effect must not abort active evaluation watching when switching app tabs"
+  const compiledWatcher = ts.transpileModule(
+    syncSource.replace(/export\s+/g, "") + "\n" + modSrc,
+    { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }
+  ).outputText;
+  const watcherMod = await import(
+    `data:text/javascript;base64,${Buffer.from(compiledWatcher).toString("base64")}`
   );
-  assert.ok(
-    homeSrc.includes('document.addEventListener("visibilitychange", handleResumeVisibility)'),
-    "RagvionHomeClient must reconcile evaluation run state on browser tab/window visibility restoration"
-  );
+
+  let abortedBySubscriberUnmount = false;
+  let settleCount = 0;
+  let resolveFinal;
+  const fakeWatchFn = async (runId, onProgress, options) => {
+    options?.signal?.addEventListener("abort", () => {
+      abortedBySubscriberUnmount = true;
+    });
+    onProgress?.({
+      benchmark_id: runId,
+      timestamp: "2026-12-13T00:00:00Z",
+      total_test_samples: 20,
+      strategy_summaries: [],
+      recommended_strategy: "",
+      summary_markdown_table: "",
+      status: "running",
+      lifecycle_epoch: 1,
+      last_updated: "2026-12-13T00:00:05Z",
+      progress: { total_cases: 80, completed_cases: 44, running_cases: 2, pending_cases: 34 },
+    });
+    return new Promise((resolve) => {
+      resolveFinal = resolve;
+    });
+  };
+
+  const mgr = watcherMod.createEvaluationWatcher(fakeWatchFn);
+  const seenSnapshots = [];
+  const unsubscribe = mgr.subscribe((state) => {
+    if (state.snapshot) seenSnapshots.push(state.snapshot);
+  });
+
+  mgr.startWatch("run-44", {
+    onSettled: () => {
+      settleCount += 1;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(seenSnapshots.at(-1)?.progress?.completed_cases, 44);
+  assert.equal(mgr.getState().isWatching, true);
+
+  // Simulate navigating away (component unmounts -> unsubscribe only)
+  unsubscribe();
+  assert.equal(abortedBySubscriberUnmount, false, "Component unmount must NOT abort active evaluation watcher");
+  assert.equal(mgr.getState().isWatching, true);
+
+  // Backend finishes while UI was away, then user returns and re-subscribes
+  resolveFinal({
+    benchmark_id: "run-44",
+    timestamp: "2026-12-13T00:00:00Z",
+    total_test_samples: 20,
+    strategy_summaries: [],
+    recommended_strategy: "hybrid",
+    summary_markdown_table: "",
+    status: "completed",
+    lifecycle_epoch: 1,
+    completed_at: "2026-12-13T00:02:00Z",
+    last_updated: "2026-12-13T00:02:00Z",
+    progress: { total_cases: 80, completed_cases: 80, running_cases: 0, pending_cases: 0 },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(settleCount, 1);
+  assert.equal(mgr.getState().isWatching, false);
+  assert.equal(mgr.getState().snapshot?.progress?.completed_cases, 80);
+  assert.equal(abortedBySubscriberUnmount, false);
 });

@@ -43,22 +43,34 @@ def _worker_id() -> str:
     return f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:8]}"
 
 
+def _log_background_task_result(task: asyncio.Task[None]) -> None:
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except Exception:
+        return
+    if exc is not None:
+        logger.error("Embedded evaluation background task crashed: %s", exc, exc_info=exc)
+
+
 def start_embedded_workers() -> None:
     """Start in-process evaluation worker + lease reaper on the active event loop."""
     global _embedded_stop, _embedded_tasks, _embedded_evaluator
     settings = get_settings()
     if not settings.EVALUATION_EMBEDDED_WORKER or settings.APP_ENV == "testing":
         return
-    if _embedded_tasks and any(not t.done() for t in _embedded_tasks):
+    if len(_embedded_tasks) >= 2 and all(not t.done() for t in _embedded_tasks):
         run_control.notify_worker()
         return
     _embedded_stop = asyncio.Event()
     if _embedded_evaluator is None:
         _embedded_evaluator = build_rag_evaluator()
-    _embedded_tasks = [
-        asyncio.create_task(_worker_loop(f"embedded:{_worker_id()}", _embedded_stop, _embedded_evaluator)),
-        asyncio.create_task(_lease_reaper(_embedded_stop)),
-    ]
+    worker_task = asyncio.create_task(_worker_loop(f"embedded:{_worker_id()}", _embedded_stop, _embedded_evaluator))
+    reaper_task = asyncio.create_task(_lease_reaper(_embedded_stop))
+    worker_task.add_done_callback(_log_background_task_result)
+    reaper_task.add_done_callback(_log_background_task_result)
+    _embedded_tasks = [worker_task, reaper_task]
 
 
 def ensure_embedded_worker_running() -> None:
@@ -70,8 +82,12 @@ def ensure_embedded_worker_running() -> None:
         asyncio.get_running_loop()
     except RuntimeError:
         return
-    live_worker = _embedded_tasks and len(_embedded_tasks) >= 1 and not _embedded_tasks[0].done()
-    if not live_worker:
+    live_tasks = len(_embedded_tasks) >= 2 and all(not t.done() for t in _embedded_tasks)
+    if not live_tasks:
+        for old_task in _embedded_tasks:
+            if not old_task.done():
+                old_task.cancel()
+        _embedded_tasks.clear()
         start_embedded_workers()
     else:
         run_control.notify_worker()
@@ -104,13 +120,19 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
                 scan_db.query(EvaluationRunRecord.id)
                 .filter(
                     EvaluationRunRecord.status.in_(
-                        ["running", "pausing", "cancelling", "cancellation_requested"]
+                        ["running", "pausing", "resuming", "cancelling", "cancellation_requested"]
                     ),
                     or_(
                         EvaluationRunRecord.heartbeat_at < stale_before,
                         (
                             EvaluationRunRecord.heartbeat_at.is_(None)
-                            & (EvaluationRunRecord.created_at < stale_before)
+                            & (
+                                (EvaluationRunRecord.resumed_at < stale_before)
+                                | (
+                                    EvaluationRunRecord.resumed_at.is_(None)
+                                    & (EvaluationRunRecord.created_at < stale_before)
+                                )
+                            )
                         ),
                     ),
                 )
@@ -122,13 +144,15 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
         with _get_run_lock(row_id):
             with SessionLocal() as db:
                 row = _query_run_for_update(db, row_id)
-                if row is None or row.status not in {"running", "pausing", "cancelling", "cancellation_requested"}:
+                if row is None or row.status not in {"running", "pausing", "resuming", "cancelling", "cancellation_requested"}:
                     continue
                 hb_dt = _ensure_utc(row.heartbeat_at) if row.heartbeat_at else None
+                resumed_dt = _ensure_utc(row.resumed_at) if getattr(row, "resumed_at", None) else None
                 created_dt = _ensure_utc(row.created_at)
                 is_still_stale = (
                     (hb_dt is not None and hb_dt < stale_before)
-                    or (hb_dt is None and created_dt < stale_before)
+                    or (hb_dt is None and resumed_dt is not None and resumed_dt < stale_before)
+                    or (hb_dt is None and resumed_dt is None and created_dt < stale_before)
                 )
                 if not is_still_stale:
                     # Healthy worker refreshed heartbeat concurrently; do not disturb it
@@ -210,6 +234,7 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
                         "last_heartbeat_at": now.isoformat(),
                     }
 
+                prev_run_status = row.status
                 new_epoch = old_epoch + 1
                 worker_match = (
                     EvaluationRunRecord.worker_id == old_worker_id
@@ -225,7 +250,7 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
                     update(EvaluationRunRecord)
                     .where(
                         EvaluationRunRecord.id == row.id,
-                        EvaluationRunRecord.status == "running",
+                        EvaluationRunRecord.status.in_(["running", "resuming"]),
                         EvaluationRunRecord.lifecycle_epoch == old_epoch,
                         worker_match,
                         hb_match,
@@ -260,7 +285,7 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
                         _record_run_transition(
                             db,
                             row,
-                            previous_status="running",
+                            previous_status=prev_run_status,
                             new_status="queued",
                             trigger_source="WORKER_LOST",
                             trigger_reason="Worker lease expired without heartbeat; remaining cases were requeued without marking user pause.",
@@ -380,7 +405,12 @@ async def _worker_loop(worker_id: str, stop: asyncio.Event, evaluator) -> None:
 async def _lease_reaper(stop: asyncio.Event) -> None:
     interval = max(10.0, get_settings().EVALUATION_WORKER_LEASE_SECONDS / 3)
     while not stop.is_set():
-        recover_stale_runs()
+        try:
+            await asyncio.to_thread(recover_stale_runs)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Evaluation lease reaper iteration failed")
         try:
             await asyncio.wait_for(stop.wait(), timeout=interval)
         except asyncio.TimeoutError:

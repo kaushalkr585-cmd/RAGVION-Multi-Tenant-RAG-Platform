@@ -858,3 +858,227 @@ async def test_n_worker_syncs_bm25_and_resumes_unfinished_bm25_strategy_to_compl
         db.commit()
         remaining = sync_bm25_index_from_db(db, empty_bm25, owner_id=uid, workspace_id=ws_id)
         assert remaining == 0
+
+
+@pytest.mark.asyncio
+async def test_o_44_of_80_checkpoint_with_failed_and_running_cases_resumes_cleanly_to_80(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TEST O: 80-case run stopped at 44 completed + 3 failed + 3 stale running + 30 pending resumes to 80/80 without re-running completed cases."""
+    _patch_eval_settings(monkeypatch)
+    base = TestClient(client.app)
+    _, headers = register_and_login(base, name="Owner 44 Checkpoint")
+    ds_id = _create_dataset(base, headers, 20, "FortyFourCheckpoint")
+    strategies = ["dense", "bm25", "hybrid", "hybrid_rerank"]
+
+    run_id = base.post(
+        f"/api/v1/evaluation/benchmark?dataset_id={ds_id}",
+        json={"strategies": strategies, "top_k": 2},
+        headers=headers,
+    ).json()["benchmark_id"]
+
+    # Seed 44 completed, 3 failed, 3 stale running (in BOTH JSON & EvaluationCaseRecord), 30 pending
+    with SessionLocal() as db:
+        row = db.get(EvaluationRunRecord, run_id)
+        assert row is not None
+        state = dict(row.metrics_json or {})
+        statuses = dict(state.get("case_statuses") or {})
+        detailed = []
+        failed_list = []
+        existing_cases = {
+            f"{c.strategy_id}:{c.sample_id}": c
+            for c in db.query(EvaluationCaseRecord).filter(EvaluationCaseRecord.evaluation_run_id == run_id).all()
+        }
+        idx = 0
+        for strat in strategies:
+            for sample in state.get("samples_snapshot") or []:
+                sid = sample["id"]
+                ck = f"{strat}:{sid}"
+                case_rec = existing_cases.get(ck)
+                if idx < 44:
+                    statuses[ck] = {"status": "completed", "stage": "Completed"}
+                    detailed.append(
+                        {
+                            "sample_id": sid,
+                            "question": sample["question"],
+                            "ground_truth": sample["ground_truth"],
+                            "generated_answer": "Checkpoint answer [Source 1]",
+                            "retrieved_contexts": ["Ctx"],
+                            "retrieval_strategy": strat,
+                            "latency_ms": 50.0,
+                            "faithfulness": 0.9,
+                            "answer_relevance": 0.9,
+                            "context_precision": 0.9,
+                            "context_recall": 0.9,
+                            "semantic_similarity": 0.9,
+                            "passed": True,
+                        }
+                    )
+                    if case_rec is not None:
+                        case_rec.status = "completed"
+                    else:
+                        db.add(
+                            EvaluationCaseRecord(
+                                id=f"{run_id}:{ck}",
+                                evaluation_run_id=run_id,
+                                strategy_id=strat,
+                                sample_id=sid,
+                                status="completed",
+                            )
+                        )
+                elif idx < 47:
+                    statuses[ck] = {"status": "failed", "error": "Transient error", "stage": "Failed"}
+                    failed_list.append({"case_id": sid, "strategy": strat, "error": "Transient error"})
+                    if case_rec is not None:
+                        case_rec.status = "failed"
+                        case_rec.error_details = "Transient error"
+                    else:
+                        db.add(
+                            EvaluationCaseRecord(
+                                id=f"{run_id}:{ck}",
+                                evaluation_run_id=run_id,
+                                strategy_id=strat,
+                                sample_id=sid,
+                                status="failed",
+                                error_details="Transient error",
+                            )
+                        )
+                elif idx < 50:
+                    statuses[ck] = {"status": "running", "stage": "Orphaned worker"}
+                    if case_rec is not None:
+                        case_rec.status = "running"
+                        case_rec.worker_id = "dead-worker"
+                    else:
+                        db.add(
+                            EvaluationCaseRecord(
+                                id=f"{run_id}:{ck}",
+                                evaluation_run_id=run_id,
+                                strategy_id=strat,
+                                sample_id=sid,
+                                status="running",
+                                worker_id="dead-worker",
+                            )
+                        )
+                idx += 1
+
+        state["detailed_results"] = detailed
+        state["failed_cases"] = failed_list
+        state["case_statuses"] = statuses
+        row.metrics_json = state
+        row.status = "paused"
+        row.paused_at = datetime.now(timezone.utc)
+        db.commit()
+
+    # Check exact initial checkpoint: 44/80 -> 55.0%
+    pre_view = base.get(f"/api/v1/evaluation/runs/{run_id}", headers=headers).json()
+    assert pre_view["progress"]["completed_cases"] == 44
+    assert pre_view["progress"]["failed_cases"] == 3
+    assert pre_view["progress"]["progress_percentage"] == 55.0
+    assert pre_view["lifecycle_state"] == "PAUSED"
+
+    executed_keys: list[str] = []
+
+    class _Resume44Orchestrator:
+        async def ainvoke(self, graph_input):
+            sid = graph_input["conversation_id"].split("-")[-1]
+            strat = graph_input["strategy"]
+            executed_keys.append(f"{strat}:{sid}")
+            return {"answer": "Resumed answer [Source 1]", "retrieved_chunks": []}
+
+    resume_res = base.post(f"/api/v1/evaluation/runs/{run_id}/resume", headers=headers)
+    assert resume_res.status_code == 202
+    assert resume_res.json()["status"] == "resuming"
+    assert resume_res.json()["lifecycle_state"] == "RESUME_REQUESTED"
+
+    claimed = claim_next_run("worker-resume-44")
+    assert claimed is not None
+
+    evaluator = RAGEvaluator(_Resume44Orchestrator(), retriever=None, metrics_evaluator=_StubMetrics())
+    await asyncio.wait_for(_execute_evaluation_run(*claimed, evaluator, "worker-resume-44"), timeout=25.0)
+
+    post_view = base.get(f"/api/v1/evaluation/runs/{run_id}", headers=headers).json()
+    assert post_view["status"] == "completed"
+    assert post_view["lifecycle_state"] == "COMPLETED"
+    assert post_view["progress"]["completed_cases"] == 80
+    assert post_view["progress"]["failed_cases"] == 0
+    assert post_view["progress"]["pending_cases"] == 0
+    assert post_view["progress"]["progress_percentage"] == 100.0
+    # Only the 36 non-completed cases should have executed (3 failed + 3 stale running + 30 pending)
+    assert len(executed_keys) == 36
+
+
+@pytest.mark.asyncio
+async def test_p_rate_limit_never_auto_pauses_and_multi_tenant_workspace_isolation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TEST P: Temporary rate limits never auto-pause to PAUSED, and multi-tenant workspaces remain strictly isolated."""
+    _patch_eval_settings(monkeypatch, EVALUATION_RATE_LIMIT_RETRIES=1)
+    base = TestClient(client.app)
+
+    uid_a, headers_a = register_and_login(base, name="Tenant Alpha")
+    ws_a1 = base.post("/api/v1/workspaces", json={"name": "Alpha WS1"}, headers=headers_a).json()["id"]
+    ws_a2 = base.post("/api/v1/workspaces", json={"name": "Alpha WS2"}, headers=headers_a).json()["id"]
+
+    uid_b, headers_b = register_and_login(base, name="Tenant Beta")
+    ws_b1 = base.post("/api/v1/workspaces", json={"name": "Beta WS1"}, headers=headers_b).json()["id"]
+
+    ds_a = _create_dataset(base, headers_a, 3, "AlphaDS")
+    ds_b = _create_dataset(base, headers_b, 2, "BetaDS")
+
+    run_a = base.post(
+        f"/api/v1/evaluation/benchmark?dataset_id={ds_a}&workspace_id={ws_a1}",
+        json={"strategies": ["dense"], "top_k": 1},
+        headers=headers_a,
+    ).json()["benchmark_id"]
+
+    # Cross-tenant & cross-workspace access checks
+    assert base.get(f"/api/v1/evaluation/runs/{run_a}", headers=headers_b).status_code == 404
+    assert base.post(f"/api/v1/evaluation/runs/{run_a}/pause", headers=headers_b).status_code == 404
+    assert base.post(f"/api/v1/evaluation/runs/{run_a}/resume", headers=headers_b).status_code == 404
+    assert base.post(f"/api/v1/evaluation/runs/{run_a}/cancel", headers=headers_b).status_code == 404
+    assert base.get(f"/api/v1/evaluation/runs/{run_a}?workspace_id={ws_a2}", headers=headers_a).status_code == 404
+
+    # list_evaluation_runs?workspace_id filters cleanly
+    assert any(r["id"] == run_a for r in base.get(f"/api/v1/evaluation/runs?workspace_id={ws_a1}", headers=headers_a).json())
+    assert not any(r["id"] == run_a for r in base.get(f"/api/v1/evaluation/runs?workspace_id={ws_a2}", headers=headers_a).json())
+    assert not any(r["id"] == run_a for r in base.get("/api/v1/evaluation/runs", headers=headers_b).json())
+
+    # Rate limit failure on case-00 in Tenant A must NOT pause remaining cases or set status=paused
+    seen_tenants: list[tuple[str, str | None]] = []
+
+    class _TenantOrchestrator:
+        async def ainvoke(self, graph_input):
+            seen_tenants.append((graph_input["user_id"], graph_input.get("workspace_id")))
+            if graph_input["user_id"] == uid_a and graph_input["query"] == "Question 00?":
+                raise RuntimeError("429 Too Many Requests rate limit")
+            return {"answer": "Grounded answer", "retrieved_chunks": []}
+
+    c_a = claim_next_run("worker-alpha")
+    assert c_a is not None and c_a[0] == run_a and c_a[1] == uid_a and c_a[2] == ws_a1
+    ev_a = RAGEvaluator(_TenantOrchestrator(), retriever=None, metrics_evaluator=_StubMetrics())
+    await asyncio.wait_for(_execute_evaluation_run(*c_a, ev_a, "worker-alpha"), timeout=15.0)
+
+    view_a = base.get(f"/api/v1/evaluation/runs/{run_a}?workspace_id={ws_a1}", headers=headers_a).json()
+    assert view_a["status"] == "partially_completed"
+    assert view_a["status"] != "paused"
+    assert view_a["last_transition_source"] != "AUTOMATIC_PAUSE"
+    assert view_a["progress"]["completed_cases"] == 2
+    assert view_a["progress"]["failed_cases"] == 1
+    assert view_a["progress"]["pending_cases"] == 0
+
+    # Tenant B runs independently in parallel workspace
+    run_b = base.post(
+        f"/api/v1/evaluation/benchmark?dataset_id={ds_b}&workspace_id={ws_b1}",
+        json={"strategies": ["dense"], "top_k": 1},
+        headers=headers_b,
+    ).json()["benchmark_id"]
+    c_b = claim_next_run("worker-beta")
+    assert c_b is not None and c_b[0] == run_b and c_b[1] == uid_b and c_b[2] == ws_b1
+    await asyncio.wait_for(_execute_evaluation_run(*c_b, ev_a, "worker-beta"), timeout=15.0)
+
+    view_b = base.get(f"/api/v1/evaluation/runs/{run_b}?workspace_id={ws_b1}", headers=headers_b).json()
+    assert view_b["status"] == "completed"
+    assert view_b["progress"]["completed_cases"] == 2
+    assert any(u == uid_a and w == ws_a1 for u, w in seen_tenants)
+    assert any(u == uid_b and w == ws_b1 for u, w in seen_tenants)
+    assert not any(u == uid_a and w == ws_b1 for u, w in seen_tenants)

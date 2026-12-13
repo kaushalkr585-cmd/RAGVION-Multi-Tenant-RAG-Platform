@@ -16,8 +16,10 @@ const TRANSITION_PRIORITY: Record<string, number> = {
   created: 0,
   queued: 1,
   resuming: 2,
+  resume_requested: 2,
   running: 3,
   pausing: 4,
+  pause_requested: 4,
   paused: 5,
   cancelling: 6,
   cancellation_requested: 6,
@@ -26,6 +28,13 @@ const TRANSITION_PRIORITY: Record<string, number> = {
   partially_completed: 7,
   completed: 8,
 };
+
+export function normalizeLifecycleStatus(status?: string | null): string {
+  const raw = String(status || "queued").trim().toLowerCase();
+  if (raw === "pause_requested") return "pausing";
+  if (raw === "resume_requested") return "resuming";
+  return raw;
+}
 
 export interface NormalizedEvaluationCounters {
   totalCases: number;
@@ -176,8 +185,8 @@ export function shouldAcceptEvaluationSnapshot(
     }
   }
 
-  const curStatus: EvaluationRunStatus | string = current.status || "queued";
-  const nextStatus: EvaluationRunStatus | string = incoming.status || "queued";
+  const curStatus: EvaluationRunStatus | string = normalizeLifecycleStatus(current.status || "queued");
+  const nextStatus: EvaluationRunStatus | string = normalizeLifecycleStatus(incoming.status || "queued");
 
   // Terminal states never revert to non-terminal unless an explicit resume moved into resuming/running after a newer timestamp
   const curTerm = TERMINAL_STATUSES.has(curStatus);

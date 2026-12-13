@@ -1051,8 +1051,9 @@ export async function deleteEvalDataset(datasetId: string): Promise<void> {
   await parseJsonOrThrow(res, "Failed to delete dataset");
 }
 
-export async function listEvalRuns(): Promise<EvaluationRunSummary[]> {
-  const res = await apiFetch("/evaluation/runs");
+export async function listEvalRuns(workspaceId?: string): Promise<EvaluationRunSummary[]> {
+  const qs = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : "";
+  const res = await apiFetch(`/evaluation/runs${qs}`);
   return parseJsonOrThrow(res, "Failed to load evaluation runs");
 }
 
@@ -1063,9 +1064,10 @@ export async function fetchEvaluationHistoryStats(): Promise<EvaluationHistorySt
 
 export async function fetchEvaluationRun(
   runId: string,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; workspaceId?: string }
 ): Promise<BenchmarkRunResponse> {
-  const res = await apiFetch(`/evaluation/runs/${encodeURIComponent(runId)}`, {
+  const qs = options?.workspaceId ? `?workspace_id=${encodeURIComponent(options.workspaceId)}` : "";
+  const res = await apiFetch(`/evaluation/runs/${encodeURIComponent(runId)}${qs}`, {
     signal: options?.signal,
   });
   return parseJsonOrThrow(res, "Failed to load evaluation run");
@@ -1093,13 +1095,13 @@ export async function cancelEvaluationRun(
   return parseJsonOrThrow(res, "Failed to cancel evaluation run");
 }
 
-export async function resumeEvaluationRun(
+export async function enqueueResumeEvaluationRun(
   runId: string,
-  onProgress?: (run: BenchmarkRunResponse) => void,
-  options?: { signal?: AbortSignal; rerunCompleted?: boolean; rerunFailed?: boolean }
+  options?: { signal?: AbortSignal; workspaceId?: string; rerunCompleted?: boolean; rerunFailed?: boolean }
 ): Promise<BenchmarkRunResponse> {
+  const qs = options?.workspaceId ? `?workspace_id=${encodeURIComponent(options.workspaceId)}` : "";
   const res = await apiFetch(
-    `/evaluation/runs/${encodeURIComponent(runId)}/resume`,
+    `/evaluation/runs/${encodeURIComponent(runId)}/resume${qs}`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1110,7 +1112,15 @@ export async function resumeEvaluationRun(
       signal: options?.signal,
     }
   );
-  const queued: BenchmarkRunResponse = await parseJsonOrThrow(res, "Failed to resume evaluation run");
+  return parseJsonOrThrow(res, "Failed to resume evaluation run");
+}
+
+export async function resumeEvaluationRun(
+  runId: string,
+  onProgress?: (run: BenchmarkRunResponse) => void,
+  options?: { signal?: AbortSignal; workspaceId?: string; rerunCompleted?: boolean; rerunFailed?: boolean }
+): Promise<BenchmarkRunResponse> {
+  const queued = await enqueueResumeEvaluationRun(runId, options);
   onProgress?.(queued);
   if (queued.status && WATCH_STOP_EVAL_STATUSES.has(queued.status) && queued.status !== "paused") {
     return queued;
@@ -1126,55 +1136,24 @@ const WATCH_STOP_EVAL_STATUSES = new Set([
   "paused",
 ]);
 
-function abortableDelay(ms: number, signal?: AbortSignal, wakeOnVisible = false): Promise<void> {
-  if (signal?.aborted) {
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+  }
+  if (signal.aborted) {
     return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
   }
   return new Promise((resolve, reject) => {
-    let settled = false;
-    const cleanup = () => {
-      window.clearTimeout(timer);
-      if (signal) {
-        signal.removeEventListener("abort", onAbort);
-      }
-      if (wakeOnVisible && typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibilityWake);
-      }
-      if (wakeOnVisible && typeof window !== "undefined") {
-        window.removeEventListener("focus", onFocusWake);
-      }
-    };
-    const finishResolve = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
+    const timer = globalThis.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
       resolve();
-    };
+    }, ms);
     const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
+      globalThis.clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
       reject(new DOMException("The operation was aborted.", "AbortError"));
     };
-    const onVisibilityWake = () => {
-      if (typeof document !== "undefined" && document.visibilityState === "visible") {
-        finishResolve();
-      }
-    };
-    const onFocusWake = () => {
-      finishResolve();
-    };
-
-    const timer = window.setTimeout(finishResolve, ms);
-    if (signal) {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-    if (wakeOnVisible && typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibilityWake);
-    }
-    if (wakeOnVisible && typeof window !== "undefined") {
-      window.addEventListener("focus", onFocusWake);
-    }
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -1313,7 +1292,7 @@ async function streamEvaluationRunSSE(
 export async function watchEvaluationRun(
   runId: string,
   onProgress?: (run: BenchmarkRunResponse) => void,
-  options?: { signal?: AbortSignal; initialSnapshot?: BenchmarkRunResponse }
+  options?: { signal?: AbortSignal; workspaceId?: string; initialSnapshot?: BenchmarkRunResponse }
 ): Promise<BenchmarkRunResponse> {
   let consecutiveFailures = 0;
   let pollCyclesSinceSse = 0;
@@ -1341,17 +1320,20 @@ export async function watchEvaluationRun(
         if (options?.signal?.aborted) {
           throw err;
         }
-        // Cleanly fall back to bounded polling and retry SSE on disconnect or background tab throttling
+        // SSE disconnect never affects backend evaluation; fall back to polling and reconnect
       }
     }
 
     try {
-      const run = await fetchEvaluationRun(runId, { signal: options?.signal });
+      const run = await fetchEvaluationRun(runId, {
+        signal: options?.signal,
+        workspaceId: options?.workspaceId,
+      });
       consecutiveFailures = 0;
       pollCyclesSinceSse += 1;
       const reconciled = emitReconciled(run);
       if (reconciled.status && WATCH_STOP_EVAL_STATUSES.has(reconciled.status)) return reconciled;
-      await abortableDelay(1500, options?.signal, true);
+      await abortableDelay(1500, options?.signal);
     } catch (error) {
       if (options?.signal?.aborted) {
         throw error;
@@ -1369,15 +1351,14 @@ export async function watchEvaluationRun(
       if (!retryable) throw error;
       consecutiveFailures += 1;
       const delay = Math.min(10000, 1500 * 2 ** Math.min(consecutiveFailures, 3));
-      await abortableDelay(delay, options?.signal, true);
+      await abortableDelay(delay, options?.signal);
     }
   }
 }
 
-export async function runEvaluationBenchmark(
+export async function enqueueEvaluationBenchmark(
   datasetId?: string,
   workspaceId?: string,
-  onProgress?: (run: BenchmarkRunResponse) => void,
   options?: { signal?: AbortSignal }
 ): Promise<BenchmarkRunResponse> {
   const params = new URLSearchParams();
@@ -1393,9 +1374,22 @@ export async function runEvaluationBenchmark(
       top_k: 3,
     }),
   });
-  const queued: BenchmarkRunResponse = await parseJsonOrThrow(res, "Evaluation benchmark failed");
+  return parseJsonOrThrow(res, "Evaluation benchmark failed");
+}
+
+export async function runEvaluationBenchmark(
+  datasetId?: string,
+  workspaceId?: string,
+  onProgress?: (run: BenchmarkRunResponse) => void,
+  options?: { signal?: AbortSignal }
+): Promise<BenchmarkRunResponse> {
+  const queued = await enqueueEvaluationBenchmark(datasetId, workspaceId, options);
   onProgress?.(queued);
-  return watchEvaluationRun(queued.benchmark_id, onProgress, { ...options, initialSnapshot: queued });
+  return watchEvaluationRun(queued.benchmark_id, onProgress, {
+    ...options,
+    workspaceId,
+    initialSnapshot: queued,
+  });
 }
 
 export async function fetchExperimentReport(experimentId = "rag_retrieval_v1"): Promise<ExperimentReport> {
