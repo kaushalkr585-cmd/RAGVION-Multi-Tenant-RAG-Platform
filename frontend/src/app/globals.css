@@ -27,6 +27,17 @@
   --font-display-serif: 'Anthropic Serif', 'Newsreader', 'Source Serif 4', Georgia, serif;
   --font-interface-sans: 'Anthropic Sans', 'Instrument Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --font-technical-mono: 'Anthropic Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Ragvion Motion Design System Tokens */
+  --motion-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
+  --motion-duration-button: 150ms;
+  --motion-duration-page: 180ms;
+  --motion-duration-card: 200ms;
+  --motion-duration-nav: 200ms;
+  --motion-duration-modal: 200ms;
+  --motion-duration-sidebar: 250ms;
+  --motion-duration-message: 250ms;
 }
 
 html.dark {
@@ -96,8 +107,287 @@ html.dark {
 }
 
 @keyframes assistant-response-enter {
-  from { opacity: .72; transform: translateY(2px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: .82; }
+  to { opacity: 1; }
+}
+
+@keyframes ragvion-msg-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ragvion-section-reveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ragvion-view-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ragvion-popover-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes ragvion-backdrop-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes ragvion-backdrop-exit {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes ragvion-modal-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes ragvion-modal-exit {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0) scale(0.99);
+  }
+}
+
+@keyframes ragvion-drawer-enter {
+  from { transform: translate3d(-100%, 0, 0); }
+  to { transform: translate3d(0, 0, 0); }
+}
+
+@keyframes ragvion-drawer-exit {
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(-100%, 0, 0); }
+}
+
+@keyframes ragvion-panel-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(10px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ragvion-sheet-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ragvion-typing-dot {
+  0%, 80%, 100% {
+    opacity: 0.28;
+    transform: translate3d(0, 0, 0);
+  }
+  40% {
+    opacity: 0.95;
+    transform: translate3d(0, -1.5px, 0);
+  }
+}
+
+@keyframes ragvion-live-dot {
+  0%, 100% {
+    opacity: 0.4;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes ragvion-success-pop {
+  0% {
+    opacity: 0.6;
+    transform: scale(0.84);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes ragvion-skeleton-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.ragvion-msg-enter {
+  animation: ragvion-msg-enter var(--motion-duration-message) var(--motion-ease-out) both;
+}
+
+.ragvion-section-reveal {
+  animation: ragvion-section-reveal var(--motion-duration-card) var(--motion-ease-out) both;
+}
+
+.ragvion-thread-enter {
+  animation: ragvion-view-enter var(--motion-duration-page) var(--motion-ease-out) both;
+}
+
+.ragvion-view-enter {
+  animation: ragvion-view-enter var(--motion-duration-page) var(--motion-ease-out) both;
+}
+
+.ragvion-popover-enter {
+  animation: ragvion-popover-enter var(--motion-duration-page) var(--motion-ease-out) both;
+}
+
+.ragvion-backdrop-enter {
+  animation: ragvion-backdrop-enter var(--motion-duration-modal) var(--motion-ease-out) both;
+}
+
+.ragvion-backdrop-exit {
+  animation: ragvion-backdrop-exit 160ms var(--motion-ease-standard) both;
+}
+
+.ragvion-modal-enter {
+  animation: ragvion-modal-enter var(--motion-duration-modal) var(--motion-ease-out) both;
+}
+
+.ragvion-modal-exit {
+  animation: ragvion-modal-exit 160ms var(--motion-ease-standard) both;
+}
+
+.ragvion-drawer-enter {
+  animation: ragvion-drawer-enter var(--motion-duration-sidebar) var(--motion-ease-out) both;
+}
+
+.ragvion-drawer-exit {
+  animation: ragvion-drawer-exit 200ms var(--motion-ease-standard) both;
+}
+
+.ragvion-panel-enter {
+  animation: ragvion-panel-enter var(--motion-duration-card) var(--motion-ease-out) both;
+}
+
+.ragvion-sheet-enter {
+  animation: ragvion-sheet-enter var(--motion-duration-card) var(--motion-ease-out) both;
+}
+
+.ragvion-banner-enter {
+  animation: ragvion-section-reveal var(--motion-duration-card) var(--motion-ease-out) both;
+}
+
+.ragvion-success-pop {
+  animation: ragvion-success-pop 180ms var(--motion-ease-out) both;
+}
+
+.ragvion-live-dot {
+  animation: ragvion-live-dot 1.4s ease-in-out infinite;
+}
+
+.ragvion-typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.ragvion-typing-dots > span {
+  width: 4.5px;
+  height: 4.5px;
+  border-radius: 9999px;
+  background-color: currentColor;
+  animation: ragvion-typing-dot 1.2s ease-in-out infinite;
+}
+
+.ragvion-typing-dots > span:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.ragvion-typing-dots > span:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+.ragvion-skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--surface-hover) 25%,
+    color-mix(in srgb, var(--surface-paper) 55%, var(--surface-hover)) 50%,
+    var(--surface-hover) 75%
+  );
+  background-size: 200% 100%;
+  animation: ragvion-skeleton-shimmer 1.6s ease-in-out infinite;
+}
+
+.ragvion-btn {
+  transition:
+    background-color var(--motion-duration-button) var(--motion-ease-out),
+    border-color var(--motion-duration-button) var(--motion-ease-out),
+    color var(--motion-duration-button) var(--motion-ease-out),
+    opacity var(--motion-duration-button) var(--motion-ease-out),
+    transform var(--motion-duration-button) var(--motion-ease-out);
+}
+
+.ragvion-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.ragvion-card-interactive {
+  transition:
+    background-color var(--motion-duration-card) var(--motion-ease-out),
+    border-color var(--motion-duration-card) var(--motion-ease-out),
+    box-shadow var(--motion-duration-card) var(--motion-ease-out),
+    transform var(--motion-duration-card) var(--motion-ease-out);
+}
+
+.ragvion-card-interactive:hover {
+  border-color: rgba(24, 24, 22, 0.2);
+  box-shadow: 0 6px 18px -8px rgba(24, 24, 22, 0.1);
+  transform: translate3d(0, -1px, 0);
+}
+
+html.dark .ragvion-card-interactive:hover {
+  border-color: rgba(255, 255, 255, 0.18);
+  box-shadow: 0 8px 22px -10px rgba(0, 0, 0, 0.42);
+}
+
+button.ragvion-card-interactive:active:not(:disabled) {
+  transform: translate3d(0, 0, 0) scale(0.995);
 }
 
 .feedback-popover {
@@ -121,8 +411,8 @@ html.dark {
 }
 
 @keyframes feedback-popover-enter {
-  from { opacity: 0; transform: translateY(5px) scale(.985); filter: blur(2px); }
-  to { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+  from { opacity: 0; transform: translate3d(0, 5px, 0) scale(.985); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
 }
 
 @keyframes selection-action-in {
@@ -198,10 +488,32 @@ html.dark {
 @media (prefers-reduced-motion: reduce) {
   .thinking-indicator__stage,
   .assistant-stream-enter,
-  .feedback-popover {
-    animation: none;
-    filter: none;
-    transition: none;
+  .feedback-popover,
+  .ragvion-msg-enter,
+  .ragvion-section-reveal,
+  .ragvion-thread-enter,
+  .ragvion-view-enter,
+  .ragvion-popover-enter,
+  .ragvion-backdrop-enter,
+  .ragvion-backdrop-exit,
+  .ragvion-modal-enter,
+  .ragvion-modal-exit,
+  .ragvion-drawer-enter,
+  .ragvion-drawer-exit,
+  .ragvion-panel-enter,
+  .ragvion-sheet-enter,
+  .ragvion-banner-enter,
+  .ragvion-success-pop,
+  .ragvion-live-dot,
+  .ragvion-typing-dots > span,
+  .ragvion-skeleton,
+  .ragvion-btn,
+  .ragvion-card-interactive,
+  .text-selection-action {
+    animation: none !important;
+    filter: none !important;
+    transition: none !important;
+    transform: none !important;
   }
 
   .thinking-indicator__stage {
@@ -209,10 +521,6 @@ html.dark {
     background: none;
     color: var(--ink-muted);
     -webkit-text-fill-color: currentColor;
-  }
-
-  .text-selection-action {
-    animation: none;
   }
 }
 
@@ -633,7 +941,11 @@ html.dark .ragvion-prose tr:nth-child(even) td {
   vertical-align: baseline;
   position: relative;
   top: -1px;
-  transition: all 160ms ease;
+  transition:
+    background-color var(--motion-duration-button) var(--motion-ease-out),
+    color var(--motion-duration-button) var(--motion-ease-out),
+    border-color var(--motion-duration-button) var(--motion-ease-out),
+    transform var(--motion-duration-button) var(--motion-ease-out);
   cursor: pointer;
   user-select: none;
 }

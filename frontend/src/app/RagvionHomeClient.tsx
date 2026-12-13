@@ -787,7 +787,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     [getPreferencesSaveQueue]
   );
 
-  const clearExpiredAccountState = () => {
+  const clearExpiredAccountState = useCallback(() => {
     workspaceLoadSequenceRef.current += 1;
     getPreferencesSaveQueue().reset();
     conversationCache.clearAll();
@@ -817,7 +817,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setPausingBenchmark(false);
     setCancellingBenchmark(false);
     setBenchmarkLoading(false);
-  };
+  }, [getPreferencesSaveQueue]);
 
   const loadWorkspaceData = useCallback(
     async (
@@ -907,7 +907,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         })
         .catch(() => {});
     },
-    []
+    [clearExpiredAccountState]
   );
 
   const setLoadedDocuments = (docs: ManagedDocument[], workspaceId = activeWorkspaceIdRef.current) => {
@@ -2691,7 +2691,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         )}
 
         {!backendOnline && !globalError && (
-          <div className="shrink-0 max-w-4xl w-full mx-auto px-4 pt-3">
+          <div className="ragvion-banner-enter shrink-0 max-w-4xl w-full mx-auto px-4 pt-3">
             <div className="px-3.5 py-2 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-400 flex items-center gap-2">
               <AlertCircle className="w-4 h-4 shrink-0" />
               <span>Backend API unreachable on port 8001. Check server status and retry.</span>
@@ -2700,13 +2700,13 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         )}
 
         {globalError && (
-          <div className="shrink-0 max-w-4xl w-full mx-auto px-4 pt-3">
+          <div className="ragvion-banner-enter shrink-0 max-w-4xl w-full mx-auto px-4 pt-3">
             <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-400 flex items-start justify-between gap-3">
               <span className="flex items-start gap-2 min-w-0 flex-1 [overflow-wrap:anywhere]">
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{globalError}</span>
               </span>
-              <button type="button" onClick={() => setGlobalError(null)} className="underline cursor-pointer shrink-0">
+              <button type="button" onClick={() => setGlobalError(null)} className="ragvion-btn underline cursor-pointer shrink-0">
                 Dismiss
               </button>
             </div>
@@ -2767,11 +2767,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         )}
 
         {activeTab === "documents" && (
-          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+          <div key="tab-documents" className="ragvion-view-enter flex-1 min-h-0 overflow-y-auto overscroll-contain">
             {authStatus === "loading" ? (
               <div className="max-w-4xl w-full mx-auto px-5 md:px-10 py-8 space-y-4" aria-label="Restoring documents">
-                <div className="h-8 w-56 rounded bg-[var(--surface-hover)] animate-pulse" />
-                <div className="h-28 rounded-2xl bg-[var(--surface-hover)] animate-pulse" />
+                <div className="h-8 w-56 rounded ragvion-skeleton" />
+                <div className="h-28 rounded-2xl ragvion-skeleton" />
               </div>
             ) : authStatus === "error" ? (
               <div className="max-w-4xl w-full mx-auto px-5 md:px-10 py-8">
@@ -2804,7 +2804,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                     type="button"
                     onClick={() => guestFileInputRef.current?.click()}
                     disabled={guestUploading}
-                    className="w-full p-8 rounded-xl border border-dashed border-[var(--border-subtle)] bg-alabaster/60 hover:bg-alabaster flex flex-col items-center gap-2 cursor-pointer transition"
+                    className="ragvion-card-interactive w-full p-8 rounded-xl border border-dashed border-[var(--border-subtle)] bg-alabaster/60 hover:bg-alabaster flex flex-col items-center gap-2 cursor-pointer"
                   >
                     {guestUploading ? <Loader2 className="w-6 h-6 animate-spin" /> : <Upload className="w-6 h-6" />}
                     <span className="text-sm font-semibold text-ink">
@@ -2818,7 +2818,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                       {documents.map((doc) => (
                         <div
                           key={doc.id}
-                          className="p-3.5 rounded-xl bg-alabaster border border-[var(--border-subtle)] flex items-center justify-between gap-2"
+                          className="ragvion-card-interactive ragvion-section-reveal p-3.5 rounded-xl bg-alabaster border border-[var(--border-subtle)] flex items-center justify-between gap-2"
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
                             <FileText className="w-4 h-4 text-muted shrink-0" />
@@ -3020,7 +3020,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         )}
 
         {activeTab === "eval" && (
-          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+          <div key="tab-eval" className="ragvion-view-enter flex-1 min-h-0 overflow-y-auto overscroll-contain">
             <TelemetryView
               isGuest={isGuest}
               stats={stats}
@@ -3190,11 +3190,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         )}
 
         {activeTab === "settings" && (
-          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+          <div key="tab-settings" className="ragvion-view-enter flex-1 min-h-0 overflow-y-auto overscroll-contain">
             {authStatus === "loading" ? (
               <div className="max-w-3xl mx-auto px-5 py-10 space-y-3" aria-label="Restoring account settings">
-                <div className="h-8 w-48 rounded bg-[var(--surface-hover)] animate-pulse" />
-                <div className="h-24 rounded-2xl bg-[var(--surface-hover)] animate-pulse" />
+                <div className="h-8 w-48 rounded ragvion-skeleton" />
+                <div className="h-24 rounded-2xl ragvion-skeleton" />
               </div>
             ) : authStatus === "error" ? (
               <div className="max-w-3xl mx-auto px-5 py-10">

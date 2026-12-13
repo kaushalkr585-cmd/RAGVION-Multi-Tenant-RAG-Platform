@@ -188,7 +188,7 @@ const WorkspaceDocumentRow = React.memo(function WorkspaceDocumentRow({
 
   return (
     <div
-      className={`px-3 sm:px-4 py-2.5 sm:py-3 min-h-[54px] transition-colors duration-150 ${
+      className={`ragvion-section-reveal px-3 sm:px-4 py-2.5 sm:py-3 min-h-[54px] transition-colors duration-[200ms] ease-[var(--motion-ease-out)] ${
         doc.selected ? "bg-[var(--surface-stone)]/45" : "hover:bg-[var(--surface-hover)]/50"
       }`}
     >
@@ -201,13 +201,13 @@ const WorkspaceDocumentRow = React.memo(function WorkspaceDocumentRow({
             onClick={() => onToggle(doc.id)}
             aria-label={doc.selected ? `Deselect ${doc.filename}` : `Select ${doc.filename}`}
             aria-pressed={doc.selected}
-            className={`w-[18px] h-[18px] rounded-[5px] flex items-center justify-center shrink-0 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
+            className={`ragvion-btn w-[18px] h-[18px] rounded-[5px] flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
               doc.selected
                 ? "bg-obsidian text-alabaster"
                 : "border border-[var(--border-subtle)] bg-alabaster hover:border-ink/40"
             }`}
           >
-            {doc.selected && <Check className="w-3 h-3" />}
+            {doc.selected && <Check className="w-3 h-3 ragvion-success-pop" />}
           </button>
 
           {doc.source === "google_drive" ? (
@@ -262,7 +262,7 @@ const WorkspaceDocumentRow = React.memo(function WorkspaceDocumentRow({
                 type="button"
                 onClick={() => onRechunk?.([doc.id], chunkStrategy)}
                 title={`Re-chunk with ${targetStrategyLabel}`}
-                className="h-7 px-2.5 sm:w-[78px] rounded-md border border-[var(--border-subtle)] text-[11.5px] font-medium text-secondary hover:text-ink hover:bg-[var(--surface-hover)] inline-flex items-center justify-center whitespace-nowrap transition-colors cursor-pointer shrink-0"
+                className="ragvion-btn h-7 px-2.5 sm:w-[78px] rounded-md border border-[var(--border-subtle)] text-[11.5px] font-medium text-secondary hover:text-ink hover:bg-[var(--surface-hover)] inline-flex items-center justify-center whitespace-nowrap cursor-pointer shrink-0"
               >
                 Re-chunk
               </button>
@@ -270,7 +270,7 @@ const WorkspaceDocumentRow = React.memo(function WorkspaceDocumentRow({
               <button
                 type="button"
                 onClick={() => onRetry(doc.id)}
-                className="h-7 px-2.5 sm:w-[78px] rounded-md border border-[var(--border-subtle)] text-[11.5px] font-medium text-ink hover:bg-[var(--surface-hover)] inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer shrink-0"
+                className="ragvion-btn h-7 px-2.5 sm:w-[78px] rounded-md border border-[var(--border-subtle)] text-[11.5px] font-medium text-ink hover:bg-[var(--surface-hover)] inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer shrink-0"
               >
                 <RotateCcw className="w-3 h-3 shrink-0" />
                 <span>Retry</span>
@@ -282,7 +282,7 @@ const WorkspaceDocumentRow = React.memo(function WorkspaceDocumentRow({
               onClick={() => onDelete(doc.id)}
               aria-label={`Remove ${doc.filename}`}
               title="Remove document"
-              className="w-7 h-7 rounded-md text-muted hover:text-red-500 hover:bg-red-500/10 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              className="ragvion-btn w-7 h-7 rounded-md text-muted hover:text-red-500 hover:bg-red-500/10 flex items-center justify-center cursor-pointer shrink-0"
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
@@ -294,7 +294,7 @@ const WorkspaceDocumentRow = React.memo(function WorkspaceDocumentRow({
         <div className="mt-2 pl-[34px] pr-2">
           <div className="h-1 w-full rounded-full bg-[var(--surface-stone)] overflow-hidden">
             <div
-              className="h-full bg-ink/70 transition-all duration-300"
+              className="h-full bg-ink/70 transition-[width] duration-300 ease-[var(--motion-ease-out)]"
               style={{ width: `${Math.max(4, doc.progressPct)}%` }}
             />
           </div>
@@ -690,7 +690,7 @@ export function VaultView({
         {/* Clean Document Table / List */}
         <div className="rounded-2xl bg-paper border border-[var(--border-subtle)] overflow-hidden">
           {documents.length === 0 ? (
-            <div className="py-10 px-6 text-center text-[13px] text-muted">
+            <div className="ragvion-section-reveal py-10 px-6 text-center text-[13px] text-muted">
               No documents in this workspace yet. Drop files below or connect Google Drive to add knowledge sources.
             </div>
           ) : (
@@ -735,7 +735,7 @@ export function VaultView({
                   role="radio"
                   aria-checked={active}
                   onClick={() => setChunkStrategy(st.id)}
-                  className={`p-3.5 rounded-xl border text-left transition-colors duration-150 cursor-pointer flex items-start justify-between gap-3 ${
+                  className={`ragvion-card-interactive p-3.5 rounded-xl border text-left cursor-pointer flex items-start justify-between gap-3 ${
                     active
                       ? "bg-[var(--surface-stone)]/75 border-ink/40 text-ink"
                       : "bg-alabaster/45 border-[var(--border-subtle)] text-ink hover:bg-[var(--surface-hover)]/50 hover:border-ink/20"
@@ -778,7 +778,7 @@ export function VaultView({
                     setRechunkingAll(false);
                   }
                 }}
-                className={`h-9 w-full sm:w-[236px] px-3.5 rounded-lg text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors duration-150 shrink-0 whitespace-nowrap ${
+                className={`ragvion-btn h-9 w-full sm:w-[236px] px-3.5 rounded-lg text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap ${
                   selectedOutOfSyncIds.length > 0
                     ? "bg-obsidian text-alabaster hover:opacity-90 cursor-pointer"
                     : "border border-[var(--border-subtle)] bg-alabaster/60 text-muted cursor-default"
@@ -843,7 +843,7 @@ export function VaultView({
                 handleFiles(e.dataTransfer.files);
               }
             }}
-            className={`rounded-xl border border-dashed px-4 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ink/30 ${
+            className={`rounded-xl border border-dashed px-4 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors duration-[200ms] ease-[var(--motion-ease-out)] cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ink/30 ${
               isDragging
                 ? "border-ink/40 bg-[var(--surface-stone)]/60"
                 : "border-[var(--border-subtle)] bg-alabaster/45 hover:bg-alabaster hover:border-ink/25"
@@ -873,8 +873,8 @@ export function VaultView({
           </div>
 
           {uploadStatus.kind === "success" && uploadStatus.message && (
-            <div className="text-[12px] text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
-              <Check className="w-3.5 h-3.5 shrink-0" />
+            <div className="ragvion-banner-enter text-[12px] text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+              <Check className="w-3.5 h-3.5 shrink-0 ragvion-success-pop" />
               <span>{uploadStatus.message}</span>
             </div>
           )}

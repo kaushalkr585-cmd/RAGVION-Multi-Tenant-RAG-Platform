@@ -3,6 +3,7 @@
 import React, { type ReactNode, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle } from "@/components/icons";
+import { useAnimatedPresence } from "@/lib/motion";
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -35,6 +36,7 @@ export function ConfirmDialog({
   const busyRef = useRef(busy);
   onCancelRef.current = onCancel;
   busyRef.current = busy;
+  const { shouldRender, isClosing } = useAnimatedPresence(open, 160);
 
   useEffect(() => {
     if (!open) return;
@@ -75,11 +77,13 @@ export function ConfirmDialog({
     };
   }, [open]);
 
-  if (!open || typeof document === "undefined") return null;
+  if (!shouldRender || typeof document === "undefined") return null;
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[100] grid place-items-center bg-black/55 p-4 backdrop-blur-[2px]"
+      className={`fixed inset-0 z-[100] grid place-items-center bg-black/55 p-4 ${
+        isClosing ? "ragvion-backdrop-exit" : "ragvion-backdrop-enter"
+      }`}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !busy) onCancel();
       }}
@@ -90,7 +94,9 @@ export function ConfirmDialog({
         aria-modal="true"
         aria-labelledby="confirm-dialog-title"
         aria-describedby="confirm-dialog-description"
-        className="w-full max-w-[420px] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-alabaster shadow-[0_24px_80px_rgba(0,0,0,0.3)]"
+        className={`w-full max-w-[420px] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-alabaster shadow-[0_24px_80px_rgba(0,0,0,0.3)] ${
+          isClosing ? "ragvion-modal-exit" : "ragvion-modal-enter"
+        }`}
       >
         <div className="p-5 sm:p-6">
           <div className="mb-4 flex h-10 w-10 items-center justify-center rounded-xl border border-red-500/20 bg-red-500/10 text-red-600 dark:text-red-400">
@@ -121,7 +127,7 @@ export function ConfirmDialog({
             type="button"
             disabled={busy}
             onClick={onCancel}
-            className="inline-flex h-10 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-alabaster px-4 text-[13px] font-medium text-ink transition hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/40 disabled:cursor-not-allowed disabled:opacity-60"
+            className="ragvion-btn inline-flex h-10 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-alabaster px-4 text-[13px] font-medium text-ink hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/40 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
           >
             {cancelLabel}
           </button>
@@ -130,7 +136,7 @@ export function ConfirmDialog({
             disabled={busy}
             onClick={() => void onConfirm()}
             aria-busy={busy}
-            className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-red-600 px-4 text-[13px] font-semibold text-white transition hover:bg-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/60 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-65"
+            className="ragvion-btn inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-red-600 px-4 text-[13px] font-semibold text-white hover:bg-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/60 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-65 cursor-pointer"
           >
             {busy && (
               <span

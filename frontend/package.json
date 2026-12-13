@@ -11,7 +11,8 @@
     "test:suggestions": "node --test scripts/suggestions.test.mjs",
     "test:eval-sync": "node --test scripts/evaluation-sync.test.mjs",
     "test:provenance": "node --test scripts/provenance.test.mjs",
-    "test:theme": "node --test scripts/theme.test.mjs"
+    "test:theme": "node --test scripts/theme.test.mjs",
+    "test:motion": "node --test scripts/motion.test.mjs"
   },
   "dependencies": {
     "katex": "^0.19.1",

@@ -122,7 +122,7 @@ export function SettingsView({
                 key={item.id}
                 type="button"
                 onClick={() => setActiveSection(item.id)}
-                className={`h-9 px-2.5 sm:px-3 rounded-[8px] flex items-center gap-2 text-[12.5px] sm:text-[13.5px] min-w-0 transition-colors cursor-pointer text-left ${
+                className={`h-9 px-2.5 sm:px-3 rounded-[8px] flex items-center gap-2 text-[12.5px] sm:text-[13.5px] min-w-0 transition-colors duration-[200ms] ease-[var(--motion-ease-out)] cursor-pointer text-left ${
                   active
                     ? "bg-[var(--surface-stone)] text-ink font-medium"
                     : "text-secondary hover:text-ink hover:bg-[var(--surface-hover)]"
@@ -136,7 +136,7 @@ export function SettingsView({
         </nav>
 
         {/* Right Main Settings Panel */}
-        <div className="flex-1 min-w-0 space-y-6">
+        <div key={activeSection} className="ragvion-view-enter flex-1 min-w-0 space-y-6">
           {activeSection === "account" && (
             <div className="space-y-5 sm:space-y-6">
               <div>
@@ -262,10 +262,10 @@ export function SettingsView({
                     />
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    {pwMsg ? <span className="text-xs text-secondary">{pwMsg}</span> : <span />}
+                    {pwMsg ? <span className="ragvion-banner-enter text-xs text-secondary">{pwMsg}</span> : <span />}
                     <button
                       type="submit"
-                      className="h-9 px-4 rounded-lg bg-obsidian text-alabaster text-xs font-medium cursor-pointer"
+                      className="ragvion-btn h-9 px-4 rounded-lg bg-obsidian text-alabaster text-xs font-medium cursor-pointer"
                     >
                       Update Password
                     </button>
@@ -285,7 +285,7 @@ export function SettingsView({
                   <button
                     type="button"
                     onClick={() => setShowDeleteConfirm((prev) => !prev)}
-                    className="h-9 px-3.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                    className="ragvion-btn h-9 px-3.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     Delete Account
@@ -428,7 +428,7 @@ export function SettingsView({
                         role="radio"
                         aria-checked={selected}
                         onClick={() => updatePref("knowledge_mode", opt.id)}
-                        className={`p-3 rounded-xl border text-left transition cursor-pointer flex flex-col gap-1 ${
+                        className={`ragvion-card-interactive p-3 rounded-xl border text-left cursor-pointer flex flex-col gap-1 ${
                           selected
                             ? "border-ink/40 bg-[var(--surface-stone)]"
                             : "border-[var(--border-subtle)] bg-paper hover:bg-[var(--surface-hover)]"
@@ -486,12 +486,12 @@ export function SettingsView({
                         role="switch"
                         aria-checked={enabled}
                         onClick={() => updatePref(item.key, !enabled)}
-                        className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
+                        className={`w-11 h-6 rounded-full transition-colors duration-[200ms] ease-[var(--motion-ease-out)] p-0.5 cursor-pointer shrink-0 ${
                           enabled ? "bg-obsidian" : "bg-stone"
                         }`}
                       >
                         <span
-                          className={`block w-5 h-5 rounded-full bg-alabaster transition-transform ${
+                          className={`block w-5 h-5 rounded-full bg-alabaster transition-transform duration-[200ms] ease-[var(--motion-ease-out)] ${
                             enabled ? "translate-x-5" : "translate-x-0"
                           }`}
                         />

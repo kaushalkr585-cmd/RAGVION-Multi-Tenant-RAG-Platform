@@ -225,7 +225,7 @@ export function PromptCapsule({
 
         {/* Retrieval Strategy, Knowledge Mode & Intelligence Tuning Panel */}
         {showTune && (
-          <div className="my-2.5 p-3.5 rounded-xl bg-stone/50 dark:bg-white/[0.04] border border-black/[0.08] dark:border-white/[0.08] space-y-3 text-xs">
+          <div className="ragvion-section-reveal my-2.5 p-3.5 rounded-xl bg-stone/50 dark:bg-white/[0.04] border border-black/[0.08] dark:border-white/[0.08] space-y-3 text-xs">
             <div>
               <div className="flex items-center justify-between mb-1.5 gap-2">
                 <label className="text-[11px] font-medium text-muted">
@@ -250,7 +250,7 @@ export function PromptCapsule({
                         role="radio"
                         aria-checked={active}
                         onClick={() => onChangeKnowledgeMode(modeOpt)}
-                        className={`h-8 px-2.5 rounded-lg border text-left text-[11.5px] font-medium transition cursor-pointer flex items-center justify-between ${
+                        className={`ragvion-btn h-8 px-2.5 rounded-lg border text-left text-[11.5px] font-medium cursor-pointer flex items-center justify-between ${
                           active
                             ? "border-ink/40 bg-paper text-ink shadow-2xs"
                             : "border-black/[0.08] dark:border-white/[0.08] bg-transparent text-secondary hover:text-ink hover:bg-paper/60"
@@ -330,7 +330,7 @@ export function PromptCapsule({
               aria-label="Upload document"
               title="Upload PDF, DOCX, CSV, XLSX, TXT, or MD (up to 50 MB)"
               disabled={uploading}
-              className="h-8 px-2.5 rounded-lg flex items-center gap-1.5 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-muted hover:text-ink text-xs font-medium transition cursor-pointer disabled:opacity-50"
+              className="ragvion-btn h-8 px-2.5 rounded-lg flex items-center gap-1.5 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-muted hover:text-ink text-xs font-medium cursor-pointer disabled:opacity-50"
             >
               {uploading ? (
                 <Loader2 className="w-4 h-4 animate-spin text-ink" />
@@ -346,7 +346,7 @@ export function PromptCapsule({
               onClick={onOpenGoogleDrive}
               aria-label="Import from Google Drive"
               title="Import files from Google Drive"
-              className="h-8 px-2.5 rounded-lg flex items-center gap-1.5 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-muted hover:text-ink text-xs font-medium transition cursor-pointer"
+              className="ragvion-btn h-8 px-2.5 rounded-lg flex items-center gap-1.5 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-muted hover:text-ink text-xs font-medium cursor-pointer"
             >
               <GoogleDriveIcon className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Google Drive</span>
@@ -358,7 +358,7 @@ export function PromptCapsule({
               onClick={() => setShowTune((p) => !p)}
               aria-label="Tune retrieval settings"
               title="Adjust RAG retrieval strategy and query intelligence"
-              className={`h-8 px-2.5 rounded-lg flex items-center gap-1.5 text-xs font-medium transition cursor-pointer ${
+              className={`ragvion-btn h-8 px-2.5 rounded-lg flex items-center gap-1.5 text-xs font-medium cursor-pointer ${
                 showTune
                   ? "bg-stone dark:bg-white/[0.1] text-ink"
                   : "hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-muted hover:text-ink"
@@ -389,7 +389,7 @@ export function PromptCapsule({
                 onClick={onStop}
                 aria-label="Stop generation"
                 title="Stop streaming response"
-                className="h-8 w-8 rounded-full bg-white hover:bg-white text-black ring-1 ring-black/10 dark:ring-white/15 flex items-center justify-center transition cursor-pointer shadow-xs"
+                className="ragvion-btn h-8 w-8 rounded-full bg-white hover:bg-white text-black ring-1 ring-black/10 dark:ring-white/15 flex items-center justify-center cursor-pointer shadow-xs"
               >
                 <span aria-hidden="true" className="h-2.5 w-2.5 rounded-[2px] bg-black" />
               </button>
@@ -400,7 +400,7 @@ export function PromptCapsule({
                 disabled={!query.trim() || isLoading}
                 aria-label="Send message"
                 title="Send query"
-                className="w-8 h-8 rounded-xl bg-obsidian text-alabaster disabled:opacity-30 disabled:cursor-not-allowed flex items-center justify-center transition active:scale-95 cursor-pointer shadow-xs"
+                className="ragvion-btn w-8 h-8 rounded-xl bg-obsidian text-alabaster disabled:opacity-30 disabled:cursor-not-allowed flex items-center justify-center cursor-pointer shadow-xs"
               >
                 <ArrowUp className="w-4 h-4 stroke-[2.2]" />
               </button>

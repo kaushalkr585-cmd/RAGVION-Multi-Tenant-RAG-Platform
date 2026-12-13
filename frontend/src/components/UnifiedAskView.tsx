@@ -38,6 +38,10 @@ import {
   EMPTY_SUGGESTION_ROTATION_COUNT,
   getEmptyStateSuggestions,
 } from "@/lib/suggestions";
+import {
+  createMessageAnimationTrackerState,
+  resolveAnimatedMessageIds,
+} from "@/lib/motion";
 
 interface UnifiedAskViewProps {
   isGuest: boolean;
@@ -168,6 +172,28 @@ export function UnifiedAskView({
   const activeMsgCountRef = useRef<number>(activeSession.messages.length);
   activeMsgCountRef.current = activeSession.messages.length;
   const pendingInitialScrollSessionRef = useRef<string | null>(activeSession.id || null);
+  const messageAnimTrackerRef = useRef(createMessageAnimationTrackerState());
+  const animatedMessageIds = resolveAnimatedMessageIds(messageAnimTrackerRef.current, {
+    sessionId: activeSession.id,
+    messageIds: activeSession.messages.map((m) => m.id),
+    isConversationLoading,
+    isGenerating: isLoading,
+  });
+  const stableThreadSwitchKeyRef = useRef<{ key: string; prevId: string }>({
+    key: activeSession.id || "active-draft",
+    prevId: activeSession.id || "",
+  });
+  const incomingId = activeSession.id || "";
+  if (incomingId !== stableThreadSwitchKeyRef.current.prevId) {
+    const wasDraftOrEmpty =
+      stableThreadSwitchKeyRef.current.prevId === "" ||
+      stableThreadSwitchKeyRef.current.prevId === "draft";
+    if (!(wasDraftOrEmpty && incomingId && isLoading && activeSession.messages.length > 0)) {
+      stableThreadSwitchKeyRef.current.key = incomingId || "active-draft";
+    }
+    stableThreadSwitchKeyRef.current.prevId = incomingId;
+  }
+  const stableThreadSwitchKey = stableThreadSwitchKeyRef.current.key;
 
   const selectedFiles = documents.filter((d) => d.selected && d.status === "completed");
   const isLanding = activeSession.messages.length === 0 && !isConversationLoading;
@@ -609,10 +635,10 @@ export function UnifiedAskView({
                     {[0, 1, 2, 3].map((slot) => (
                       <div
                         key={slot}
-                        className="h-[54px] rounded-xl bg-paper/50 border border-[var(--border-subtle)]/80 px-3.5 py-2.5 animate-pulse flex flex-col justify-center gap-1.5"
+                        className="h-[54px] rounded-xl border border-[var(--border-subtle)]/80 px-3.5 py-2.5 flex flex-col justify-center gap-1.5 ragvion-skeleton"
                       >
-                        <div className="h-2.5 w-24 rounded bg-[var(--surface-hover)]" />
-                        <div className="h-3 w-4/5 rounded bg-[var(--surface-hover)]" />
+                        <div className="h-2.5 w-24 rounded bg-black/[0.04] dark:bg-white/[0.06]" />
+                        <div className="h-3 w-4/5 rounded bg-black/[0.04] dark:bg-white/[0.06]" />
                       </div>
                     ))}
                   </div>
@@ -675,7 +701,7 @@ export function UnifiedAskView({
                           key={`${suggestionMode}-doc-${idx}-${chip.slice(0, 24)}`}
                           type="button"
                           onClick={() => handleUserSubmit(chip, provenance)}
-                          className="group w-full rounded-xl bg-paper/70 hover:bg-[var(--surface-hover)] active:scale-[0.995] border border-[var(--border-subtle)] hover:border-ink/20 px-3.5 py-2.5 text-left transition cursor-pointer select-none"
+                          className="ragvion-card-interactive ragvion-section-reveal group w-full rounded-xl bg-paper/70 hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] px-3.5 py-2.5 text-left cursor-pointer select-none"
                         >
                           <span className="block text-[12.5px] leading-snug text-secondary group-hover:text-ink line-clamp-2">
                             {chip}
@@ -696,7 +722,7 @@ export function UnifiedAskView({
                       onClick={handleRotateEmptySuggestions}
                       title="Discover another set of suggestions"
                       aria-label="Refresh suggestions"
-                      className="h-6 w-6 rounded-md inline-flex items-center justify-center text-muted hover:text-ink hover:bg-[var(--surface-hover)] active:scale-95 transition cursor-pointer"
+                      className="ragvion-btn h-6 w-6 rounded-md inline-flex items-center justify-center text-muted hover:text-ink hover:bg-[var(--surface-hover)] cursor-pointer"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                     </button>
@@ -707,7 +733,7 @@ export function UnifiedAskView({
                         key={item.id}
                         type="button"
                         onClick={() => handleUserSubmit(item.text)}
-                        className="group w-full rounded-xl bg-paper/70 hover:bg-[var(--surface-hover)] active:scale-[0.995] border border-[var(--border-subtle)] hover:border-ink/20 px-3.5 py-2.5 text-left transition cursor-pointer select-none"
+                        className="ragvion-card-interactive ragvion-section-reveal group w-full rounded-xl bg-paper/70 hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] px-3.5 py-2.5 text-left cursor-pointer select-none"
                       >
                         <span className="block text-[10.5px] font-medium text-muted mb-0.5 truncate">
                           {item.categoryLabel}
@@ -749,7 +775,10 @@ export function UnifiedAskView({
                 onScroll={handleContainerScroll}
                 className="h-full overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-8 pt-5 pb-14 md:pb-8"
               >
-                <div className="max-w-[760px] w-full min-w-0 mx-auto space-y-6">
+                <div
+                  key={stableThreadSwitchKey}
+                  className="max-w-[760px] w-full min-w-0 mx-auto space-y-6 ragvion-thread-enter"
+                >
                 {isConversationLoading && activeSession.messages.length === 0 && (
                   <div className="min-h-48 flex items-center justify-center gap-2 text-sm text-muted" role="status">
                     <span className="h-4 w-4 rounded-full border-2 border-current border-t-transparent animate-spin" />
@@ -774,7 +803,7 @@ export function UnifiedAskView({
                     : isLoading && idx === activeSession.messages.length - 1;
                   if (msg.role === "user") {
                     return (
-                      <div key={msg.id} className="ragvion-turn-item">
+                      <div key={msg.id} className={animatedMessageIds.has(msg.id) ? "ragvion-msg-enter" : undefined}>
                         <UserMessage
                           id={msg.id}
                           content={msg.content}
@@ -803,7 +832,7 @@ export function UnifiedAskView({
                       : msg;
 
                   return (
-                    <div key={msg.id} className={isCurrentStreaming ? undefined : "ragvion-turn-item"}>
+                    <div key={msg.id} className={animatedMessageIds.has(msg.id) ? "ragvion-msg-enter" : undefined}>
                       <AssistantMessage
                         message={effectiveMsg}
                         isStreaming={isCurrentStreaming}
@@ -828,7 +857,7 @@ export function UnifiedAskView({
                 <button
                   type="button"
                   onClick={jumpToPresent}
-                  className="absolute bottom-3 left-1/2 z-10 inline-flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-alabaster/95 text-ink shadow-lg backdrop-blur-sm transition hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/40 md:hidden"
+                  className="ragvion-btn ragvion-popover-enter absolute bottom-3 left-1/2 z-10 inline-flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-alabaster/95 text-ink shadow-lg backdrop-blur-sm hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/40 md:hidden cursor-pointer"
                   aria-label="Jump to present"
                   title="Jump to present"
                 >
@@ -851,7 +880,7 @@ export function UnifiedAskView({
                     <button
                       type="button"
                       onClick={jumpToPresent}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-alabaster px-3 text-xs font-medium text-ink shadow-sm transition hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/40"
+                      className="ragvion-btn ragvion-popover-enter inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-alabaster px-3 text-xs font-medium text-ink shadow-sm hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/40 cursor-pointer"
                       aria-label="Jump to present"
                     >
                       <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
@@ -891,15 +920,15 @@ export function UnifiedAskView({
 
       {/* DESKTOP COLLAPSIBLE RIGHT SOURCE INSPECTOR & TRACE PANEL */}
       {inspectorOpen && (
-        <aside className="hidden lg:flex w-[330px] shrink-0 min-h-0 min-w-0 border-l border-[var(--border-subtle)] bg-sidebar/70 p-5 flex-col overflow-x-hidden overflow-y-auto">
+        <aside className="ragvion-panel-enter hidden lg:flex w-[330px] shrink-0 min-h-0 min-w-0 border-l border-[var(--border-subtle)] bg-sidebar/70 p-5 flex-col overflow-x-hidden overflow-y-auto">
           {inspectorContent}
         </aside>
       )}
 
       {/* MOBILE BOTTOM SHEET FOR SOURCE INSPECTOR & TRACE */}
       {inspectorOpen && (
-        <div className="fixed inset-x-0 bottom-0 z-50 lg:hidden p-3 sm:p-4 bg-black/50 backdrop-blur-xs">
-          <div className="paper-card rounded-2xl p-4 sm:p-5 max-h-[82vh] overflow-y-auto overflow-x-hidden shadow-2xl min-w-0">
+        <div className="ragvion-backdrop-enter fixed inset-x-0 bottom-0 z-50 lg:hidden p-3 sm:p-4 bg-black/50">
+          <div className="ragvion-sheet-enter paper-card rounded-2xl p-4 sm:p-5 max-h-[82vh] overflow-y-auto overflow-x-hidden shadow-2xl min-w-0">
             {inspectorContent}
           </div>
         </div>

@@ -489,7 +489,7 @@ export function TelemetryView({
                   setDatasetUploadError(null);
                   uploadDatasetInputRef.current?.click();
                 }}
-                className="h-9 w-full px-2 rounded-lg border border-black/[0.12] dark:border-white/[0.12] bg-paper dark:bg-[#161614] hover:bg-stone dark:hover:bg-white/[0.05] text-[11px] md:text-xs font-medium text-ink inline-flex items-center justify-center gap-1.5 transition cursor-pointer md:w-auto md:px-3"
+                className="ragvion-btn h-9 w-full px-2 rounded-lg border border-black/[0.12] dark:border-white/[0.12] bg-paper dark:bg-[#161614] hover:bg-stone dark:hover:bg-white/[0.05] text-[11px] md:text-xs font-medium text-ink inline-flex items-center justify-center gap-1.5 cursor-pointer md:w-auto md:px-3"
               >
                 <Upload className="w-3.5 h-3.5" />
                 <span className="md:hidden">Import cases</span>
@@ -498,7 +498,7 @@ export function TelemetryView({
             <button
               type="button"
               onClick={() => setShowBuilder((p) => !p)}
-              className="h-9 w-full px-2 rounded-lg border border-black/[0.12] dark:border-white/[0.12] bg-paper dark:bg-[#161614] hover:bg-stone dark:hover:bg-white/[0.05] text-[11px] md:text-xs font-medium text-ink inline-flex items-center justify-center gap-1.5 transition cursor-pointer md:w-auto md:px-3.5"
+              className="ragvion-btn h-9 w-full px-2 rounded-lg border border-black/[0.12] dark:border-white/[0.12] bg-paper dark:bg-[#161614] hover:bg-stone dark:hover:bg-white/[0.05] text-[11px] md:text-xs font-medium text-ink inline-flex items-center justify-center gap-1.5 cursor-pointer md:w-auto md:px-3.5"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>New Dataset</span>
@@ -513,7 +513,7 @@ export function TelemetryView({
               void onRunBenchmark(isGuest ? undefined : selectedDatasetId || undefined);
             }}
             disabled={benchmarkLoading}
-            className="col-span-2 h-9 w-full px-4 rounded-lg bg-obsidian hover:opacity-90 text-alabaster text-xs font-medium inline-flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-50 md:w-auto"
+            className="ragvion-btn col-span-2 h-9 w-full px-4 rounded-lg bg-obsidian hover:opacity-90 text-alabaster text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 md:w-auto"
           >
             {benchmarkLoading ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -656,7 +656,7 @@ export function TelemetryView({
         const strategyEntries = Object.entries(prog.strategy_progress || {});
 
         return (
-          <section className={`${surfaceClass} px-4 py-3.5 space-y-3`} aria-live="polite" data-eval-status={runStatus}>
+          <section className={`${surfaceClass} ragvion-section-reveal px-4 py-3.5 space-y-3`} aria-live="polite" data-eval-status={runStatus}>
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
@@ -745,7 +745,7 @@ export function TelemetryView({
 
             <div className="h-2 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
               <div
-                className={`h-full rounded-full transition-[width] duration-300 ${
+                className={`h-full rounded-full transition-[width] duration-300 ease-[var(--motion-ease-out)] ${
                   isPaused || isCancelled
                     ? "bg-amber-400"
                     : isFailed
@@ -786,7 +786,7 @@ export function TelemetryView({
                   return (
                     <div
                       key={strategy}
-                      className="rounded-lg border border-black/[0.06] dark:border-white/[0.07] bg-black/[0.015] dark:bg-white/[0.02] px-2.5 py-2"
+                      className="ragvion-card-interactive rounded-lg border border-black/[0.06] dark:border-white/[0.07] bg-black/[0.015] dark:bg-white/[0.02] px-2.5 py-2"
                     >
                       <div className="flex items-center justify-between gap-2 text-[11px]">
                         <span className="font-medium text-ink truncate">
@@ -862,7 +862,7 @@ export function TelemetryView({
       })()}
 
       {recoveryRun && !benchmarkLoading && benchmarkProgress?.benchmark_id !== recoveryRun.id && (
-        <div role="status" className="px-3.5 py-2.5 rounded-lg border border-amber-500/25 bg-amber-500/[0.04] text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between gap-3">
+        <div role="status" className="ragvion-banner-enter px-3.5 py-2.5 rounded-lg border border-amber-500/25 bg-amber-500/[0.04] text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between gap-3">
           <span>{recoveryRun.error || `Benchmark ${recoveryRun.status.replaceAll("_", " ")}. Completed cases and failures are saved.`}</span>
           {onResumeBenchmark && recoveryRun.id && (
             <button type="button" onClick={() => void onResumeBenchmark(recoveryRun.id)} disabled={benchmarkLoading} className="shrink-0 underline underline-offset-2 disabled:opacity-50">{recoveryRun.status === "paused" ? "Resume benchmark" : "Resume failed cases"}</button>
@@ -871,7 +871,7 @@ export function TelemetryView({
       )}
 
       {datasetUploadError && (
-        <div role="alert" className="px-3 py-2 rounded-lg border border-red-500/25 bg-red-500/[0.04] text-xs text-red-600 dark:text-red-400 flex items-start justify-between gap-3">
+        <div role="alert" className="ragvion-banner-enter px-3 py-2 rounded-lg border border-red-500/25 bg-red-500/[0.04] text-xs text-red-600 dark:text-red-400 flex items-start justify-between gap-3">
           <span>{datasetUploadError}</span>
           <button
             type="button"
@@ -898,7 +898,7 @@ export function TelemetryView({
 
       {/* Custom Dataset Creation Drawer */}
       {showBuilder && !isGuest && (
-        <form onSubmit={handleCreateDataset} className={`${surfaceClass} p-5 space-y-3`}>
+        <form onSubmit={handleCreateDataset} className={`${surfaceClass} ragvion-section-reveal p-5 space-y-3`}>
           <div>
             <div className="text-sm font-semibold text-ink">Create Evaluation Test Set</div>
             <p className="text-[11.5px] text-muted mt-1 mb-0">Add a test question and the verified answer RAGAS will compare against. Source PDFs are managed in Documents.</p>
@@ -956,7 +956,7 @@ export function TelemetryView({
 
       {/* 4 Compact KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className={`${surfaceClass} p-4 flex flex-col justify-between min-w-0`}>
+        <div className={`${surfaceClass} ragvion-card-interactive p-4 flex flex-col justify-between min-w-0`}>
           <div className="text-[11.5px] font-medium text-muted">RAGAS Overall Score</div>
           <div className="text-2xl font-semibold tracking-[-0.02em] tabular-nums text-ink mt-1.5">
             {topScoreDisplay}
@@ -966,7 +966,7 @@ export function TelemetryView({
           </div>
         </div>
 
-        <div className={`${surfaceClass} p-4 flex flex-col justify-between min-w-0`}>
+        <div className={`${surfaceClass} ragvion-card-interactive p-4 flex flex-col justify-between min-w-0`}>
           <div className="text-[11.5px] font-medium text-muted">Average Pipeline Latency</div>
           <div className="text-2xl font-semibold tracking-[-0.02em] tabular-nums text-ink mt-1.5">
             {effectiveTotalTraces > 0 ? `${effectiveMeanLatency.toFixed(0)} ms` : "—"}
@@ -976,7 +976,7 @@ export function TelemetryView({
           </div>
         </div>
 
-        <div className={`${surfaceClass} p-4 flex flex-col justify-between min-w-0`}>
+        <div className={`${surfaceClass} ragvion-card-interactive p-4 flex flex-col justify-between min-w-0`}>
           <div className="text-[11.5px] font-medium text-muted">Evaluation Runs</div>
           <div className="text-2xl font-semibold tracking-[-0.02em] tabular-nums text-ink mt-1.5">
             {evaluationRunCount}
@@ -986,7 +986,7 @@ export function TelemetryView({
           </div>
         </div>
 
-        <div className={`${surfaceClass} p-4 flex flex-col justify-between min-w-0`}>
+        <div className={`${surfaceClass} ragvion-card-interactive p-4 flex flex-col justify-between min-w-0`}>
           <div className="text-[11.5px] font-medium text-muted">Evaluation Success Rate</div>
           <div className="text-2xl font-semibold tracking-[-0.02em] tabular-nums text-ink mt-1.5">
             {evaluationSuccessRate || "—"}

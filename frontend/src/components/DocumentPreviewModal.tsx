@@ -18,6 +18,7 @@ import {
 } from "@/components/icons";
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from "pdfjs-dist";
 import { downloadDocumentFile, fetchDocumentPreview } from "@/lib/api";
+import { useAnimatedPresence } from "@/lib/motion";
 import {
   DocumentPreviewResponse,
   DocxPreviewBlock,
@@ -684,6 +685,17 @@ export function DocumentPreviewModal({
   const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const lastDocRef = useRef<ManagedDocument | null>(doc);
+  if (doc) lastDocRef.current = doc;
+  const { shouldRender, isClosing } = useAnimatedPresence(Boolean(doc), 160);
+
+  useEffect(() => {
+    if (doc || shouldRender) return;
+    setPreview(null);
+    setPdfBytes(null);
+    setError(null);
+    setDownloadError(null);
+  }, [doc, shouldRender]);
 
   // Lock background scroll, manage focus restore, and bind Escape to close
   useEffect(() => {
@@ -717,10 +729,6 @@ export function DocumentPreviewModal({
   // Fetch actual document content or structured preview when active document changes
   useEffect(() => {
     if (!doc) {
-      setPreview(null);
-      setPdfBytes(null);
-      setError(null);
-      setDownloadError(null);
       return;
     }
 
@@ -791,26 +799,32 @@ export function DocumentPreviewModal({
     }
   };
 
-  if (!doc) return null;
+  if (!shouldRender) return null;
+  const activeDoc = doc ?? lastDocRef.current;
+  if (!activeDoc) return null;
 
-  const meta = getFormatMeta(doc.filename, doc.fileType);
+  const meta = getFormatMeta(activeDoc.filename, activeDoc.fileType);
   const FormatIcon = meta.Icon;
-  const formattedSize = formatFileSize(preview?.file_size_bytes ?? doc.fileSizeBytes);
+  const formattedSize = formatFileSize(preview?.file_size_bytes ?? activeDoc.fileSizeBytes);
 
   return (
     <div
       role="presentation"
       onClick={onClose}
-      className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-center justify-center sm:p-4 md:p-6"
+      className={`fixed inset-0 z-50 bg-black/65 flex items-center justify-center sm:p-4 md:p-6 ${
+        isClosing ? "ragvion-backdrop-exit" : "ragvion-backdrop-enter"
+      }`}
     >
       <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label={`Document preview: ${doc.filename}`}
+        aria-label={`Document preview: ${activeDoc.filename}`}
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        className="w-full h-full sm:h-[88vh] sm:max-h-[840px] sm:max-w-[940px] bg-paper dark:bg-[#191918] border-0 sm:border sm:border-[var(--border-subtle)] rounded-none sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.45)] flex flex-col overflow-hidden outline-none"
+        className={`w-full h-full sm:h-[88vh] sm:max-h-[840px] sm:max-w-[940px] bg-paper dark:bg-[#191918] border-0 sm:border sm:border-[var(--border-subtle)] rounded-none sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.45)] flex flex-col overflow-hidden outline-none ${
+          isClosing ? "ragvion-modal-exit" : "ragvion-modal-enter"
+        }`}
       >
         {/* Header */}
         <header className="shrink-0 px-4 sm:px-5 py-3.5 border-b border-[var(--border-subtle)] bg-paper dark:bg-[#1D1D1B] flex items-center justify-between gap-3">
@@ -822,9 +836,9 @@ export function DocumentPreviewModal({
               <div className="flex items-center gap-2 min-w-0">
                 <h2
                   className="text-[14px] font-semibold text-ink truncate m-0"
-                  title={doc.filename}
+                  title={activeDoc.filename}
                 >
-                  {doc.filename}
+                  {activeDoc.filename}
                 </h2>
                 <span
                   className={`text-[10px] font-mono font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded border shrink-0 leading-none ${meta.badgeClass}`}
@@ -835,7 +849,7 @@ export function DocumentPreviewModal({
               <div className="text-[11.5px] text-muted mt-0.5 flex items-center gap-1.5 font-mono">
                 {formattedSize && <span>{formattedSize}</span>}
                 {formattedSize && <span>&middot;</span>}
-                <span>{doc.source === "google_drive" ? "Google Drive" : "Uploaded file"}</span>
+                <span>{activeDoc.source === "google_drive" ? "Google Drive" : "Uploaded file"}</span>
               </div>
             </div>
           </div>
@@ -845,8 +859,8 @@ export function DocumentPreviewModal({
               type="button"
               onClick={handleDownload}
               disabled={downloading}
-              title={`Download ${doc.filename}`}
-              className="h-8 px-2.5 sm:px-3 rounded-lg border border-[var(--border-subtle)] bg-alabaster/70 dark:bg-white/[0.04] hover:bg-[var(--surface-hover)] text-xs font-medium text-ink inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+              title={`Download ${activeDoc.filename}`}
+              className="ragvion-btn h-8 px-2.5 sm:px-3 rounded-lg border border-[var(--border-subtle)] bg-alabaster/70 dark:bg-white/[0.04] hover:bg-[var(--surface-hover)] text-xs font-medium text-ink inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               {downloading ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -860,7 +874,7 @@ export function DocumentPreviewModal({
               onClick={onClose}
               aria-label="Close document preview"
               title="Close (Esc)"
-              className="w-8 h-8 rounded-lg hover:bg-[var(--surface-hover)] flex items-center justify-center text-muted hover:text-ink transition cursor-pointer"
+              className="ragvion-btn w-8 h-8 rounded-lg hover:bg-[var(--surface-hover)] flex items-center justify-center text-muted hover:text-ink cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -946,7 +960,7 @@ export function DocumentPreviewModal({
                   className="h-8 px-3 rounded-lg bg-obsidian text-alabaster text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer hover:opacity-90"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  <span>Download {doc.filename}</span>
+                  <span>Download {activeDoc.filename}</span>
                 </button>
               </div>
             </div>

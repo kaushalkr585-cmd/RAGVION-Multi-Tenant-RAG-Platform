@@ -131,7 +131,7 @@ export const AssistantMessage = React.memo(
             />
           </div>
         )}
-        <div className="rounded-2xl p-4 border border-red-500/25 bg-red-500/[0.04] space-y-2.5 max-w-3xl">
+        <div className="rounded-2xl p-4 border border-red-500/25 bg-red-500/[0.04] space-y-2.5 max-w-3xl ragvion-banner-enter">
           <div className="flex items-center gap-2 text-xs font-semibold text-red-600 dark:text-red-400">
             <AlertTriangle className="w-4 h-4" />
             <span>Generation Interrupted</span>
@@ -149,9 +149,9 @@ export const AssistantMessage = React.memo(
                 onClick={handleCopy}
                 aria-label={copied ? "Response copied" : "Copy response"}
                 title={copied ? "Copied" : "Copy response"}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] transition-colors duration-150"
+                className="ragvion-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] cursor-pointer"
               >
-                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {copied ? <Check className="h-3.5 w-3.5 ragvion-success-pop" /> : <Copy className="h-3.5 w-3.5" />}
               </button>
             )}
             {previousUserPrompt && previousUserMessageId && onRegenerateResponse && (
@@ -161,7 +161,7 @@ export const AssistantMessage = React.memo(
                 onClick={() => onRegenerateResponse(previousUserMessageId, previousUserPrompt, message.generationConfig, message.id)}
                 aria-label="Regenerate response"
                 title={isBusy ? "Wait for the current response to finish" : "Regenerate response"}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted transition-colors duration-150 hover:bg-black/[0.05] hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/[0.08]"
+                className="ragvion-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/[0.08] cursor-pointer"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
               </button>
@@ -181,7 +181,7 @@ export const AssistantMessage = React.memo(
           <span className="font-sans font-semibold text-ink text-[13px] tracking-tight">Ragvion</span>
           {activeBadge && !isStreaming && (
             <span
-              className={`font-sans text-[10.5px] font-medium px-2 py-0.5 rounded-full border ${activeBadge.badgeClass}`}
+              className={`ragvion-section-reveal font-sans text-[10.5px] font-medium px-2 py-0.5 rounded-full border ${activeBadge.badgeClass}`}
               data-answer-source={resolvedAnswerSource || undefined}
               aria-label={`Answer source: ${activeBadge.label}`}
             >
@@ -190,7 +190,7 @@ export const AssistantMessage = React.memo(
           )}
           {isStreaming && message.content && (
             <span
-              className="inline-block w-1.5 h-1.5 rounded-full bg-ink/55"
+              className="ragvion-live-dot inline-block w-1.5 h-1.5 rounded-full bg-ink/70"
               aria-label="Generating response"
             />
           )}
@@ -204,7 +204,7 @@ export const AssistantMessage = React.memo(
             <button
               type="button"
               onClick={onOpenTrace}
-              className="px-2 py-0.5 rounded-md hover:bg-stone dark:hover:bg-white/[0.08] text-muted hover:text-ink transition cursor-pointer flex items-center gap-1 font-sans"
+              className="ragvion-btn px-2 py-0.5 rounded-md hover:bg-stone dark:hover:bg-white/[0.08] text-muted hover:text-ink cursor-pointer flex items-center gap-1 font-sans"
               title="View execution trace, grounding check, and pipeline stages"
             >
               <Activity className="w-3 h-3" />
@@ -219,7 +219,7 @@ export const AssistantMessage = React.memo(
         {!isStreaming && isPostRetrievalGeneralFallback && (
           <div
             role="note"
-            className="mb-3 rounded-xl border border-[var(--border-subtle)] bg-stone/50 dark:bg-white/[0.04] px-3.5 py-2.5 text-[12px] text-secondary leading-relaxed"
+            className="ragvion-banner-enter mb-3 rounded-xl border border-[var(--border-subtle)] bg-stone/50 dark:bg-white/[0.04] px-3.5 py-2.5 text-[12px] text-secondary leading-relaxed"
           >
             <span>{FALLBACK_EXPLANATION_TEXT}</span>
             {checkedDocNames.length > 0 && (
@@ -233,7 +233,7 @@ export const AssistantMessage = React.memo(
         {!isStreaming && resolvedAnswerSource === "HYBRID" && (
           <div
             role="note"
-            className="mb-3 rounded-xl border border-sky-500/20 bg-sky-500/[0.06] px-3.5 py-2 text-[11.5px] text-secondary leading-relaxed"
+            className="ragvion-banner-enter mb-3 rounded-xl border border-sky-500/20 bg-sky-500/[0.06] px-3.5 py-2 text-[11.5px] text-secondary leading-relaxed"
           >
             {HYBRID_EXPLANATION_TEXT}
           </div>
@@ -281,7 +281,7 @@ export const AssistantMessage = React.memo(
           }, []);
 
           return (
-            <div className="mt-4 pt-3 border-t border-black/[0.06] dark:border-white/[0.06] flex flex-wrap items-center gap-2">
+            <div className="ragvion-section-reveal mt-4 pt-3 border-t border-black/[0.06] dark:border-white/[0.06] flex flex-wrap items-center gap-2">
               <span className="text-[11px] font-medium uppercase tracking-wider text-muted mr-0.5 flex items-center gap-1">
                 <FileText className="w-3 h-3" /> Sources:
               </span>
@@ -296,7 +296,7 @@ export const AssistantMessage = React.memo(
                 return (
                   <div
                     key={group.key}
-                    className={`text-[11.5px] pl-2.5 pr-1.5 py-1 rounded-full border transition inline-flex items-center gap-1.5 max-w-full ${
+                    className={`ragvion-btn text-[11.5px] pl-2.5 pr-1.5 py-1 rounded-full border inline-flex items-center gap-1.5 max-w-full ${
                       hasActive
                         ? "border-black/25 dark:border-white/25 bg-stone/80 dark:bg-white/[0.08] text-ink"
                         : "bg-paper dark:bg-white/[0.04] border-black/[0.08] dark:border-white/[0.08] text-ink/85"
@@ -319,7 +319,7 @@ export const AssistantMessage = React.memo(
                             key={cit.citation_index}
                             type="button"
                             onClick={() => onCitationClick?.(cit)}
-                            className={`font-mono text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full transition cursor-pointer ${
+                            className={`ragvion-btn font-mono text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full cursor-pointer ${
                               isActive
                                 ? "bg-obsidian text-alabaster"
                                 : "bg-black/[0.06] dark:bg-white/[0.08] text-ink/80 hover:bg-obsidian hover:text-alabaster"
@@ -340,13 +340,13 @@ export const AssistantMessage = React.memo(
 
         {/* Suggested Follow-up Questions */}
         {followUps.length > 0 && (
-          <div className="mt-3.5 flex flex-wrap gap-1.5">
+          <div className="ragvion-section-reveal mt-3.5 flex flex-wrap gap-1.5">
             {followUps.map((prompt: string, fIdx: number) => (
               <button
                 key={fIdx}
                 type="button"
                 onClick={() => onFollowUpClick?.(prompt)}
-                className="text-[12px] px-3 py-1 rounded-full border border-black/[0.08] dark:border-white/[0.09] bg-paper/60 hover:bg-paper text-muted hover:text-ink transition cursor-pointer inline-flex items-center shadow-2xs hover:border-black/20 dark:hover:border-white/20 select-none"
+                className="ragvion-btn text-[12px] px-3 py-1 rounded-full border border-black/[0.08] dark:border-white/[0.09] bg-paper/60 hover:bg-paper text-muted hover:text-ink cursor-pointer inline-flex items-center shadow-2xs hover:border-black/20 dark:hover:border-white/20 select-none"
               >
                 <span>{prompt}</span>
               </button>
@@ -371,10 +371,10 @@ export const AssistantMessage = React.memo(
                 onClick={handleCopy}
                 aria-label={copied ? "Response copied" : "Copy response"}
                 title="Copy response to clipboard"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] transition-colors duration-150 cursor-pointer"
+                className="ragvion-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] cursor-pointer"
               >
                 {copied ? (
-                  <Check className="w-3.5 h-3.5" />
+                  <Check className="w-3.5 h-3.5 ragvion-success-pop" />
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
@@ -388,7 +388,7 @@ export const AssistantMessage = React.memo(
                   onClick={() => onRegenerateResponse(previousUserMessageId, previousUserPrompt, message.generationConfig, message.id)}
                   aria-label="Regenerate response"
                   title={isBusy ? "Wait for the current response to finish" : "Regenerate this response"}
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted transition-colors duration-150 hover:bg-black/[0.05] hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/[0.08]"
+                  className="ragvion-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/[0.08] cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                 </button>
@@ -402,7 +402,7 @@ export const AssistantMessage = React.memo(
                     disabled={feedbackSubmitting || message.feedbackScore === 1.0}
                     onClick={() => void submitFeedback(1.0)}
                     aria-label="Good response"
-                    className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition cursor-pointer ${
+                    className={`ragvion-btn inline-flex h-8 w-8 items-center justify-center rounded-lg cursor-pointer ${
                       message.feedbackScore === 1.0
                         ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
                         : "hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-muted hover:text-ink"
@@ -420,7 +420,7 @@ export const AssistantMessage = React.memo(
                     aria-label="Poor response"
                     aria-expanded={feedbackOpen}
                     aria-controls={`feedback-popover-${message.id}`}
-                    className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition cursor-pointer ${
+                    className={`ragvion-btn inline-flex h-8 w-8 items-center justify-center rounded-lg cursor-pointer ${
                       message.feedbackScore === 0.0 || feedbackSubmitted
                         ? "bg-red-500/15 text-red-600 dark:text-red-400"
                         : "hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-muted hover:text-ink"
@@ -437,7 +437,7 @@ export const AssistantMessage = React.memo(
               <button
                 type="button"
                 onClick={onOpenSources}
-                className="h-8 px-2 rounded-lg text-[11.5px] text-muted hover:text-ink hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors duration-150 cursor-pointer flex items-center gap-1 font-medium"
+                className="ragvion-btn h-8 px-2 rounded-lg text-[11.5px] text-muted hover:text-ink hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer flex items-center gap-1 font-medium"
               >
                 <span>Inspect Sources ({citations.length})</span>
               </button>
@@ -446,7 +446,7 @@ export const AssistantMessage = React.memo(
           </div>
         )}
         {feedbackSubmitted && (
-          <p role="status" className="mt-2 text-xs text-emerald-700 dark:text-emerald-400">Thanks for your feedback. It helps me improve Ragvion.</p>
+          <p role="status" className="ragvion-banner-enter mt-2 text-xs text-emerald-700 dark:text-emerald-400">Thanks for your feedback. It helps me improve Ragvion.</p>
         )}
       </div>
       <FeedbackPopover

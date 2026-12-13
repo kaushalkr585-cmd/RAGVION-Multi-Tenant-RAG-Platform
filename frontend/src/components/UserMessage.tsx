@@ -112,8 +112,8 @@ export const UserMessage = React.memo(function UserMessage({
               <div className="mt-2 flex items-center justify-between gap-3">
                 <span className="text-[11px] text-muted">Ctrl + Enter to save · Esc to cancel</span>
                 <div className="flex items-center gap-1.5">
-                  <button type="button" onClick={cancel} disabled={saving} className="h-7 px-2 rounded-md text-xs text-secondary hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-50">Cancel</button>
-                  <button type="button" onClick={() => void save()} disabled={saving || !draft.trim()} className="h-7 px-2.5 rounded-md bg-obsidian text-alabaster text-xs inline-flex items-center gap-1 disabled:opacity-50"><Check className="w-3.5 h-3.5" />{saving ? "Saving…" : "Save"}</button>
+                  <button type="button" onClick={cancel} disabled={saving} className="ragvion-btn h-7 px-2 rounded-md text-xs text-secondary hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-50 cursor-pointer">Cancel</button>
+                  <button type="button" onClick={() => void save()} disabled={saving || !draft.trim()} className="ragvion-btn h-7 px-2.5 rounded-md bg-obsidian text-alabaster text-xs inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"><Check className="w-3.5 h-3.5" />{saving ? "Saving…" : "Save"}</button>
                 </div>
               </div>
             </>
@@ -134,7 +134,7 @@ export const UserMessage = React.memo(function UserMessage({
                   disabled={isLoading}
                   aria-label="Retry this prompt"
                   title="Retry"
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 transition-colors duration-150 cursor-pointer"
+                  className="ragvion-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                 </button>
@@ -146,7 +146,7 @@ export const UserMessage = React.memo(function UserMessage({
                   disabled={isLoading}
                   aria-label="Edit message"
                   title="Edit"
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 transition-colors duration-150 cursor-pointer"
+                  className="ragvion-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
                 >
                   <Pencil className="h-3.5 w-3.5" />
                 </button>
@@ -156,9 +156,9 @@ export const UserMessage = React.memo(function UserMessage({
                 onClick={() => void copyMessage()}
                 aria-label={copied ? "Message copied" : "Copy message"}
                 title={copied ? "Copied" : "Copy"}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] transition-colors duration-150 cursor-pointer"
+                className="ragvion-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] cursor-pointer"
               >
-                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {copied ? <Check className="h-3.5 w-3.5 ragvion-success-pop" /> : <Copy className="h-3.5 w-3.5" />}
               </button>
             </div>
           )}

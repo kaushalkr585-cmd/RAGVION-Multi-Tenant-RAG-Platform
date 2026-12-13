@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, MessageSquare, Search, X } from "@/components/icons";
 import { ChatSession } from "@/lib/types";
+import { useAnimatedPresence } from "@/lib/motion";
 
 interface SearchConversationsModalProps {
   isOpen: boolean;
@@ -43,6 +44,7 @@ export function SearchConversationsModal({
   const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [localQuery, setLocalQuery] = useState(searchQuery);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const { shouldRender, isClosing } = useAnimatedPresence(isOpen, 160);
 
   useEffect(() => {
     setLocalQuery(searchQuery);
@@ -117,20 +119,24 @@ export function SearchConversationsModal({
     };
   }, [isOpen, filtered, selectedIndex, onClose, onSelectSession]);
 
-  if (!isOpen) return null;
+  if (!shouldRender) return null;
 
   const trimmedQuery = localQuery.trim();
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-[10vh] sm:pt-[13vh] px-3 sm:px-4 pb-[max(1rem,env(safe-area-inset-bottom))] bg-black/45 backdrop-blur-[2px]"
+      className={`fixed inset-0 z-50 flex items-start justify-center pt-[10vh] sm:pt-[13vh] px-3 sm:px-4 pb-[max(1rem,env(safe-area-inset-bottom))] bg-black/45 ${
+        isClosing ? "ragvion-backdrop-exit" : "ragvion-backdrop-enter"
+      }`}
       role="dialog"
       aria-modal="true"
       aria-label="Search conversations"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-[580px] rounded-[16px] bg-paper border border-[var(--border-subtle)] shadow-[0_18px_50px_-12px_rgba(0,0,0,0.28)] dark:shadow-[0_22px_56px_-12px_rgba(0,0,0,0.65)] overflow-hidden flex flex-col font-sans"
+        className={`w-full max-w-[580px] rounded-[16px] bg-paper border border-[var(--border-subtle)] shadow-[0_18px_50px_-12px_rgba(0,0,0,0.28)] dark:shadow-[0_22px_56px_-12px_rgba(0,0,0,0.65)] overflow-hidden flex flex-col font-sans ${
+          isClosing ? "ragvion-modal-exit" : "ragvion-modal-enter"
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Fixed Search Input Bar */}

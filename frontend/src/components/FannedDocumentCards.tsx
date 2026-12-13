@@ -91,7 +91,7 @@ export function FannedDocumentCards({
   return (
     <div
       aria-label="Attached documents preview stack"
-      className="doc-fan-group flex items-end select-none relative z-0 origin-bottom pointer-events-auto"
+      className="doc-fan-group ragvion-section-reveal flex items-end select-none relative z-0 origin-bottom pointer-events-auto"
     >
       {visible.map((doc, idx) => {
         const cfg = activeConfigs[idx];
@@ -136,7 +136,7 @@ export function FannedDocumentCards({
                   }}
                   title={`Remove ${doc.filename}`}
                   aria-label={`Remove ${doc.filename}`}
-                  className="inline-flex h-5 w-5 items-center justify-center opacity-60 hover:opacity-100 rounded-full hover:bg-black/10 dark:hover:bg-white/15 text-muted hover:text-ink transition shrink-0 cursor-pointer"
+                  className="ragvion-btn inline-flex h-5 w-5 items-center justify-center opacity-60 hover:opacity-100 rounded-full hover:bg-black/10 dark:hover:bg-white/15 text-muted hover:text-ink shrink-0 cursor-pointer"
                 >
                   <X className="w-2.5 h-2.5" />
                 </button>

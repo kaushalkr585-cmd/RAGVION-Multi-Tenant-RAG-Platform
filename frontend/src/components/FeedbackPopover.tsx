@@ -145,7 +145,7 @@ export function FeedbackPopover({
             {FEEDBACK_REASONS.map((item, index) => (
               <label
                 key={item}
-                className={`flex min-h-9 cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition-colors focus-within:ring-2 focus-within:ring-ink/30 ${
+                className={`ragvion-btn flex min-h-9 cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs focus-within:ring-2 focus-within:ring-ink/30 ${
                   reason === item
                     ? "border-ink/30 bg-stone/70 text-ink dark:bg-white/[0.1]"
                     : "border-black/[0.07] text-secondary hover:bg-black/[0.035] dark:border-white/[0.08] dark:hover:bg-white/[0.04]"
@@ -179,10 +179,10 @@ export function FeedbackPopover({
         />
         {error && <p role="alert" className="mb-0 mt-2 text-xs text-red-600 dark:text-red-400">{error}</p>}
         <div className="mt-3 flex justify-end gap-2">
-          <button type="button" disabled={submitting} onClick={onClose} className="min-h-9 rounded-lg px-3 text-xs text-muted hover:bg-black/[0.05] disabled:opacity-50 dark:hover:bg-white/[0.06]">
+          <button type="button" disabled={submitting} onClick={onClose} className="ragvion-btn min-h-9 rounded-lg px-3 text-xs text-muted hover:bg-black/[0.05] disabled:opacity-50 dark:hover:bg-white/[0.06] cursor-pointer">
             Cancel
           </button>
-          <button type="button" disabled={submitting} onClick={onSubmit} className="inline-flex min-h-9 items-center gap-2 rounded-lg bg-obsidian px-3 text-xs font-medium text-alabaster disabled:opacity-60">
+          <button type="button" disabled={submitting} onClick={onSubmit} className="ragvion-btn inline-flex min-h-9 items-center gap-2 rounded-lg bg-obsidian px-3 text-xs font-medium text-alabaster disabled:opacity-60 cursor-pointer">
             {submitting && <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-r-transparent" />}
             {submitting ? "Submitting…" : "Submit feedback"}
           </button>

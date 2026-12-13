@@ -28,6 +28,7 @@ import { ActiveTab, ChatSession } from "@/lib/types";
 import { RagvionLogo } from "../shared/RagvionLogo";
 import { UserAvatar } from "../shared/UserAvatar";
 import { ConfirmDialog } from "../shared/ConfirmDialog";
+import { useAnimatedPresence } from "@/lib/motion";
 
 interface SidebarProps {
   authStatus: "loading" | "authenticated" | "unauthenticated" | "error";
@@ -134,6 +135,8 @@ export const Sidebar = React.memo(function Sidebar({
   const [deleteSessionTarget, setDeleteSessionTarget] = useState<ChatSession | null>(null);
   const [deletingSession, setDeletingSession] = useState(false);
   const [deleteSessionError, setDeleteSessionError] = useState("");
+  const { shouldRender: renderMobileDrawer, isClosing: closingMobileDrawer } =
+    useAnimatedPresence(mobileOpen, 200);
 
   const profileMenuRef = useRef<HTMLDivElement>(null);
   const sessionMenuRef = useRef<HTMLDivElement>(null);
@@ -286,7 +289,7 @@ export const Sidebar = React.memo(function Sidebar({
     return (
       <div
         key={s.id}
-        className={`group relative flex items-center h-9 rounded-[8px] transition-colors duration-150 ${
+        className={`group relative flex items-center h-9 rounded-[8px] transition-colors duration-[200ms] ease-[var(--motion-ease-out)] ${
           isActive
             ? "bg-[var(--surface-stone)] text-ink font-medium"
             : "text-secondary hover:text-ink hover:bg-[var(--surface-hover)]"
@@ -368,7 +371,7 @@ export const Sidebar = React.memo(function Sidebar({
             ref={sessionMenuPortalRef}
             role="menu"
             style={{ position: "fixed", top: sessionMenuPosition.top, left: sessionMenuPosition.left }}
-            className="z-[100] w-48 max-h-[calc(100dvh-16px)] overflow-y-auto rounded-xl bg-[#252523] text-[#f1f1ed] border border-white/10 shadow-[0_12px_30px_rgba(0,0,0,0.28)] p-1.5 text-[13px]"
+            className="ragvion-popover-enter z-[100] w-48 max-h-[calc(100dvh-16px)] overflow-y-auto rounded-xl bg-[#252523] text-[#f1f1ed] border border-white/10 shadow-[0_12px_30px_rgba(0,0,0,0.28)] p-1.5 text-[13px]"
           >
             <button
               type="button"
@@ -523,7 +526,7 @@ export const Sidebar = React.memo(function Sidebar({
                 onClick={item.onClick}
                 aria-label={item.label}
                 title={isCollapsedView ? item.label : undefined}
-                className={`w-full h-[40px] rounded-[8px] flex items-center transition-colors duration-150 cursor-pointer ${
+                className={`relative w-full h-[40px] rounded-[8px] flex items-center transition-colors duration-[200ms] ease-[var(--motion-ease-out)] cursor-pointer ${
                   isCollapsedView ? "justify-center px-0" : "justify-between px-2.5"
                 } ${
                   item.active
@@ -531,6 +534,14 @@ export const Sidebar = React.memo(function Sidebar({
                     : "text-secondary hover:text-ink hover:bg-[var(--surface-hover)]"
                 }`}
               >
+                {!isCollapsedView && (
+                  <span
+                    aria-hidden="true"
+                    className={`absolute left-0 top-2 bottom-2 w-[2.5px] rounded-r-full bg-ink transition-[opacity,transform] duration-[200ms] ease-[var(--motion-ease-out)] ${
+                      item.active ? "opacity-80 scale-y-100" : "opacity-0 scale-y-50"
+                    }`}
+                  />
+                )}
                 <span className="flex items-center gap-[10px] min-w-0">
                   <Icon className="w-[18px] h-[18px] shrink-0" />
                   {!isCollapsedView && (
@@ -538,7 +549,7 @@ export const Sidebar = React.memo(function Sidebar({
                   )}
                 </span>
                 {!isCollapsedView && item.badge !== undefined && (
-                  <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-md bg-paper/80 text-muted border border-[var(--border-subtle)]">
+                  <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-md bg-paper/80 text-muted border border-[var(--border-subtle)] transition-colors duration-150">
                     {item.badge}
                   </span>
                 )}
@@ -547,7 +558,7 @@ export const Sidebar = React.memo(function Sidebar({
               {isCollapsedView && (
                 <span
                   role="tooltip"
-                  className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-[calc(100%+10px)] top-1/2 -translate-y-1/2 z-50 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium bg-[var(--surface-paper)] text-ink border border-[var(--border-subtle)] shadow-lg"
+                  className="pointer-events-none opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-[opacity,transform] duration-150 ease-[var(--motion-ease-out)] absolute left-[calc(100%+10px)] top-1/2 -translate-y-1/2 z-50 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium bg-[var(--surface-paper)] text-ink border border-[var(--border-subtle)] shadow-lg"
                 >
                   {item.label}
                 </span>
@@ -570,7 +581,7 @@ export const Sidebar = React.memo(function Sidebar({
           </button>
           <span
             role="tooltip"
-            className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-[calc(100%+10px)] top-1/2 -translate-y-1/2 z-50 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium bg-[var(--surface-paper)] text-ink border border-[var(--border-subtle)] shadow-lg"
+            className="pointer-events-none opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-[opacity,transform] duration-150 ease-[var(--motion-ease-out)] absolute left-[calc(100%+10px)] top-1/2 -translate-y-1/2 z-50 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium bg-[var(--surface-paper)] text-ink border border-[var(--border-subtle)] shadow-lg"
           >
             Pinned conversation
           </span>
@@ -623,8 +634,8 @@ export const Sidebar = React.memo(function Sidebar({
 
           <div className="flex-1 min-h-0 overflow-y-auto px-3 pb-3 space-y-0.5 overscroll-contain">
             {conversationsLoading && sortedSessions.length === 0 ? (
-              <div className="space-y-2 px-2.5 py-2" aria-label="Loading conversations">
-                {["w-4/5", "w-3/5", "w-2/3"].map((width) => <div key={width} className={`h-3 ${width} rounded bg-[var(--surface-hover)] animate-pulse`} />)}
+              <div className="space-y-2.5 px-2.5 py-2" aria-label="Loading conversations">
+                {["w-4/5", "w-3/5", "w-2/3"].map((width) => <div key={width} className={`h-3 ${width} rounded ragvion-skeleton`} />)}
               </div>
             ) : sortedSessions.length === 0 ? (
               <p className="px-2.5 py-2 text-[12.5px] text-muted/80 leading-relaxed m-0">
@@ -653,11 +664,11 @@ export const Sidebar = React.memo(function Sidebar({
             }`}
             aria-label="Restoring your session"
           >
-            <div className="w-8 h-8 rounded-full bg-[var(--surface-hover)] animate-pulse" />
+            <div className="w-8 h-8 rounded-full ragvion-skeleton shrink-0" />
             {!isCollapsedView && (
               <div className="space-y-1.5 flex-1 min-w-0">
-                <div className="h-3 w-24 rounded bg-[var(--surface-hover)] animate-pulse" />
-                <div className="h-2.5 w-32 rounded bg-[var(--surface-hover)] animate-pulse" />
+                <div className="h-3 w-24 rounded ragvion-skeleton" />
+                <div className="h-2.5 w-32 rounded ragvion-skeleton" />
               </div>
             )}
           </div>
@@ -697,7 +708,7 @@ export const Sidebar = React.memo(function Sidebar({
         {profileMenuOpen && authStatus !== "loading" && authStatus !== "error" && (
           <div
             role="menu"
-            className={`z-50 rounded-2xl bg-paper border border-[var(--border-subtle)] shadow-2xl p-1.5 text-[13.5px] ${
+            className={`ragvion-popover-enter z-50 rounded-2xl bg-paper border border-[var(--border-subtle)] shadow-2xl p-1.5 text-[13.5px] ${
               isCollapsedView
                 ? "fixed left-[74px] bottom-3 w-60"
                 : "absolute bottom-[calc(100%+6px)] left-2.5 right-2.5"
@@ -789,7 +800,7 @@ export const Sidebar = React.memo(function Sidebar({
       {/* Desktop Persistent Collapsible Sidebar (Expanded ~300px / Collapsed ~68px) */}
       <aside
         aria-label="Primary sidebar"
-        className={`hidden md:flex shrink-0 h-[100dvh] bg-sidebar border-r border-[var(--border-subtle)] transition-[width] duration-200 ease-out relative z-30 ${
+        className={`hidden md:flex shrink-0 h-[100dvh] bg-sidebar border-r border-[var(--border-subtle)] transition-[width] duration-[250ms] ease-[var(--motion-ease-out)] relative z-30 ${
           collapsed ? "w-[68px]" : "w-[300px]"
         }`}
       >
@@ -797,16 +808,25 @@ export const Sidebar = React.memo(function Sidebar({
       </aside>
 
       {/* Mobile Slide-In Drawer (< 768px) */}
-      {mobileOpen && (
-        <div className="fixed inset-0 z-50 md:hidden flex" role="dialog" aria-modal="true" aria-label="Mobile navigation">
+      {renderMobileDrawer && (
+        <div
+          className="fixed inset-0 z-50 md:hidden flex"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Mobile navigation"
+        >
           <div
-            className="w-[296px] max-w-[85vw] h-[100dvh] bg-sidebar border-r border-[var(--border-subtle)] shadow-2xl flex flex-col"
+            className={`relative z-10 w-[296px] max-w-[85vw] h-[100dvh] bg-sidebar border-r border-[var(--border-subtle)] shadow-2xl flex flex-col ${
+              closingMobileDrawer ? "ragvion-drawer-exit" : "ragvion-drawer-enter"
+            }`}
             onClick={(e) => e.stopPropagation()}
           >
             {renderSidebarBody(false, true)}
           </div>
           <div
-            className="flex-1 bg-black/55 backdrop-blur-xs transition-opacity duration-200"
+            className={`flex-1 bg-black/55 ${
+              closingMobileDrawer ? "ragvion-backdrop-exit" : "ragvion-backdrop-enter"
+            }`}
             onClick={onCloseMobile}
           />
         </div>
