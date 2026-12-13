@@ -13,6 +13,12 @@ import {
 import { recordPerfMetric } from "@/lib/perfTelemetry";
 import { reconcileEvaluationSnapshot, normalizeLifecycleStatus } from "@/lib/evaluationSync";
 import { evaluationWatcher } from "@/lib/evaluationWatcher";
+import { useTheme } from "@/components/ThemeProvider";
+import {
+  mergeSavedPreferences,
+  readStoredManualTheme,
+  reconcileAccountTheme,
+} from "@/lib/theme";
 import {
   buildFallbackDocumentSuggestions,
   clearCachedDocumentSuggestionsForScope,
@@ -268,7 +274,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [authStatus, setAuthStatus] = useState<AuthInitializationState>("loading");
   const [authError, setAuthError] = useState<string | null>(null);
   const [account, setAccount] = useState<UserAccountState | null>(null);
-  const [theme, setTheme] = useState<ThemeMode>("dark");
+  const { theme, setTheme } = useTheme();
   const [activeTab, setActiveTab] = useState<ActiveTab>("ask");
   const previousTabRef = useRef<ActiveTab>("ask");
   const tabHistoryRef = useRef<ActiveTab[]>([]);
@@ -734,19 +740,6 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     document.title = `${sectionTitle} | Ragvion`;
   }, [activeTab, activeSession.messages.length, activeSession.title]);
 
-  const applyTheme = useCallback((mode: ThemeMode) => {
-    setTheme(mode);
-    const root = document.documentElement;
-    if (mode === "dark") {
-      root.classList.add("dark");
-    } else {
-      root.classList.remove("dark");
-    }
-    try {
-      window.localStorage.setItem("ragvion_theme", mode);
-    } catch {}
-  }, []);
-
   const clearExpiredAccountState = () => {
     workspaceLoadSequenceRef.current += 1;
     conversationCache.clearAll();
@@ -885,12 +878,6 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
 
   useEffect(() => {
     let mounted = true;
-    const savedTheme = (typeof window !== "undefined" ? window.localStorage.getItem("ragvion_theme") : null) as ThemeMode | null;
-    if (savedTheme === "light" || savedTheme === "dark") {
-      applyTheme(savedTheme);
-    } else {
-      applyTheme("dark");
-    }
 
     // Hydrate persisted sidebar collapsed preference safely client-side (default collapsed on tablet)
     try {
@@ -903,10 +890,6 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         setSidebarCollapsed(true);
       }
     } catch {}
-    // Enable smooth theme transitions only after initial theme synchronization prevents flash
-    requestAnimationFrame(() => {
-      document.documentElement.classList.add("theme-ready");
-    });
 
     const urlParams = new URLSearchParams(window.location.search);
     const requestedTab = urlParams.get("tab");
@@ -947,20 +930,31 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       try {
         const profile = await fetchBootstrapProfileOnce();
         if (!mounted) return;
-        setAccount(profile);
-        authUserIdRef.current = profile.user_id;
-        setAuthStatus(profile.signed_in ? "authenticated" : "unauthenticated");
+        const {
+          account: reconciledProfile,
+          activeThemeOverride,
+          shouldSyncBackendTheme,
+        } = reconcileAccountTheme(profile);
+        setAccount(reconciledProfile);
+        authUserIdRef.current = reconciledProfile.user_id;
+        setAuthStatus(reconciledProfile.signed_in ? "authenticated" : "unauthenticated");
         setAuthError(null);
-        if (!savedTheme && profile?.preferences?.theme) {
-          applyTheme(profile.preferences.theme);
+        if (activeThemeOverride && readStoredManualTheme() !== activeThemeOverride) {
+          setTheme(activeThemeOverride);
         }
-        setStrategy(profile.preferences.default_retrieval_strategy);
-        setQueryMode(profile.preferences.default_query_mode);
-        if (profile.preferences.knowledge_mode) {
-          setKnowledgeMode(profile.preferences.knowledge_mode);
+        if (shouldSyncBackendTheme) {
+          void saveUserPreferences({
+            ...reconciledProfile.preferences,
+            theme: shouldSyncBackendTheme,
+          }).catch(() => {});
         }
-        setTopK(profile.preferences.default_top_k);
-        setDriveFolderId(profile.google_drive.folder_id || "root");
+        setStrategy(reconciledProfile.preferences.default_retrieval_strategy);
+        setQueryMode(reconciledProfile.preferences.default_query_mode);
+        if (reconciledProfile.preferences.knowledge_mode) {
+          setKnowledgeMode(reconciledProfile.preferences.knowledge_mode);
+        }
+        setTopK(reconciledProfile.preferences.default_top_k);
+        setDriveFolderId(reconciledProfile.google_drive.folder_id || "root");
 
         setBootstrapping(false);
         if (typeof performance !== "undefined") {
@@ -1025,7 +1019,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     return () => {
       mounted = false;
     };
-  }, [applyTheme, loadWorkspaceData]);
+  }, [loadWorkspaceData, setTheme]);
 
   const retryAuthInitialization = async () => {
     workspaceLoadSequenceRef.current += 1;
@@ -1049,9 +1043,23 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setBootstrapping(true);
     try {
       const profile = await fetchAccountProfile();
-      authUserIdRef.current = profile.user_id;
-      setAccount(profile);
-      setAuthStatus(profile.signed_in ? "authenticated" : "unauthenticated");
+      const {
+        account: reconciledProfile,
+        activeThemeOverride,
+        shouldSyncBackendTheme,
+      } = reconcileAccountTheme(profile);
+      authUserIdRef.current = reconciledProfile.user_id;
+      setAccount(reconciledProfile);
+      setAuthStatus(reconciledProfile.signed_in ? "authenticated" : "unauthenticated");
+      if (activeThemeOverride && readStoredManualTheme() !== activeThemeOverride) {
+        setTheme(activeThemeOverride);
+      }
+      if (shouldSyncBackendTheme) {
+        void saveUserPreferences({
+          ...reconciledProfile.preferences,
+          theme: shouldSyncBackendTheme,
+        }).catch(() => {});
+      }
       setBootstrapping(false);
       if (!profile.signed_in) return;
       setDocumentsLoading(true);
@@ -2327,17 +2335,27 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }
   };
 
-  const handleSavePreferences = async (newPrefs: RagvionPreferences) => {
+  const preferencesSeqRef = useRef(0);
+
+  const handleSavePreferences = async (
+    newPrefs: RagvionPreferences,
+    options?: { allowThemeUpdate?: boolean }
+  ) => {
     if (!isAuthenticated) return;
-    const updated = await saveUserPreferences(newPrefs);
-    setAccount(updated);
-    applyTheme(updated.preferences.theme);
-    setStrategy(updated.preferences.default_retrieval_strategy);
-    setQueryMode(updated.preferences.default_query_mode);
-    if (updated.preferences.knowledge_mode) {
-      setKnowledgeMode(updated.preferences.knowledge_mode);
+    const seq = ++preferencesSeqRef.current;
+    const safePrefs = mergeSavedPreferences(newPrefs, {
+      explicitThemeUpdate: options?.allowThemeUpdate,
+    });
+    const updated = await saveUserPreferences(safePrefs);
+    if (seq !== preferencesSeqRef.current) return;
+    const { account: reconciledUpdated } = reconcileAccountTheme(updated);
+    setAccount(reconciledUpdated);
+    setStrategy(reconciledUpdated.preferences.default_retrieval_strategy);
+    setQueryMode(reconciledUpdated.preferences.default_query_mode);
+    if (reconciledUpdated.preferences.knowledge_mode) {
+      setKnowledgeMode(reconciledUpdated.preferences.knowledge_mode);
     }
-    setTopK(updated.preferences.default_top_k);
+    setTopK(reconciledUpdated.preferences.default_top_k);
   };
 
   const handleChangeKnowledgeMode = (nextMode: KnowledgeMode) => {
@@ -2348,9 +2366,17 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   };
 
   const handleSelectTheme = async (nextTheme: ThemeMode) => {
-    applyTheme(nextTheme);
-    if (account) {
-      await handleSavePreferences({ ...account.preferences, theme: nextTheme }).catch(() => {});
+    setTheme(nextTheme);
+    setAccount((prev) =>
+      prev
+        ? { ...prev, preferences: { ...prev.preferences, theme: nextTheme } }
+        : prev
+    );
+    if (account && isAuthenticated) {
+      await handleSavePreferences(
+        { ...account.preferences, theme: nextTheme },
+        { allowThemeUpdate: true }
+      ).catch(() => {});
     }
   };
 

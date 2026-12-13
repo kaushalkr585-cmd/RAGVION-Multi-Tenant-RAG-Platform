@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React from "react";
 import Link from "next/link";
 import { RagvionLogo } from "./shared/RagvionLogo";
+import { useTheme } from "./ThemeProvider";
 
 interface AuthShellProps {
   title: string;
@@ -12,20 +13,7 @@ interface AuthShellProps {
 }
 
 export function AuthShell({ title, subtitle, children, footer }: AuthShellProps) {
-  const [dark, setDark] = useState(true);
-
-  useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem("ragvion_theme");
-      const isDark = saved !== "light";
-      setDark(isDark);
-      if (isDark) {
-        document.documentElement.classList.add("dark");
-      } else {
-        document.documentElement.classList.remove("dark");
-      }
-    } catch {}
-  }, []);
+  const { theme, isInitialized } = useTheme();
 
   return (
     <main className="min-h-screen flex flex-col justify-center items-center px-5 py-12">
@@ -46,7 +34,7 @@ export function AuthShell({ title, subtitle, children, footer }: AuthShellProps)
         <section className="paper-card rounded-3xl p-6 sm:p-8 shadow-sm">{children}</section>
 
         {footer && <div className="text-center text-xs text-muted">{footer}</div>}
-        <span className="sr-only">{dark ? "dark" : "light"}</span>
+        <span className="sr-only">{isInitialized ? theme : ""}</span>
       </div>
     </main>
   );

@@ -1,4 +1,6 @@
 import type { Metadata } from "next";
+import { ThemeProvider } from "@/components/ThemeProvider";
+import { THEME_INIT_SCRIPT } from "@/lib/theme";
 import "katex/dist/katex.min.css";
 import "./globals.css";
 
@@ -17,7 +19,6 @@ export default function RootLayout({
     <html
       lang="en"
       suppressHydrationWarning
-      className="dark"
     >
       <head>
         <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -32,7 +33,7 @@ export default function RootLayout({
         />
         <script
           dangerouslySetInnerHTML={{
-            __html: `(function(){try{var t=localStorage.getItem('ragvion_theme')||'dark';if(t==='dark'){document.documentElement.classList.add('dark')}else{document.documentElement.classList.remove('dark')}}catch(e){document.documentElement.classList.add('dark')}})();`,
+            __html: THEME_INIT_SCRIPT,
           }}
         />
       </head>
@@ -50,7 +51,9 @@ export default function RootLayout({
           <path d="M360 30 C280 90, 220 190, 210 290 C280 250, 360 150, 360 30Z" fill="#1F1F1D" />
           <path d="M410 140 C310 160, 240 240, 200 340 C290 320, 380 230, 410 140Z" fill="#1F1F1D" />
         </svg>
-        <div className="relative z-10 min-h-[100dvh] flex flex-col">{children}</div>
+        <ThemeProvider>
+          <div className="relative z-10 min-h-[100dvh] flex flex-col">{children}</div>
+        </ThemeProvider>
       </body>
     </html>
   );
