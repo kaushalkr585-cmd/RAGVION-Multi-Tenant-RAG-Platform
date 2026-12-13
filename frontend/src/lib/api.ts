@@ -1439,11 +1439,15 @@ export async function disconnectGoogleDriveAccount(): Promise<UserAccountState> 
   return parseJsonOrThrow(res, "Google Drive disconnect failed");
 }
 
-export async function saveUserPreferences(prefs: RagvionPreferences): Promise<UserAccountState> {
+export async function saveUserPreferences(
+  prefs: RagvionPreferences,
+  options?: { signal?: AbortSignal }
+): Promise<UserAccountState> {
   const res = await apiFetch("/account/preferences", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(prefs),
+    signal: options?.signal,
   });
   return parseJsonOrThrow(res, "Failed to save preferences");
 }

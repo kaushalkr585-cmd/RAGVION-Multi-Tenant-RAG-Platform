@@ -15,6 +15,7 @@ import { reconcileEvaluationSnapshot, normalizeLifecycleStatus } from "@/lib/eva
 import { evaluationWatcher } from "@/lib/evaluationWatcher";
 import { useTheme } from "@/components/ThemeProvider";
 import {
+  createPreferenceSaveQueue,
   mergeSavedPreferences,
   readStoredManualTheme,
   reconcileAccountTheme,
@@ -274,6 +275,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [authStatus, setAuthStatus] = useState<AuthInitializationState>("loading");
   const [authError, setAuthError] = useState<string | null>(null);
   const [account, setAccount] = useState<UserAccountState | null>(null);
+  const accountRef = useRef<UserAccountState | null>(null);
+  accountRef.current = account;
   const { theme, setTheme } = useTheme();
   const [activeTab, setActiveTab] = useState<ActiveTab>("ask");
   const previousTabRef = useRef<ActiveTab>("ask");
@@ -300,6 +303,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
 
   const isGuest = authStatus === "unauthenticated";
   const isAuthenticated = authStatus === "authenticated" && account?.signed_in === true;
+  const isAuthenticatedRef = useRef(false);
+  isAuthenticatedRef.current = isAuthenticated;
 
   // Workspaces & Documents
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>([]);
@@ -740,8 +745,51 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     document.title = `${sectionTitle} | Ragvion`;
   }, [activeTab, activeSession.messages.length, activeSession.title]);
 
+  const preferencesSaveQueueRef = useRef<ReturnType<
+    typeof createPreferenceSaveQueue<RagvionPreferences, UserAccountState>
+  > | null>(null);
+
+  const getPreferencesSaveQueue = useCallback(() => {
+    if (!preferencesSaveQueueRef.current) {
+      preferencesSaveQueueRef.current = createPreferenceSaveQueue<
+        RagvionPreferences,
+        UserAccountState
+      >(
+        (prefs) => saveUserPreferences(prefs),
+        (updated) => {
+          const { account: reconciledUpdated } = reconcileAccountTheme(updated);
+          accountRef.current = reconciledUpdated;
+          setAccount(reconciledUpdated);
+          setStrategy(reconciledUpdated.preferences.default_retrieval_strategy);
+          setQueryMode(reconciledUpdated.preferences.default_query_mode);
+          if (reconciledUpdated.preferences.knowledge_mode) {
+            setKnowledgeMode(reconciledUpdated.preferences.knowledge_mode);
+          }
+          setTopK(reconciledUpdated.preferences.default_top_k);
+        }
+      );
+    }
+    return preferencesSaveQueueRef.current;
+  }, []);
+
+  const enqueuePreferencesSave = useCallback(
+    async (
+      newPrefs: RagvionPreferences,
+      options?: { allowThemeUpdate?: boolean; authenticatedOverride?: boolean }
+    ) => {
+      const canSave = options?.authenticatedOverride ?? isAuthenticatedRef.current;
+      if (!canSave) return;
+      const safePrefs = mergeSavedPreferences(newPrefs, {
+        explicitThemeUpdate: options?.allowThemeUpdate,
+      });
+      await getPreferencesSaveQueue().enqueue(safePrefs);
+    },
+    [getPreferencesSaveQueue]
+  );
+
   const clearExpiredAccountState = () => {
     workspaceLoadSequenceRef.current += 1;
+    getPreferencesSaveQueue().reset();
     conversationCache.clearAll();
     writeBootstrapSnapshot(null);
     authUserIdRef.current = "";
@@ -943,10 +991,13 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
           setTheme(activeThemeOverride);
         }
         if (shouldSyncBackendTheme) {
-          void saveUserPreferences({
-            ...reconciledProfile.preferences,
-            theme: shouldSyncBackendTheme,
-          }).catch(() => {});
+          void enqueuePreferencesSave(
+            {
+              ...reconciledProfile.preferences,
+              theme: shouldSyncBackendTheme,
+            },
+            { allowThemeUpdate: true, authenticatedOverride: true }
+          ).catch(() => {});
         }
         setStrategy(reconciledProfile.preferences.default_retrieval_strategy);
         setQueryMode(reconciledProfile.preferences.default_query_mode);
@@ -1019,10 +1070,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     return () => {
       mounted = false;
     };
-  }, [loadWorkspaceData, setTheme]);
+  }, [enqueuePreferencesSave, loadWorkspaceData, setTheme]);
 
   const retryAuthInitialization = async () => {
     workspaceLoadSequenceRef.current += 1;
+    getPreferencesSaveQueue().reset();
     conversationCache.clearAll();
     writeBootstrapSnapshot(null);
     authUserIdRef.current = "";
@@ -1055,10 +1107,13 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         setTheme(activeThemeOverride);
       }
       if (shouldSyncBackendTheme) {
-        void saveUserPreferences({
-          ...reconciledProfile.preferences,
-          theme: shouldSyncBackendTheme,
-        }).catch(() => {});
+        void enqueuePreferencesSave(
+          {
+            ...reconciledProfile.preferences,
+            theme: shouldSyncBackendTheme,
+          },
+          { allowThemeUpdate: true, authenticatedOverride: true }
+        ).catch(() => {});
       }
       setBootstrapping(false);
       if (!profile.signed_in) return;
@@ -1192,7 +1247,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       setDriveFiles([]);
       setDriveNextPageToken(null);
       const updatedProfile = await fetchAccountProfile().catch(() => null);
-      if (updatedProfile) setAccount(updatedProfile);
+      if (updatedProfile) setAccount(reconcileAccountTheme(updatedProfile).account);
     } catch (err: any) {
       setGlobalError(err?.message || "Failed to disconnect Google Drive");
     }
@@ -2335,61 +2390,52 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }
   };
 
-  const preferencesSeqRef = useRef(0);
-
   const handleSavePreferences = async (
     newPrefs: RagvionPreferences,
     options?: { allowThemeUpdate?: boolean }
   ) => {
-    if (!isAuthenticated) return;
-    const seq = ++preferencesSeqRef.current;
-    const safePrefs = mergeSavedPreferences(newPrefs, {
-      explicitThemeUpdate: options?.allowThemeUpdate,
-    });
-    const updated = await saveUserPreferences(safePrefs);
-    if (seq !== preferencesSeqRef.current) return;
-    const { account: reconciledUpdated } = reconcileAccountTheme(updated);
-    setAccount(reconciledUpdated);
-    setStrategy(reconciledUpdated.preferences.default_retrieval_strategy);
-    setQueryMode(reconciledUpdated.preferences.default_query_mode);
-    if (reconciledUpdated.preferences.knowledge_mode) {
-      setKnowledgeMode(reconciledUpdated.preferences.knowledge_mode);
-    }
-    setTopK(reconciledUpdated.preferences.default_top_k);
+    await enqueuePreferencesSave(newPrefs, options);
   };
 
   const handleChangeKnowledgeMode = (nextMode: KnowledgeMode) => {
     setKnowledgeMode(nextMode);
-    if (account && isAuthenticated) {
-      void handleSavePreferences({ ...account.preferences, knowledge_mode: nextMode }).catch(() => {});
+    const currentAccount = accountRef.current;
+    if (currentAccount && isAuthenticated) {
+      void enqueuePreferencesSave({
+        ...currentAccount.preferences,
+        knowledge_mode: nextMode,
+      }).catch(() => {});
     }
   };
 
   const handleSelectTheme = async (nextTheme: ThemeMode) => {
     setTheme(nextTheme);
-    setAccount((prev) =>
-      prev
-        ? { ...prev, preferences: { ...prev.preferences, theme: nextTheme } }
-        : prev
-    );
-    if (account && isAuthenticated) {
-      await handleSavePreferences(
-        { ...account.preferences, theme: nextTheme },
-        { allowThemeUpdate: true }
-      ).catch(() => {});
+    const currentAccount = accountRef.current;
+    const nextPrefs = currentAccount
+      ? { ...currentAccount.preferences, theme: nextTheme }
+      : null;
+    if (currentAccount && nextPrefs) {
+      const nextAccount = { ...currentAccount, preferences: nextPrefs };
+      accountRef.current = nextAccount;
+      setAccount(nextAccount);
+    }
+    if (nextPrefs && isAuthenticated) {
+      await enqueuePreferencesSave(nextPrefs, {
+        allowThemeUpdate: true,
+      }).catch(() => {});
     }
   };
 
   const handleUploadAvatar = async (file: File) => {
     if (!isAuthenticated) return;
     const updated = await uploadUserAvatar(file);
-    setAccount(updated);
+    setAccount(reconcileAccountTheme(updated).account);
   };
 
   const handleRemoveAvatar = async () => {
     if (!isAuthenticated) return;
     const updated = await removeUserAvatar();
-    setAccount(updated);
+    setAccount(reconcileAccountTheme(updated).account);
   };
 
   const handleToggleSidebarCollapse = () => {
@@ -2479,6 +2525,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     if (!isAuthenticated) return;
     await authLogout();
     workspaceLoadSequenceRef.current += 1;
+    getPreferencesSaveQueue().reset();
     authUserIdRef.current = "";
     activeWorkspaceIdRef.current = "";
     conversationCache.clearAll();
@@ -2514,6 +2561,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     if (!isAuthenticated) return;
     await deleteUserAccount();
     workspaceLoadSequenceRef.current += 1;
+    getPreferencesSaveQueue().reset();
     conversationCache.clearAll();
     writeBootstrapSnapshot(null);
     authUserIdRef.current = "";

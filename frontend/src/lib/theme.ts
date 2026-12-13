@@ -144,18 +144,136 @@ export function resolveActiveTheme(options?: {
   };
 }
 
+let themeSwitchFrameA: number | null = null;
+let themeSwitchFrameB: number | null = null;
+
+function cancelScheduledThemeTransitionRestore(): void {
+  if (typeof cancelAnimationFrame !== "function") return;
+  if (themeSwitchFrameA !== null) {
+    cancelAnimationFrame(themeSwitchFrameA);
+    themeSwitchFrameA = null;
+  }
+  if (themeSwitchFrameB !== null) {
+    cancelAnimationFrame(themeSwitchFrameB);
+    themeSwitchFrameB = null;
+  }
+}
+
 export function applyThemeToDocument(mode: ThemeMode, doc?: Document | null): void {
   const targetDoc = doc ?? (typeof document !== "undefined" ? document : null);
   const root = targetDoc?.documentElement;
   if (!root) return;
-  if (mode === "dark") {
-    root.classList.add("dark");
-  } else {
-    root.classList.remove("dark");
+
+  const isCurrentlyDark = root.classList.contains("dark");
+  const shouldBeDark = mode === "dark";
+
+  if (isCurrentlyDark !== shouldBeDark) {
+    cancelScheduledThemeTransitionRestore();
+    // Suppress staggered CSS transitions on buttons/cards while CSS variables swap
+    // so text colors and surface backgrounds always paint in the exact same frame.
+    root.classList.add("theme-switching");
+    if (shouldBeDark) {
+      root.classList.add("dark");
+    } else {
+      root.classList.remove("dark");
+    }
+    if (root.dataset) {
+      root.dataset.theme = mode;
+    }
+    try {
+      const win = targetDoc?.defaultView;
+      if (win && typeof win.getComputedStyle === "function") {
+        void win.getComputedStyle(root).color;
+      }
+      if (typeof requestAnimationFrame === "function") {
+        themeSwitchFrameA = requestAnimationFrame(() => {
+          themeSwitchFrameA = null;
+          themeSwitchFrameB = requestAnimationFrame(() => {
+            themeSwitchFrameB = null;
+            root.classList.remove("theme-switching");
+          });
+        });
+      } else {
+        root.classList.remove("theme-switching");
+      }
+    } catch {
+      root.classList.remove("theme-switching");
+    }
+    return;
   }
-  if (root.dataset) {
+
+  if (root.dataset && root.dataset.theme !== mode) {
     root.dataset.theme = mode;
   }
+}
+
+/**
+ * Single-flight coalescing serializer for preference saves.
+ * Prevents an older slow request (e.g. "light") from overtaking a newer click
+ * (e.g. "dark") either in React state or on the database server.
+ */
+export function createPreferenceSaveQueue<TPrefs, TResult>(
+  executor: (prefs: TPrefs, seq: number) => Promise<TResult>,
+  onLatestResult?: (result: TResult, seq: number) => void
+) {
+  let latestSeq = 0;
+  let running = false;
+  let pending: { prefs: TPrefs; seq: number; resolvers: Array<{ resolve: (r: TResult) => void; reject: (e: unknown) => void }> } | null = null;
+  let currentResolvers: Array<{ resolve: (r: TResult) => void; reject: (e: unknown) => void }> = [];
+
+  async function drain(): Promise<void> {
+    if (running) return;
+    running = true;
+    try {
+      while (pending) {
+        const batch = pending;
+        pending = null;
+        currentResolvers = batch.resolvers;
+        try {
+          const result = await executor(batch.prefs, batch.seq);
+          if (batch.seq === latestSeq) {
+            onLatestResult?.(result, batch.seq);
+          }
+          for (const { resolve } of currentResolvers) {
+            resolve(result);
+          }
+        } catch (err) {
+          for (const { reject } of currentResolvers) {
+            reject(err);
+          }
+        } finally {
+          currentResolvers = [];
+        }
+      }
+    } finally {
+      running = false;
+    }
+  }
+
+  return {
+    enqueue(prefs: TPrefs): Promise<TResult> {
+      const seq = ++latestSeq;
+      return new Promise<TResult>((resolve, reject) => {
+        if (pending) {
+          pending = {
+            prefs,
+            seq,
+            resolvers: [...pending.resolvers, { resolve, reject }],
+          };
+        } else {
+          pending = { prefs, seq, resolvers: [{ resolve, reject }] };
+        }
+        void drain();
+      });
+    },
+    getLatestSeq(): number {
+      return latestSeq;
+    },
+    reset(): void {
+      latestSeq += 1;
+      pending = null;
+    },
+  };
 }
 
 /**

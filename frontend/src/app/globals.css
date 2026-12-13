@@ -236,6 +236,13 @@ html.theme-ready body {
   transition: background-color 180ms ease, color 180ms ease;
 }
 
+html.theme-switching,
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+}
+
 /* Global Text Selection */
 ::selection {
   background-color: #2563EB;

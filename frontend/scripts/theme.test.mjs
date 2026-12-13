@@ -24,6 +24,7 @@ const {
   applyThemeToDocument,
   reconcileAccountTheme,
   mergeSavedPreferences,
+  createPreferenceSaveQueue,
 } = themeMod;
 
 function createMockStorage(initial = {}) {
@@ -245,4 +246,102 @@ test("throwing localStorage does not crash theme helpers or pre-paint script", (
     assert.equal(readStoredManualTheme(brokenStorage), null);
     runPrePaintScript({ storage: brokenStorage, systemDark: true, doc });
   });
+});
+
+test("rapid Light -> Dark click serializes preference saves and never reverts Dark back to Light", async () => {
+  const executed = [];
+  const applied = [];
+  let releaseFirst;
+  let releaseSecond;
+
+  const queue = createPreferenceSaveQueue(
+    async (prefs) => {
+      executed.push(prefs.theme);
+      if (executed.length === 1) {
+        await new Promise((resolve) => {
+          releaseFirst = resolve;
+        });
+      } else {
+        await new Promise((resolve) => {
+          releaseSecond = resolve;
+        });
+      }
+      return { preferences: { theme: prefs.theme } };
+    },
+    (res) => {
+      applied.push(res.preferences.theme);
+    }
+  );
+
+  // User clicks Light, then clicks Dark while Light save is still in flight
+  const p1 = queue.enqueue({ theme: "light" });
+  const p2 = queue.enqueue({ theme: "dark" });
+
+  // Only Request #1 ("light") should be in flight right now
+  await Promise.resolve();
+  assert.deepEqual(executed, ["light"]);
+
+  // Release slow Request #1 ("light") -> MUST NOT trigger onLatestResult ("light" must NOT overwrite "dark"!)
+  releaseFirst();
+  await p1;
+  assert.deepEqual(applied, []);
+
+  // Wait microtask for Request #2 ("dark") to begin
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(executed, ["light", "dark"]);
+
+  releaseSecond();
+  await p2;
+  assert.deepEqual(applied, ["dark"]);
+});
+
+test("coalesces intermediate toggles while a slow preference save is in flight", async () => {
+  const executed = [];
+  const applied = [];
+  let releaseFirst;
+
+  const queue = createPreferenceSaveQueue(
+    async (prefs) => {
+      executed.push(prefs.theme);
+      if (executed.length === 1) {
+        await new Promise((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return { preferences: { theme: prefs.theme } };
+    },
+    (res) => applied.push(res.preferences.theme)
+  );
+
+  const p1 = queue.enqueue({ theme: "light" });
+  const p2 = queue.enqueue({ theme: "dark" });
+  const p3 = queue.enqueue({ theme: "light" });
+  const p4 = queue.enqueue({ theme: "dark" });
+
+  await Promise.resolve();
+  releaseFirst();
+  await Promise.all([p1, p2, p3, p4]);
+
+  // First ("light") + final coalesced ("dark") only; intermediate states don't race DB
+  assert.deepEqual(executed, ["light", "dark"]);
+  assert.deepEqual(applied, ["dark"]);
+});
+
+test("applyThemeToDocument coordinates atomic theme-switching guard on theme transitions", () => {
+  const storage = createMockStorage();
+  const doc = createMockDocument(false);
+
+  // Switching Light -> Dark triggers .dark cleanly
+  persistManualTheme("dark", storage);
+  applyThemeToDocument("dark", doc);
+  assert.equal(doc.documentElement.classList.contains("dark"), true);
+  assert.equal(doc.documentElement.classList.contains("theme-switching"), false);
+  assert.equal(doc.documentElement.dataset.theme, "dark");
+
+  // Switching Dark -> Light clears .dark cleanly
+  persistManualTheme("light", storage);
+  applyThemeToDocument("light", doc);
+  assert.equal(doc.documentElement.classList.contains("dark"), false);
+  assert.equal(doc.documentElement.classList.contains("theme-switching"), false);
+  assert.equal(doc.documentElement.dataset.theme, "light");
 });
