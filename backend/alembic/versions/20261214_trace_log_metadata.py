@@ -12,7 +12,10 @@ import sqlalchemy as sa
 
 
 revision: str = "20261214_trace_log_metadata"
-down_revision: Union[str, Sequence[str], None] = "20261214_document_ingestion_jobs"
+down_revision: Union[str, Sequence[str], None] = (
+    "20261214_document_ingestion_jobs",
+    "20261212_eval_lifecycle_audit",
+)
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

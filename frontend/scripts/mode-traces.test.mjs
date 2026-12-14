@@ -152,3 +152,30 @@ test("detects critical violations and warnings accurately and redacts secrets in
   assert.equal(sanitized.extra_metadata.chunk_text, "[redacted]");
   assert.equal(sanitized.extra_metadata.safe_field, "visible");
 });
+
+test("responsive SaaS layout contracts use shared CSS grids and clean mobile cards", async () => {
+  const telemetrySrc = await readFile(
+    new URL("../src/components/TelemetryView.tsx", import.meta.url),
+    "utf8"
+  );
+  const homeClientSrc = await readFile(
+    new URL("../src/app/RagvionHomeClient.tsx", import.meta.url),
+    "utf8"
+  );
+
+  // Mobile header uses valid h-14 height and symmetrical 40px tracks
+  assert.match(homeClientSrc, /h-14 px-3 grid grid-cols-\[40px_minmax\(0,1fr\)_40px\]/);
+  assert.doesNotMatch(homeClientSrc, /\bh-13\b/);
+
+  // Filter strip stays single-row horizontally scrollable without multi-line wrap
+  assert.match(telemetrySrc, /role="tablist"[\s\S]*overflow-x-auto flex-nowrap/);
+
+  // Shared 31/28/28/13 grid for Mode Policy Verification header and rows
+  assert.match(
+    telemetrySrc,
+    /grid-cols-\[minmax\(0,31fr\)_minmax\(0,28fr\)_minmax\(0,28fr\)_minmax\(0,13fr\)\]/
+  );
+
+  // Unified 4-track CSS grid for desktop execution stages
+  assert.match(telemetrySrc, /sm:grid-cols-\[40px_minmax\(0,1fr\)_128px_76px\]/);
+});

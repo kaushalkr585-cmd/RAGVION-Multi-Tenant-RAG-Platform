@@ -3063,21 +3063,21 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       {/* Right Main Workspace */}
       <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
         {/* Compact Mobile-Only Header (< 768px) */}
-        <header className="md:hidden shrink-0 h-13 px-3 flex items-center justify-between border-b border-[var(--border-subtle)] bg-sidebar/75 backdrop-blur-sm">
+        <header className="md:hidden shrink-0 h-14 px-3 grid grid-cols-[40px_minmax(0,1fr)_40px] items-center gap-2 border-b border-[var(--border-subtle)] bg-sidebar/75 backdrop-blur-sm">
           <button
             type="button"
             onClick={() => setMobileDrawerOpen(true)}
             aria-label="Open navigation menu"
-            className="w-9 h-9 rounded-lg flex items-center justify-center text-ink hover:bg-[var(--surface-hover)] cursor-pointer"
+            className="w-10 h-10 shrink-0 rounded-lg inline-flex items-center justify-center text-ink hover:bg-[var(--surface-hover)] cursor-pointer transition-colors"
           >
             <Menu className="w-5 h-5" />
           </button>
-          <div className="min-w-0 flex-1 px-2 flex justify-center">
+          <div className="min-w-0 flex items-center justify-center">
             {activeTab !== "ask" ? (
               <button
                 type="button"
                 onClick={handleBack}
-                className="inline-flex h-9 max-w-full items-center gap-1.5 rounded-lg px-2 text-[13px] font-medium text-ink hover:bg-[var(--surface-hover)]"
+                className="inline-flex h-10 max-w-full items-center justify-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-ink hover:bg-[var(--surface-hover)] cursor-pointer transition-colors"
               >
                 <ArrowLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span className="truncate">Back</span>
@@ -3085,7 +3085,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             ) : activeSessionId ? (
               <span
                 title={activeSession.title}
-                className="max-w-full text-center text-[13px] font-medium text-ink truncate"
+                className="block max-w-full text-center text-[13px] font-medium text-ink truncate px-1"
               >
                 {activeSession.title || "Conversation"}
               </span>
@@ -3095,7 +3095,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             type="button"
             onClick={handleNewSession}
             aria-label="New chat"
-            className="w-9 h-9 rounded-lg flex items-center justify-center text-ink hover:bg-[var(--surface-hover)] cursor-pointer"
+            className="w-10 h-10 shrink-0 rounded-lg inline-flex items-center justify-center text-ink hover:bg-[var(--surface-hover)] cursor-pointer transition-colors"
           >
             <Plus className="w-5 h-5" />
           </button>

@@ -462,10 +462,10 @@ export function TelemetryView({
   const surfaceClass =
     "bg-paper dark:bg-[#161614] border border-black/[0.08] dark:border-white/[0.08] rounded-xl";
   const subHeaderClass =
-    "px-4 py-3 border-b border-black/[0.06] dark:border-white/[0.07] flex flex-wrap items-center justify-between gap-2";
+    "px-4 py-3 border-b border-black/[0.06] dark:border-white/[0.07] flex flex-wrap items-center justify-between gap-3";
 
   return (
-    <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 md:px-10 py-6 md:py-8 space-y-5 font-sans">
+    <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-10 py-6 lg:py-8 space-y-6 font-sans">
       {/* Page Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-1">
         <div className="min-w-0">
@@ -1155,70 +1155,84 @@ export function TelemetryView({
         </section>
 
       {/* Live Session Query Evaluations */}
-      <section className={`${surfaceClass} overflow-hidden`}>
+      <section className={`${surfaceClass} min-w-0 overflow-hidden`}>
           <div className={subHeaderClass}>
-            <h2 className="text-[13.5px] font-semibold text-ink m-0">
+            <h2 className="text-[14px] font-semibold text-ink m-0">
               Live Session Query Signals
             </h2>
-            <span className="text-[11px] font-mono text-muted tabular-nums">
+            <span className="text-[11.5px] font-mono text-muted tabular-nums shrink-0">
               {sessionEvaluations.length} {sessionEvaluations.length === 1 ? "query" : "queries"}
             </span>
           </div>
-          <p className="px-4 pt-3 text-[11px] text-muted m-0">
+          <p className="px-4 py-2.5 border-b border-black/[0.04] dark:border-white/[0.05] bg-black/[0.01] dark:bg-white/[0.015] text-[12px] leading-relaxed text-muted m-0">
             Runtime grounding and citation checks are shown here. RAGAS evaluation runs are listed separately.
           </p>
           {sessionEvaluations.length === 0 ? (
-            <div className="px-4 py-5 text-xs text-muted">
+            <div className="p-4 text-[12px] text-muted">
               No query signals are available in this session yet. Send a query to see its runtime checks.
             </div>
           ) : (
             <>
-            <div className="mt-3 hidden overflow-x-auto sm:block">
-            <table className="w-full text-left text-xs border-collapse min-w-[620px]">
+            <div className="hidden overflow-x-auto lg:block">
+            <table className="w-full text-left text-xs border-collapse min-w-[660px]">
               <thead>
-                <tr className="bg-black/[0.02] dark:bg-white/[0.025] border-b border-black/[0.06] dark:border-white/[0.07] text-[11px] uppercase tracking-[0.04em] text-muted">
-                  <th className="py-2.5 px-4 font-medium w-[40%]">Query</th>
+                <tr className="bg-black/[0.02] dark:bg-white/[0.025] border-b border-black/[0.06] dark:border-white/[0.07] text-[10.5px] font-mono uppercase tracking-[0.04em] text-muted">
+                  <th className="py-2.5 px-4 font-medium w-[38%]">Query</th>
                   <th className="py-2.5 px-3 font-medium">Strategy</th>
                   <th className="py-2.5 px-3 font-medium text-right">Grounding</th>
                   <th className="py-2.5 px-3 font-medium">Risk</th>
                   <th className="py-2.5 px-3 font-medium text-right">Citations</th>
-                  <th className="py-2.5 px-4 font-medium text-right">Latency</th>
-                  <th className="py-2.5 px-4 font-medium">Evaluation Status</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Latency</th>
+                  <th className="py-2.5 px-4 font-medium text-right">RAGAS Status</th>
                 </tr>
               </thead>
               <tbody>
                 {sessionEvaluations.map((ev) => (
                   <React.Fragment key={ev.id}>
                   <tr className="border-b border-black/[0.05] dark:border-white/[0.06] align-top hover:bg-black/[0.015] dark:hover:bg-white/[0.02]">
-                    <td className="py-2.5 px-4 font-sans text-ink leading-snug break-words [overflow-wrap:anywhere]">
-                      <button type="button" onClick={() => setExpandedQueryId((id) => id === ev.id ? null : ev.id)} className="text-left hover:underline cursor-pointer">
-                        {expandedQueryId === ev.id ? "▾ " : "▸ "}{ev.query}
+                    <td className="py-3 px-4 font-sans text-[12.5px] text-ink leading-snug break-words [overflow-wrap:anywhere]">
+                      <button
+                        type="button"
+                        aria-expanded={expandedQueryId === ev.id}
+                        onClick={() => setExpandedQueryId((id) => id === ev.id ? null : ev.id)}
+                        className="w-full flex items-start gap-2 text-left hover:underline cursor-pointer rounded focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink/40"
+                      >
+                        <span className="mt-0.5 shrink-0 text-muted">
+                          {expandedQueryId === ev.id ? (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          )}
+                        </span>
+                        <span className="min-w-0 flex-1 font-medium">{ev.query}</span>
                       </button>
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-ink/90 whitespace-nowrap">
+                    <td className="py-3 px-3 font-mono text-[11.5px] text-ink/90 whitespace-nowrap">
                       {ev.strategy}
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-right tabular-nums font-semibold text-ink">
+                    <td className="py-3 px-3 font-mono text-[12px] text-right tabular-nums font-semibold text-ink">
                       {ev.groundingScore !== null ? ev.groundingScore.toFixed(2) : "—"}
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-muted whitespace-nowrap">
+                    <td className="py-3 px-3 font-mono text-[11.5px] capitalize text-muted whitespace-nowrap">
                       {ev.risk}
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-right tabular-nums text-ink/90">
+                    <td className="py-3 px-3 font-mono text-[12px] text-right tabular-nums text-ink/90">
                       {ev.citationsCount}
                     </td>
-                    <td className="py-2.5 px-4 font-mono text-right tabular-nums text-muted whitespace-nowrap">
+                    <td className="py-3 px-3 font-mono text-[11.5px] text-right tabular-nums text-muted whitespace-nowrap">
                       {formatDurationMs(ev.latencyMs)}
                     </td>
-                    <td className="py-2.5 px-4 text-[11px] text-muted whitespace-nowrap">Not evaluated (RAGAS)</td>
+                    <td className="py-3 px-4 font-mono text-[11px] text-right text-muted whitespace-nowrap">
+                      Not evaluated
+                    </td>
                   </tr>
                   {expandedQueryId === ev.id && (
                     <tr className="border-b border-black/[0.05] dark:border-white/[0.06]">
-                      <td colSpan={7} className="px-4 py-3 bg-black/[0.015] dark:bg-white/[0.02] text-[11px] text-muted">
+                      <td colSpan={7} className="px-4 py-3 bg-black/[0.015] dark:bg-white/[0.02] text-[11.5px] font-mono text-muted">
                         Runtime mode: <span className="text-ink">{ev.mode}</span>
-                        <span className="mx-3">·</span>
+                        <span className="mx-3 opacity-50">·</span>
                         Grounding check: <span className="text-ink">{ev.isGrounded === null ? "not recorded" : ev.isGrounded ? "supported" : "unsupported"}</span>
-                        <span className="mx-3">·</span>
+                        <span className="mx-3 opacity-50">·</span>
                         This query has not been included in a persisted RAGAS run.
                       </td>
                     </tr>
@@ -1228,33 +1242,84 @@ export function TelemetryView({
               </tbody>
             </table>
             </div>
-            <div className="space-y-2 px-3 py-3 sm:hidden">
-              {sessionEvaluations.map((ev) => (
-                <article key={ev.id} className="rounded-lg border border-black/[0.06] dark:border-white/[0.07] px-3 py-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setExpandedQueryId((id) => id === ev.id ? null : ev.id)}
-                    className="min-h-10 w-full text-left text-xs font-medium leading-snug text-ink break-words [overflow-wrap:anywhere]"
+            <div className="p-4 space-y-3 lg:hidden">
+              {sessionEvaluations.map((ev) => {
+                const isExpanded = expandedQueryId === ev.id;
+                return (
+                  <article
+                    key={ev.id}
+                    className="w-full rounded-xl border border-black/[0.08] dark:border-white/[0.08] bg-black/[0.015] dark:bg-white/[0.02] p-4 space-y-3"
                   >
-                    <span aria-hidden="true" className="mr-1 text-muted">{expandedQueryId === ev.id ? "▾" : "▸"}</span>{ev.query}
-                  </button>
-                  <div className="mt-1 flex items-center justify-between gap-3 text-[10px] text-muted">
-                    <span className="truncate font-mono text-ink/90">{ev.strategy}</span>
-                    <span className="shrink-0 font-mono tabular-nums">{formatDurationMs(ev.latencyMs)}</span>
-                  </div>
-                  <div className="mt-2 grid grid-cols-3 gap-2 border-t border-black/[0.05] dark:border-white/[0.06] pt-2">
-                    <div className="min-w-0"><div className="text-[9px] text-muted">Grounding</div><div className="text-xs font-mono tabular-nums text-ink">{ev.groundingScore !== null ? ev.groundingScore.toFixed(2) : "—"}</div></div>
-                    <div className="min-w-0"><div className="text-[9px] text-muted">Risk</div><div className="truncate text-xs font-mono text-ink">{ev.risk}</div></div>
-                    <div className="min-w-0"><div className="text-[9px] text-muted">Citations</div><div className="text-xs font-mono tabular-nums text-ink">{ev.citationsCount}</div></div>
-                  </div>
-                  <div className="mt-2 text-[10px] text-muted">RAGAS: not run</div>
-                  {expandedQueryId === ev.id && (
-                    <div className="mt-2 border-t border-black/[0.05] dark:border-white/[0.06] pt-2 text-[10px] leading-relaxed text-muted">
-                      Runtime mode: <span className="text-ink">{ev.mode}</span> · Grounding check: <span className="text-ink">{ev.isGrounded === null ? "not recorded" : ev.isGrounded ? "supported" : "unsupported"}</span>
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      onClick={() => setExpandedQueryId((id) => id === ev.id ? null : ev.id)}
+                      className="w-full flex items-start gap-2 text-left cursor-pointer rounded-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink/40"
+                    >
+                      <span className="mt-0.5 shrink-0 text-muted">
+                        {isExpanded ? (
+                          <ChevronDown className="w-4 h-4" />
+                        ) : (
+                          <ChevronRight className="w-4 h-4" />
+                        )}
+                      </span>
+                      <span className="min-w-0 flex-1 text-[13.5px] font-medium leading-[1.45] text-ink break-words [overflow-wrap:anywhere]">
+                        {ev.query}
+                      </span>
+                    </button>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-black/[0.045] dark:bg-white/[0.06] font-mono text-[11px] font-medium text-ink/90 truncate max-w-[65%]">
+                        {ev.strategy}
+                      </span>
+                      <span className="shrink-0 font-mono text-[12px] tabular-nums text-muted">
+                        {formatDurationMs(ev.latencyMs)}
+                      </span>
                     </div>
-                  )}
-                </article>
-              ))}
+
+                    <div className="border-t border-black/[0.06] dark:border-white/[0.07] pt-3 grid grid-cols-3 gap-3">
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-medium text-muted">Grounding</div>
+                        <div className="mt-1 font-mono text-[13.5px] font-semibold tabular-nums text-ink">
+                          {ev.groundingScore !== null ? ev.groundingScore.toFixed(2) : "—"}
+                        </div>
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-medium text-muted">Risk</div>
+                        <div className="mt-1 truncate font-mono text-[13.5px] font-semibold capitalize text-ink">
+                          {ev.risk}
+                        </div>
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-medium text-muted">Citations</div>
+                        <div className="mt-1 font-mono text-[13.5px] font-semibold tabular-nums text-ink">
+                          {ev.citationsCount}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="border-t border-black/[0.05] dark:border-white/[0.06] pt-2.5 flex items-center justify-between gap-2 text-[11.5px]">
+                      <span className="text-muted">RAGAS evaluation</span>
+                      <span className="font-mono text-ink/80">Not run (runtime only)</span>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="border-t border-black/[0.05] dark:border-white/[0.06] pt-2.5 space-y-1.5 text-[11.5px] leading-relaxed text-muted">
+                        <div className="flex items-center justify-between gap-2">
+                          <span>Runtime mode</span>
+                          <span className="font-mono text-ink">{ev.mode}</span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span>Grounding check</span>
+                          <span className="font-mono text-ink">
+                            {ev.isGrounded === null ? "not recorded" : ev.isGrounded ? "supported" : "unsupported"}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
             </div>
             </>
           )}
@@ -1263,19 +1328,19 @@ export function TelemetryView({
       {/* Session / Persisted Trace Waterfall & Mode Routing Verification */}
       <div className="min-w-0">
         <section className={`${surfaceClass} min-w-0 overflow-hidden`}>
-          <div className={subHeaderClass}>
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <h2 className="text-[13.5px] font-semibold text-ink m-0">
+          <div className="px-4 py-3 border-b border-black/[0.06] dark:border-white/[0.07] flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+              <h2 className="text-[14px] font-semibold text-ink m-0 shrink-0">
                 {isGuest ? "Session Trace Waterfall" : "Persisted Trace Waterfall"}
               </h2>
               {activeTrace && (
-                <span className="text-[11px] font-mono text-muted tabular-nums">
+                <span className="text-[12px] font-mono text-muted tabular-nums shrink-0">
                   {formatDurationMs(activeTrace.total_duration_ms)}
                 </span>
               )}
               {traceComplianceSummary.total > 0 && (
                 <span
-                  className={`inline-flex items-center gap-1 text-[10.5px] font-mono px-2 py-0.5 rounded-full border ${
+                  className={`inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-0.5 rounded-full border shrink-0 tabular-nums ${
                     traceComplianceSummary.criticalCount > 0
                       ? "bg-red-500/10 text-red-500 border-red-500/25"
                       : traceComplianceSummary.warningCount > 0
@@ -1283,7 +1348,7 @@ export function TelemetryView({
                         : "bg-emerald-500/10 text-emerald-500 border-emerald-500/25"
                   }`}
                 >
-                  <Shield className="w-3 h-3" />
+                  <Shield className="w-3 h-3 shrink-0" />
                   {traceComplianceSummary.criticalCount > 0
                     ? `${traceComplianceSummary.criticalCount} critical violation${traceComplianceSummary.criticalCount === 1 ? "" : "s"}`
                     : traceComplianceSummary.warningCount > 0
@@ -1300,7 +1365,7 @@ export function TelemetryView({
                   setSelectedTraceId(e.target.value);
                   setExpandedSpanId(null);
                 }}
-                className="h-7 px-2 rounded-md bg-alabaster border border-black/[0.1] dark:border-white/[0.1] font-mono text-[11px] text-ink max-w-full sm:max-w-[280px] min-w-0 truncate outline-none"
+                className="h-8 w-full lg:w-[270px] xl:w-[300px] lg:shrink-0 px-2.5 rounded-lg bg-alabaster border border-black/[0.1] dark:border-white/[0.1] font-mono text-[11.5px] text-ink truncate outline-none focus-visible:ring-1 focus-visible:ring-ink/30"
               >
                 {filteredTraces.map((t) => {
                   const tele = extractModeTelemetry(t);
@@ -1324,9 +1389,9 @@ export function TelemetryView({
 
           {traces.length > 0 && (
             <div
-              role="region"
+              role="tablist"
               aria-label="Trace policy filters"
-              className="px-4 py-2 border-b border-black/[0.05] dark:border-white/[0.06] flex flex-wrap items-center gap-1.5"
+              className="px-4 py-2.5 border-b border-black/[0.05] dark:border-white/[0.06] flex items-center gap-1.5 overflow-x-auto flex-nowrap ragvion-scrollbar"
             >
               {(
                 [
@@ -1349,23 +1414,24 @@ export function TelemetryView({
                   <button
                     key={item.id}
                     type="button"
-                    aria-pressed={isActive}
+                    role="tab"
+                    aria-selected={isActive}
                     onClick={() => {
                       setTraceFilter(item.id);
                       setExpandedSpanId(null);
                     }}
-                    className={`h-6 px-2 rounded-md text-[10.5px] font-mono inline-flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                    className={`h-7 px-2.5 shrink-0 whitespace-nowrap rounded-md text-[11.5px] font-mono inline-flex items-center gap-1.5 border transition-colors cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink/40 ${
                       isActive
-                        ? "bg-obsidian text-alabaster border-obsidian dark:border-white/20"
+                        ? "bg-obsidian text-alabaster border-obsidian font-medium shadow-2xs"
                         : isViolationPill
                           ? "bg-red-500/[0.08] text-red-500 border-red-500/25 hover:bg-red-500/[0.14]"
                           : isWarningPill
                             ? "bg-amber-500/[0.08] text-amber-500 border-amber-500/25 hover:bg-amber-500/[0.14]"
-                            : "bg-black/[0.02] dark:bg-white/[0.03] text-muted hover:text-ink border-black/[0.07] dark:border-white/[0.08]"
+                            : "bg-black/[0.025] dark:bg-white/[0.03] text-muted hover:text-ink hover:bg-black/[0.05] dark:hover:bg-white/[0.06] border-black/[0.08] dark:border-white/[0.09]"
                     }`}
                   >
                     <span>{item.label}</span>
-                    <span className="tabular-nums opacity-75">{count}</span>
+                    <span className="tabular-nums opacity-80">{count}</span>
                   </button>
                 );
               })}
@@ -1373,33 +1439,35 @@ export function TelemetryView({
           )}
 
           {!activeTrace ? (
-            <div className="px-4 py-6 text-xs text-muted">
+            <div className="p-4 text-[12px] text-muted">
               {traces.length === 0
                 ? "No execution traces recorded yet. Submit a query in Ask to inspect LangGraph execution stages, mode routing telemetry, and compliance checks."
                 : "No traces match the selected mode or compliance filter."}
             </div>
           ) : (
             <div className="min-w-0">
-              <div className="px-4 py-2 border-b border-black/[0.05] dark:border-white/[0.06] bg-black/[0.015] dark:bg-white/[0.02] flex flex-wrap items-center justify-between gap-3 font-mono text-[11px] text-muted">
-                <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <div className="px-4 py-2.5 border-b border-black/[0.05] dark:border-white/[0.06] bg-black/[0.015] dark:bg-white/[0.02] flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between font-mono text-[11.5px] text-muted">
+                <div className="flex items-center gap-2 min-w-0">
                   <span className="truncate">Trace: {activeTrace.trace_id}</span>
                   {activeTelemetry && (
-                    <span className="px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.07] text-ink text-[10px]">
+                    <span className="shrink-0 px-2 py-0.5 rounded-md bg-black/[0.05] dark:bg-white/[0.07] text-ink text-[10.5px]">
                       {formatModeDisplayLabel(activeTelemetry.selected_mode)}
                     </span>
                   )}
                 </div>
-                <div className="flex items-center gap-3 shrink-0 tabular-nums">
-                  <span className="text-right">Token estimate: ~{activeTrace.token_usage.total_tokens}</span>
-                  <span className="w-[68px] text-right">{activeTrace.status || "completed"}</span>
+                <div className="flex items-center justify-between sm:justify-end gap-4 shrink-0 tabular-nums">
+                  <span>Token estimate: ~{activeTrace.token_usage.total_tokens}</span>
+                  <span className="px-2 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06] text-ink/90 text-[10.5px]">
+                    {activeTrace.status || "completed"}
+                  </span>
                 </div>
               </div>
 
               {activeCompliance && (
-                <div className="px-4 py-3 border-b border-black/[0.05] dark:border-white/[0.06] space-y-3">
+                <div className="p-4 border-b border-black/[0.05] dark:border-white/[0.06] space-y-3">
                   {/* Compliance Banner & Violation Alerts */}
                   <div
-                    className={`rounded-lg px-3 py-2.5 border text-xs ${
+                    className={`rounded-xl p-3.5 sm:p-4 border text-xs ${
                       activeCompliance.status === "critical"
                         ? "bg-red-500/[0.07] border-red-500/30 text-ink"
                         : activeCompliance.status === "warning"
@@ -1407,8 +1475,8 @@ export function TelemetryView({
                           : "bg-emerald-500/[0.06] border-emerald-500/25 text-ink"
                     }`}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 font-medium">
+                    <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="flex items-center gap-2 min-w-0">
                         {activeCompliance.status === "critical" ? (
                           <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
                         ) : activeCompliance.status === "warning" ? (
@@ -1416,7 +1484,7 @@ export function TelemetryView({
                         ) : (
                           <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
                         )}
-                        <span>
+                        <span className="text-[13px] font-semibold text-ink truncate">
                           {activeCompliance.status === "critical"
                             ? "Critical Mode Policy Violation Detected"
                             : activeCompliance.status === "warning"
@@ -1424,14 +1492,14 @@ export function TelemetryView({
                               : "Mode Policy Verified"}
                         </span>
                       </div>
-                      <div className="flex items-center gap-2 font-mono text-[10.5px]">
-                        <span className="text-muted">
+                      <div className="flex flex-wrap items-center gap-2 shrink-0 font-mono text-[11px]">
+                        <span className="px-2 py-0.5 rounded-md bg-black/[0.05] dark:bg-white/[0.07] text-muted">
                           Policy: <span className="text-ink">{activeCompliance.policy_id}</span>
                         </span>
                         <button
                           type="button"
                           onClick={() => setShowTraceDetails((prev) => !prev)}
-                          className="px-2 py-0.5 rounded border border-black/[0.1] dark:border-white/[0.12] bg-paper dark:bg-[#1a1a17] text-muted hover:text-ink cursor-pointer"
+                          className="h-7 px-2.5 rounded-md border border-black/[0.1] dark:border-white/[0.12] bg-paper dark:bg-[#1a1a17] text-muted hover:text-ink cursor-pointer transition-colors"
                         >
                           {showTraceDetails ? "Hide telemetry JSON" : "Inspect telemetry JSON"}
                         </button>
@@ -1439,86 +1507,145 @@ export function TelemetryView({
                     </div>
 
                     {activeCompliance.violations.length > 0 ? (
-                      <ul className="mt-2 space-y-1 pl-5 list-disc text-[11px] font-mono">
+                      <ul className="mt-3 pt-2.5 border-t border-black/[0.06] dark:border-white/[0.08] space-y-1.5 list-none pl-0 text-[11.5px] font-mono">
                         {activeCompliance.violations.map((v, idx) => (
                           <li
                             key={`${v.code}-${idx}`}
-                            className={v.severity === "critical" ? "text-red-500" : "text-amber-500"}
+                            className={`flex items-start gap-2 ${v.severity === "critical" ? "text-red-500" : "text-amber-500"}`}
                           >
-                            [{v.severity.toUpperCase()}] {v.code}: {v.message}
+                            <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] uppercase bg-black/[0.06] dark:bg-white/[0.08]">
+                              {v.severity}
+                            </span>
+                            <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                              {v.code}: {v.message}
+                            </span>
                           </li>
                         ))}
                       </ul>
                     ) : activeTelemetry ? (
-                      <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-muted">
-                        <span>
-                          Route: <span className="text-ink">{activeTelemetry.generation_route}</span>
-                        </span>
-                        <span>
-                          Sufficiency: <span className="text-ink">{activeTelemetry.evidence_sufficiency}</span>
-                        </span>
-                        <span>
-                          Format: <span className="text-ink">{activeTelemetry.response_format}</span>
-                        </span>
-                        <span>
-                          Fallback:{" "}
-                          <span className="text-ink">
+                      <div className="mt-3 pt-2.5 border-t border-black/[0.06] dark:border-white/[0.07] grid grid-cols-2 md:grid-cols-4 gap-x-4 gap-y-2">
+                        <div className="min-w-0">
+                          <div className="text-[10px] uppercase tracking-[0.04em] text-muted">Route</div>
+                          <div className="mt-0.5 font-mono text-[11.5px] text-ink truncate" title={activeTelemetry.generation_route}>
+                            {activeTelemetry.generation_route}
+                          </div>
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-[10px] uppercase tracking-[0.04em] text-muted">Sufficiency</div>
+                          <div className="mt-0.5 font-mono text-[11.5px] text-ink truncate">
+                            {activeTelemetry.evidence_sufficiency}
+                          </div>
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-[10px] uppercase tracking-[0.04em] text-muted">Format</div>
+                          <div className="mt-0.5 font-mono text-[11.5px] text-ink truncate">
+                            {activeTelemetry.response_format}
+                          </div>
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-[10px] uppercase tracking-[0.04em] text-muted">Fallback</div>
+                          <div className="mt-0.5 font-mono text-[11.5px] text-ink truncate">
                             {activeTelemetry.fallback_executed ? activeTelemetry.fallback_type : "none"}
-                          </span>
-                        </span>
+                          </div>
+                        </div>
                       </div>
                     ) : null}
                   </div>
 
-                  {/* Verification Matrix Table */}
+                  {/* Verification Matrix Panel: Shared Grid (Desktop) + Stacked Cards (Mobile) */}
                   {activeCompliance.verification_rows.length > 0 && (
-                    <div className="rounded-lg border border-black/[0.06] dark:border-white/[0.07] overflow-hidden">
-                      <div className="overflow-x-auto ragvion-scrollbar">
-                        <table className="w-full text-left text-[11px] border-collapse min-w-[540px]">
-                          <thead>
-                            <tr className="bg-black/[0.02] dark:bg-white/[0.025] border-b border-black/[0.06] dark:border-white/[0.07] font-mono uppercase tracking-[0.04em] text-[10px] text-muted">
-                              <th className="py-1.5 px-3 font-medium">Mode Invariant</th>
-                              <th className="py-1.5 px-3 font-medium">Expected Policy</th>
-                              <th className="py-1.5 px-3 font-medium">Actual Execution</th>
-                              <th className="py-1.5 px-3 font-medium text-right">Status</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {activeCompliance.verification_rows.map((row) => (
-                              <tr
-                                key={row.key}
-                                className="border-b border-black/[0.04] dark:border-white/[0.05] last:border-b-0 font-mono"
-                              >
-                                <td className="py-1.5 px-3 text-ink font-medium">{row.aspect || row.field || row.key}</td>
-                                <td className="py-1.5 px-3 text-muted">{row.expected}</td>
-                                <td className="py-1.5 px-3 text-ink/90">{row.actual}</td>
-                                <td className="py-1.5 px-3 text-right">
-                                  <span
-                                    className={`inline-block px-1.5 py-0.5 rounded text-[10px] uppercase ${
-                                      row.status === "critical"
-                                        ? "bg-red-500/15 text-red-500"
-                                        : row.status === "warning"
-                                          ? "bg-amber-500/15 text-amber-500"
-                                          : "bg-emerald-500/10 text-emerald-500"
-                                    }`}
-                                  >
-                                    {row.status === "critical"
-                                      ? "CRITICAL"
+                    <div className="rounded-xl border border-black/[0.07] dark:border-white/[0.08] overflow-hidden">
+                      {/* Desktop Aligned 4-Column Grid */}
+                      <div className="hidden lg:block min-w-0">
+                        <div className="grid grid-cols-[minmax(0,31fr)_minmax(0,28fr)_minmax(0,28fr)_minmax(0,13fr)] items-center px-4 py-2 bg-black/[0.02] dark:bg-white/[0.025] border-b border-black/[0.06] dark:border-white/[0.07] font-mono uppercase tracking-[0.04em] text-[10.5px] text-muted">
+                          <div className="pr-3">Mode Invariant</div>
+                          <div className="pr-3">Expected Policy</div>
+                          <div className="pr-3">Actual Execution</div>
+                          <div className="text-right">Status</div>
+                        </div>
+                        <div className="divide-y divide-black/[0.04] dark:divide-white/[0.05]">
+                          {activeCompliance.verification_rows.map((row) => (
+                            <div
+                              key={row.key}
+                              className="grid grid-cols-[minmax(0,31fr)_minmax(0,28fr)_minmax(0,28fr)_minmax(0,13fr)] items-center px-4 py-2.5 text-[11.5px] font-mono hover:bg-black/[0.015] dark:hover:bg-white/[0.02]"
+                            >
+                              <div className="pr-3 text-ink font-medium break-words [overflow-wrap:anywhere]">
+                                {row.aspect || row.field || row.key}
+                              </div>
+                              <div className="pr-3 text-muted break-words [overflow-wrap:anywhere]">
+                                {row.expected}
+                              </div>
+                              <div className="pr-3 text-ink/90 break-words [overflow-wrap:anywhere]">
+                                {row.actual}
+                              </div>
+                              <div className="flex justify-end">
+                                <span
+                                  className={`inline-block px-2 py-0.5 rounded text-[10px] uppercase tracking-[0.03em] ${
+                                    row.status === "critical"
+                                      ? "bg-red-500/15 text-red-500"
                                       : row.status === "warning"
-                                        ? "WARN"
-                                        : "PASS"}
-                                  </span>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                                        ? "bg-amber-500/15 text-amber-500"
+                                        : "bg-emerald-500/10 text-emerald-500"
+                                  }`}
+                                >
+                                  {row.status === "critical"
+                                    ? "CRITICAL"
+                                    : row.status === "warning"
+                                      ? "WARN"
+                                      : "PASS"}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Mobile/Tablet Stacked Policy Rows (zero horizontal scrolling) */}
+                      <div className="lg:hidden divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+                        {activeCompliance.verification_rows.map((row) => (
+                          <div key={row.key} className="p-3.5 space-y-2">
+                            <div className="flex items-center justify-between gap-2 min-w-0">
+                              <span className="text-[12.5px] font-medium text-ink break-words [overflow-wrap:anywhere]">
+                                {row.aspect || row.field || row.key}
+                              </span>
+                              <span
+                                className={`shrink-0 px-2 py-0.5 rounded font-mono text-[10px] uppercase tracking-[0.03em] ${
+                                  row.status === "critical"
+                                    ? "bg-red-500/15 text-red-500"
+                                    : row.status === "warning"
+                                      ? "bg-amber-500/15 text-amber-500"
+                                      : "bg-emerald-500/10 text-emerald-500"
+                                }`}
+                              >
+                                {row.status === "critical"
+                                  ? "CRITICAL"
+                                  : row.status === "warning"
+                                    ? "WARN"
+                                    : "PASS"}
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-2 gap-3 font-mono text-[11.5px]">
+                              <div className="min-w-0">
+                                <div className="text-[10px] uppercase text-muted">Expected</div>
+                                <div className="mt-0.5 text-ink/80 break-words [overflow-wrap:anywhere]">
+                                  {row.expected}
+                                </div>
+                              </div>
+                              <div className="min-w-0">
+                                <div className="text-[10px] uppercase text-muted">Actual</div>
+                                <div className="mt-0.5 text-ink break-words [overflow-wrap:anywhere]">
+                                  {row.actual}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
                       </div>
                     </div>
                   )}
 
                   {showTraceDetails && (
-                    <pre className="p-3 rounded-lg bg-black/[0.03] dark:bg-white/[0.03] border border-black/[0.07] dark:border-white/[0.08] font-mono text-[10.5px] text-ink/90 overflow-x-auto max-h-64 overflow-y-auto ragvion-scrollbar whitespace-pre-wrap break-words">
+                    <pre className="p-3.5 rounded-xl bg-black/[0.03] dark:bg-white/[0.03] border border-black/[0.07] dark:border-white/[0.08] font-mono text-[11px] text-ink/90 overflow-x-auto max-h-64 overflow-y-auto ragvion-scrollbar whitespace-pre-wrap break-words">
                       {JSON.stringify(buildSanitizedTraceMetadataView(activeTrace), null, 2)}
                     </pre>
                   )}
@@ -1526,11 +1653,11 @@ export function TelemetryView({
               )}
 
               {activeTrace.spans.length === 0 ? (
-                <div className="px-4 py-4 text-xs text-muted break-words [overflow-wrap:anywhere]">
+                <div className="p-4 text-[12px] text-muted break-words [overflow-wrap:anywhere]">
                   Completed in {formatDurationMs(activeTrace.total_duration_ms)} ({activeTrace.name}).
                 </div>
               ) : (
-                <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06] max-h-[420px] overflow-y-auto ragvion-scrollbar">
+                <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06] max-h-[460px] overflow-y-auto ragvion-scrollbar">
                   {[...activeTrace.spans]
                     .sort((a, b) => (Date.parse(a.start_time || "") || 0) - (Date.parse(b.start_time || "") || 0))
                     .map((sp) => {
@@ -1549,69 +1676,122 @@ export function TelemetryView({
                       <div key={sp.span_id} className="min-w-0">
                         <button
                           type="button"
+                          aria-expanded={isExpanded}
                           onClick={() =>
                             setExpandedSpanId((prev) => (prev === sp.span_id ? null : sp.span_id))
                           }
-                          className="w-full pl-4 pr-1.5 py-2.5 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer flex items-center gap-3 min-w-0"
+                          className="w-full px-4 py-3 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer min-w-0 block focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ink/40"
                         >
-                          {/* Expand Chevron & Stage Status Icon */}
-                          <span className="shrink-0 text-muted flex items-center gap-1.5">
-                            {isExpanded ? (
-                              <ChevronDown className="w-3.5 h-3.5" />
-                            ) : (
-                              <ChevronRight className="w-3.5 h-3.5" />
-                            )}
-                            {parsed.status === "failed" ? (
-                              <XCircle className="w-3.5 h-3.5 text-red-500/80" />
-                            ) : parsed.status === "warning" ? (
-                              <AlertTriangle className="w-3.5 h-3.5 text-amber-500/80" />
-                            ) : parsed.status === "running" ? (
-                              <Loader2 className="w-3.5 h-3.5 text-blue-500/80 animate-spin" />
-                            ) : parsed.status === "cancelled" || parsed.status === "skipped" ? (
-                              <span className="w-3.5 h-3.5 rounded-full border border-muted/60" />
-                            ) : (
-                              <Check className="w-3.5 h-3.5 text-muted" />
-                            )}
-                          </span>
+                          {/* Desktop Aligned 4-Track Waterfall Row */}
+                          <div className="hidden sm:grid sm:grid-cols-[40px_minmax(0,1fr)_128px_76px] sm:items-center sm:gap-3">
+                            <span className="w-10 text-muted flex items-center gap-1.5 shrink-0">
+                              {isExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              )}
+                              {parsed.status === "failed" ? (
+                                <XCircle className="w-3.5 h-3.5 text-red-500/80" />
+                              ) : parsed.status === "warning" ? (
+                                <AlertTriangle className="w-3.5 h-3.5 text-amber-500/80" />
+                              ) : parsed.status === "running" ? (
+                                <Loader2 className="w-3.5 h-3.5 text-blue-500/80 animate-spin" />
+                              ) : parsed.status === "cancelled" || parsed.status === "skipped" ? (
+                                <span className="w-3.5 h-3.5 rounded-full border border-muted/60" />
+                              ) : (
+                                <Check className="w-3.5 h-3.5 text-muted" />
+                              )}
+                            </span>
 
-                          {/* Stage Name + Concise Description */}
-                          <div className="min-w-0 flex-1">
-                            <div className="text-[12px] font-medium text-ink leading-snug break-words [overflow-wrap:anywhere]">
-                              {parsed.title}
+                            <div className="min-w-0">
+                              <div className="text-[12.5px] font-medium text-ink leading-snug break-words [overflow-wrap:anywhere]">
+                                {parsed.title}
+                              </div>
+                              {parsed.description && (
+                                <div className="text-[11px] font-mono text-muted mt-0.5 leading-snug break-words [overflow-wrap:anywhere]">
+                                  {parsed.description}
+                                </div>
+                              )}
                             </div>
-                            {parsed.description && (
-                              <div className="text-[11px] font-mono text-muted mt-0.5 leading-snug break-words [overflow-wrap:anywhere]">
-                                {parsed.description}
+
+                            <div className="w-32 shrink-0">
+                              <div className="relative h-1.5 rounded-sm bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
+                                {barWidth > 0 && (
+                                  <div
+                                    className={`h-full rounded-sm ${
+                                      parsed.status === "failed"
+                                        ? "bg-red-500/70"
+                                        : parsed.status === "completed"
+                                          ? "bg-obsidian dark:bg-white"
+                                          : "bg-obsidian/55 dark:bg-white/50"
+                                    }`}
+                                    style={{ width: `${barWidth}%` }}
+                                  />
+                                )}
+                              </div>
+                            </div>
+
+                            <span className="font-mono text-[11.5px] text-muted w-[76px] text-right tabular-nums whitespace-nowrap">
+                              {formatDurationMs(sp.duration_ms)}
+                            </span>
+                          </div>
+
+                          {/* Mobile Stacked Waterfall Stage Row */}
+                          <div className="sm:hidden">
+                            <div className="grid grid-cols-[36px_minmax(0,1fr)_auto] items-start gap-2.5">
+                              <span className="mt-0.5 text-muted flex items-center gap-1 shrink-0">
+                                {isExpanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                )}
+                                {parsed.status === "failed" ? (
+                                  <XCircle className="w-3.5 h-3.5 text-red-500/80" />
+                                ) : parsed.status === "warning" ? (
+                                  <AlertTriangle className="w-3.5 h-3.5 text-amber-500/80" />
+                                ) : parsed.status === "running" ? (
+                                  <Loader2 className="w-3.5 h-3.5 text-blue-500/80 animate-spin" />
+                                ) : parsed.status === "cancelled" || parsed.status === "skipped" ? (
+                                  <span className="w-3.5 h-3.5 rounded-full border border-muted/60" />
+                                ) : (
+                                  <Check className="w-3.5 h-3.5 text-muted" />
+                                )}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="text-[12.5px] font-medium text-ink leading-snug break-words [overflow-wrap:anywhere]">
+                                  {parsed.title}
+                                </div>
+                                {parsed.description && (
+                                  <div className="text-[11px] font-mono text-muted mt-0.5 leading-snug break-words [overflow-wrap:anywhere]">
+                                    {parsed.description}
+                                  </div>
+                                )}
+                              </div>
+                              <span className="font-mono text-[11.5px] text-muted text-right tabular-nums whitespace-nowrap shrink-0 mt-0.5">
+                                {formatDurationMs(sp.duration_ms)}
+                              </span>
+                            </div>
+                            {barWidth > 0 && (
+                              <div className="pl-[46px] mt-2">
+                                <div className="relative h-1.5 rounded-sm bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-sm ${
+                                      parsed.status === "failed"
+                                        ? "bg-red-500/70"
+                                        : parsed.status === "completed"
+                                          ? "bg-obsidian dark:bg-white"
+                                          : "bg-obsidian/55 dark:bg-white/50"
+                                    }`}
+                                    style={{ width: `${barWidth}%` }}
+                                  />
+                                </div>
                               </div>
                             )}
                           </div>
-
-                          {/* Proportional Duration Bar (desktop/tablet) */}
-                          <div className="hidden sm:block w-24 md:w-28 shrink-0">
-                            <div className="relative h-1.5 rounded-sm bg-black/[0.06] dark:bg-white/[0.07] overflow-hidden">
-                              {barWidth > 0 && (
-                                <div
-                                  className={`h-full rounded-sm ${
-                                    parsed.status === "failed"
-                                      ? "bg-red-500/70"
-                                      : parsed.status === "completed"
-                                        ? "bg-obsidian dark:bg-white"
-                                        : "bg-obsidian/55 dark:bg-white/50"
-                                  }`}
-                                  style={{ width: `${barWidth}%` }}
-                                />
-                              )}
-                            </div>
-                          </div>
-
-                          {/* Right-Aligned Duration */}
-                          <span className="font-mono text-[11px] text-muted shrink-0 w-[68px] text-right tabular-nums">
-                            {formatDurationMs(sp.duration_ms)}
-                          </span>
                         </button>
 
                         {isExpanded && (
-                          <div className="pr-4 pb-3 pt-1.5 pl-[62px] bg-black/[0.015] dark:bg-white/[0.02] border-t border-black/[0.04] dark:border-white/[0.05] text-[11px] font-mono space-y-1.5 min-w-0">
+                          <div className="px-4 pb-3.5 pt-2.5 sm:pl-[68px] sm:pr-4 bg-black/[0.015] dark:bg-white/[0.02] border-t border-black/[0.04] dark:border-white/[0.05] text-[11px] font-mono space-y-1.5 min-w-0">
                             <div className="flex flex-wrap gap-x-5 gap-y-1 text-muted">
                               <span>
                                 Type: <span className="text-ink">{sp.span_type}</span>
