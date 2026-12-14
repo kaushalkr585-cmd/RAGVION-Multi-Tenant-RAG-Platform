@@ -1,4 +1,4 @@
-/** Browser-local, timezone-accurate dynamic greeting utilities for Ragvion. */
+/** Browser-local, non-persisted dynamic greeting utilities for Ragvion. */
 export interface DynamicGreeting {
   headline: string;
   subtext: string;
@@ -21,8 +21,9 @@ export const TIME_BASED_GREETINGS: Record<GreetingPeriod, string> = {
   late: "Working late? What are we working on?",
 };
 
-const DEFAULT_SUBTEXT = "Ask a question, explore an idea, or add documents to your workspace.";
-const DOCUMENTS_SUBTEXT = "Ask about your files and follow answers back to their sources.";
+export const GREETING_SUBTITLE =
+  "Ask about your files and follow answers back to their sources.";
+
 const TRANSITION_HOURS = [5, 12, 17, 21, 24] as const;
 const MAX_TRANSITION_WAIT_MS = 60 * 1000;
 
@@ -40,41 +41,43 @@ export function getLocalTimeParts(
   explicitTimeZone?: string
 ): LocalTimeParts {
   const timeZone = explicitTimeZone || getBrowserTimeZone() || "local";
-  try {
-    const formatter = new Intl.DateTimeFormat("en-CA", {
-      ...(timeZone !== "local" ? { timeZone } : {}),
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hourCycle: "h23",
-    });
-    const partMap = Object.fromEntries(
-      formatter.formatToParts(date).map((part) => [part.type, part.value])
-    );
-    const parsedHour = Number.parseInt(partMap.hour ?? "", 10);
-    const parsedMinute = Number.parseInt(partMap.minute ?? "", 10);
-    const parsedSecond = Number.parseInt(partMap.second ?? "", 10);
-    if (
-      Number.isFinite(parsedHour) &&
-      Number.isFinite(parsedMinute) &&
-      Number.isFinite(parsedSecond) &&
-      partMap.year &&
-      partMap.month &&
-      partMap.day
-    ) {
-      return {
-        timeZone,
-        hour: ((parsedHour % 24) + 24) % 24,
-        minute: parsedMinute,
-        second: parsedSecond,
-        dateKey: `${partMap.year}-${partMap.month}-${partMap.day}`,
-      };
+  if (explicitTimeZone) {
+    try {
+      const formatter = new Intl.DateTimeFormat("en-CA", {
+        timeZone: explicitTimeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hourCycle: "h23",
+      });
+      const partMap = Object.fromEntries(
+        formatter.formatToParts(date).map((part) => [part.type, part.value])
+      );
+      const parsedHour = Number.parseInt(partMap.hour ?? "", 10);
+      const parsedMinute = Number.parseInt(partMap.minute ?? "", 10);
+      const parsedSecond = Number.parseInt(partMap.second ?? "", 10);
+      if (
+        Number.isFinite(parsedHour) &&
+        Number.isFinite(parsedMinute) &&
+        Number.isFinite(parsedSecond) &&
+        partMap.year &&
+        partMap.month &&
+        partMap.day
+      ) {
+        return {
+          timeZone,
+          hour: ((parsedHour % 24) + 24) % 24,
+          minute: parsedMinute,
+          second: parsedSecond,
+          dateKey: `${partMap.year}-${partMap.month}-${partMap.day}`,
+        };
+      }
+    } catch {
+      // Fall back to Date local getters if the runtime rejects a custom timezone identifier.
     }
-  } catch {
-    // Fall back to Date local getters if the runtime rejects a custom timezone identifier.
   }
 
   const year = date.getFullYear();
@@ -97,6 +100,20 @@ export function getGreetingPeriodForHour(hour: number): GreetingPeriod {
   return "late";
 }
 
+/**
+ * Pure reusable greeting calculator using browser-local `Date.getHours()` by default.
+ * Optionally accepts an explicit IANA timezone for cross-timezone testing.
+ */
+export function getDynamicGreeting(
+  date: Date = new Date(),
+  explicitTimeZone?: string
+): string {
+  const hour = explicitTimeZone
+    ? getLocalTimeParts(date, explicitTimeZone).hour
+    : date.getHours();
+  return TIME_BASED_GREETINGS[getGreetingPeriodForHour(hour)];
+}
+
 export function getMsUntilNextGreetingTransition(
   date: Date = new Date(),
   explicitTimeZone?: string
@@ -106,7 +123,7 @@ export function getMsUntilNextGreetingTransition(
   const nextBoundaryHour = TRANSITION_HOURS.find((target) => target > hour) ?? 24;
   const secondsUntilBoundary = Math.max(1, nextBoundaryHour * 3600 - secondsIntoDay);
   const exactMs = secondsUntilBoundary * 1000 - date.getMilliseconds() + 50;
-  // Cap wait at 5 minutes so sleep, timezone shifts, or throttled timers recover promptly.
+  // Cap wait at 60 seconds so sleep, OS clock changes, or throttled timers recover promptly.
   return Math.max(1000, Math.min(exactMs, MAX_TRANSITION_WAIT_MS));
 }
 
@@ -120,8 +137,8 @@ export function extractFirstName(fullNameOrEmail?: string | null): string {
 }
 
 /**
- * Compute Ragvion's greeting purely from the browser's resolved local timezone and hour.
- * Avoid calling during server rendering so SSR never leaks server/UTC timezones.
+ * Compute Ragvion's greeting freshly from current browser local time without persistence.
+ * Never call during server rendering so SSR never leaks backend/UTC timezones.
  */
 export function selectDynamicGreeting(params: {
   userName?: string | null;
@@ -131,12 +148,10 @@ export function selectDynamicGreeting(params: {
   date?: Date;
   timeZone?: string;
 } = {}): DynamicGreeting {
-  const { hasUploadedDocuments = false, date, timeZone } = params;
-  const { hour } = getLocalTimeParts(date ?? new Date(), timeZone);
-  const period = getGreetingPeriodForHour(hour);
+  const { date, timeZone } = params;
   return {
-    headline: TIME_BASED_GREETINGS[period],
-    subtext: hasUploadedDocuments ? DOCUMENTS_SUBTEXT : DEFAULT_SUBTEXT,
+    headline: getDynamicGreeting(date ?? new Date(), timeZone),
+    subtext: GREETING_SUBTITLE,
   };
 }
 

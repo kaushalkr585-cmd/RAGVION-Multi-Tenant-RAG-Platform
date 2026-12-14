@@ -12,24 +12,66 @@ const mod = await import(
 );
 
 const {
+  GREETING_SUBTITLE,
   TIME_BASED_GREETINGS,
   getBrowserTimeZone,
+  getDynamicGreeting,
   getLocalTimeParts,
   getGreetingPeriodForHour,
   getMsUntilNextGreetingTransition,
   selectDynamicGreeting,
 } = mod;
 
+test("evaluates all required mocked browser-local hours via Date.getHours()", () => {
+  const mockedCases = [
+    [8, 0, "Good morning. What are we working on?"],
+    [13, 0, "Good afternoon. What are we working on?"],
+    [18, 0, "Good evening. What are we working on?"],
+    [22, 0, "Working late? What are we working on?"],
+    [2, 0, "Working late? What are we working on?"],
+    [4, 0, "Working late? What are we working on?"],
+    [5, 0, "Good morning. What are we working on?"],
+    [11, 59, "Good morning. What are we working on?"],
+    [12, 0, "Good afternoon. What are we working on?"],
+    [16, 59, "Good afternoon. What are we working on?"],
+    [17, 0, "Good evening. What are we working on?"],
+    [20, 59, "Good evening. What are we working on?"],
+    [21, 0, "Working late? What are we working on?"],
+    [23, 39, "Working late? What are we working on?"],
+    [0, 17, "Working late? What are we working on?"],
+  ];
+
+  for (const [hour, minute, expected] of mockedCases) {
+    const localDate = new Date(2026, 11, 15, hour, minute, 0);
+    assert.equal(getDynamicGreeting(localDate), expected);
+
+    const mockDateWithCustomGetHours = {
+      getHours: () => hour,
+      getMinutes: () => minute,
+      getSeconds: () => 0,
+      getMilliseconds: () => 0,
+      getFullYear: () => 2026,
+      getMonth: () => 11,
+      getDate: () => 15,
+    };
+    assert.equal(getDynamicGreeting(mockDateWithCustomGetHours), expected);
+    assert.equal(
+      selectDynamicGreeting({ date: localDate }).subtext,
+      "Ask about your files and follow answers back to their sources."
+    );
+  }
+});
+
 test("displays Working late? greeting at 11:39 PM IST regardless of server/UTC timezone", () => {
-  // 2026-12-14T18:09:00.000Z === 23:39 (11:39 PM) in Asia/Kolkata (IST)
   const ist1139pm = new Date("2026-12-14T18:09:00.000Z");
   const result = selectDynamicGreeting({ date: ist1139pm, timeZone: "Asia/Kolkata" });
   assert.equal(result.headline, "Working late? What are we working on?");
+  assert.equal(result.subtext, GREETING_SUBTITLE);
   assert.equal(getLocalTimeParts(ist1139pm, "Asia/Kolkata").hour, 23);
   assert.equal(getLocalTimeParts(ist1139pm, "Asia/Kolkata").minute, 39);
 });
 
-test("maps all four time ranges and exact hour boundaries accurately in IST", () => {
+test("maps all four time ranges and exact hour boundaries accurately in explicit IST timezone", () => {
   const cases = [
     ["2026-12-13T23:29:00.000Z", "late", 4, 59],
     ["2026-12-13T23:30:00.000Z", "morning", 5, 0],
@@ -102,9 +144,10 @@ test("calculates exact transition wakeup delay across boundaries and midnight", 
   assert.equal(waitMid, 60_000);
 });
 
-test("uses Intl.DateTimeFormat().resolvedOptions().timeZone and avoids SSR server clock dependency", async () => {
+test("greeting never persists to storage, renders statically and selectable without animations, and avoids SSR clock", async () => {
   assert.equal(typeof getBrowserTimeZone(), "string");
-  assert.match(greetingsSource, /Intl\.DateTimeFormat\(\)\.resolvedOptions\(\)\.timeZone/);
+  assert.match(greetingsSource, /date\.getHours\(\)/);
+  assert.doesNotMatch(greetingsSource, /localStorage|sessionStorage|cookie/);
 
   const layoutSrc = await readFile(
     new URL("../src/app/(workspace)/layout.tsx", import.meta.url),
@@ -117,7 +160,19 @@ test("uses Intl.DateTimeFormat().resolvedOptions().timeZone and avoids SSR serve
     new URL("../src/components/UnifiedAskView.tsx", import.meta.url),
     "utf8"
   );
+  assert.match(askViewSrc, /useIsomorphicLayoutEffect/);
   assert.match(askViewSrc, /getMsUntilNextGreetingTransition/);
   assert.match(askViewSrc, /visibilitychange/);
   assert.match(askViewSrc, /prev\.headline === next\.headline && prev\.subtext === next\.subtext/);
+  assert.match(askViewSrc, /<h1[^>]*select-text/);
+  assert.match(askViewSrc, /<p[^>]*select-text/);
+  assert.doesNotMatch(askViewSrc, /<h1[^>]*select-none/);
+  assert.doesNotMatch(askViewSrc, /<h1[^>]*ragvion-/);
+  assert.doesNotMatch(askViewSrc, /<div[^>]*opacity-0 select-none[^>]*>[\s\S]*greeting/);
+
+  const homeClientSrc = await readFile(
+    new URL("../src/app/RagvionHomeClient.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.match(homeClientSrc, /handleNewSession[\s\S]*setGreetingSessionKey\(`draft-\$\{Date\.now\(\)\}/);
 });

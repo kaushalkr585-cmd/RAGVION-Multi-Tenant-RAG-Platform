@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useRef, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback } from "react";
 import {
   X,
   PanelRight,
@@ -33,6 +33,7 @@ import { SelectionContextPreview } from "./SelectionContextPreview";
 import { TextSelectionAction } from "./TextSelectionAction";
 import {
   DynamicGreeting,
+  GREETING_SUBTITLE,
   getMsUntilNextGreetingTransition,
   selectDynamicGreeting,
 } from "@/lib/greetings";
@@ -96,6 +97,8 @@ interface UnifiedAskViewProps {
   suggestionError?: string | null;
   onRetryDocumentSuggestions?: () => void;
 }
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export function UnifiedAskView({
   isGuest,
@@ -197,12 +200,11 @@ export function UnifiedAskView({
   const stableThreadSwitchKey = stableThreadSwitchKeyRef.current.key;
 
   const selectedFiles = documents.filter((d) => d.selected && d.status === "completed");
-  const hasSelectedDocuments = selectedFiles.length > 0;
   const isLanding = activeSession.messages.length === 0 && !isConversationLoading;
 
   const syncGreeting = useCallback(() => {
     const next = selectDynamicGreeting({
-      hasUploadedDocuments: hasSelectedDocuments,
+      date: new Date(),
       sessionKey: greetingSessionKey,
     });
     setGreeting((prev) =>
@@ -210,11 +212,11 @@ export function UnifiedAskView({
         ? prev
         : next
     );
-  }, [hasSelectedDocuments, greetingSessionKey]);
+  }, [greetingSessionKey]);
 
-  // Calculate greeting immediately in the browser's resolved local timezone on mount/landing,
-  // and keep it updated across day changes and time-of-day greeting boundaries without extra renders.
-  useEffect(() => {
+  // Synchronously resolve the browser-local greeting before paint on homepage mount,
+  // New Chat, returning to Ask, and keep it updated across time boundaries without animation.
+  useIsomorphicLayoutEffect(() => {
     if (!isLanding || !greetingSessionKey) return;
     let timerId: number | null = null;
     let cancelled = false;
@@ -606,28 +608,14 @@ export function UnifiedAskView({
                 >
                   <RagvionLogo showWordmark={false} size="xl" />
                 </div>
-                {greeting ? (
-                  <>
-                    <div className="w-full min-w-0 max-w-[600px] mx-auto text-center">
-                      <h1 className="font-display font-light text-[26px] sm:text-3xl md:text-[42px] leading-[1.3] tracking-[-0.02em] text-ink m-0 [overflow-wrap:break-word] [text-wrap:balance]">
-                        {greeting.headline}
-                      </h1>
-                    </div>
-                    <p className="text-[13.5px] sm:text-[15px] text-secondary font-sans max-w-[520px] mx-auto leading-relaxed m-0">
-                      {greeting.subtext}
-                    </p>
-                  </>
-                ) : (
-                  <div
-                    aria-hidden="true"
-                    className="opacity-0 select-none w-full flex flex-col items-center gap-2.5 sm:gap-3.5"
-                  >
-                    <div className="w-full min-w-0 max-w-[600px] mx-auto font-display font-light text-[26px] sm:text-3xl md:text-[42px] leading-[1.3]">
-                      &nbsp;
-                    </div>
-                    <p className="text-[13.5px] sm:text-[15px] leading-relaxed m-0">&nbsp;</p>
-                  </div>
-                )}
+                <div className="w-full min-w-0 max-w-[600px] mx-auto text-center">
+                  <h1 className="font-display font-light text-[26px] sm:text-3xl md:text-[42px] leading-[1.3] tracking-[-0.02em] text-ink m-0 [overflow-wrap:break-word] [text-wrap:balance] select-text">
+                    {greeting ? greeting.headline : "\u00A0"}
+                  </h1>
+                </div>
+                <p className="text-[13.5px] sm:text-[15px] text-secondary font-sans max-w-[520px] mx-auto leading-relaxed m-0 select-text">
+                  {greeting ? greeting.subtext : GREETING_SUBTITLE}
+                </p>
               </div>
             </div>
 
