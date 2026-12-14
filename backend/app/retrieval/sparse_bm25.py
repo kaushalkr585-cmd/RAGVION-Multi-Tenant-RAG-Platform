@@ -262,6 +262,11 @@ class BM25Index:
             self._tokenized_corpus.clear()
             self._bm25 = None
 
+    def has_document(self, document_id: str) -> bool:
+        """Return True if at least one chunk for document_id is loaded in this BM25 instance."""
+        with self._lock:
+            return any(c.document_id == document_id for c in self._chunks)
+
 
 def sync_bm25_index_from_db(
     db: Any,

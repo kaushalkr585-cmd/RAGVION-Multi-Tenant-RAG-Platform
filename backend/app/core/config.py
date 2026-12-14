@@ -137,6 +137,19 @@ class Settings(BaseSettings):
     )
     EVALUATION_HEARTBEAT_INTERVAL_SECONDS: float = Field(default=10.0, ge=2.0, le=120.0)
 
+    # --- Durable Document Ingestion Worker Settings ---
+    INGESTION_EMBEDDED_WORKER: bool = Field(
+        default=True,
+        description="Run background document ingestion worker during FastAPI lifespan when not externally disabled.",
+    )
+    INGESTION_QUEUE_POLL_SECONDS: float = Field(default=1.0, ge=0.2, le=60.0)
+    INGESTION_WORKER_LEASE_SECONDS: int = Field(default=120, ge=30, le=3600)
+    INGESTION_HEARTBEAT_INTERVAL_SECONDS: float = Field(default=10.0, ge=2.0, le=120.0)
+    INGESTION_MAX_RETRIES: int = Field(default=3, ge=0, le=10)
+    INGESTION_EMBED_BATCH_SIZE: int = Field(default=32, ge=4, le=256)
+    INGESTION_UPSERT_BATCH_SIZE: int = Field(default=64, ge=8, le=512)
+    INGESTION_STALL_TIMEOUT_SECONDS: float = Field(default=300.0, ge=30.0, le=3600.0)
+
     # --- Embedding Model Settings ---
     EMBEDDING_MODEL_NAME: str = Field(
         default="BAAI/bge-small-en-v1.5",

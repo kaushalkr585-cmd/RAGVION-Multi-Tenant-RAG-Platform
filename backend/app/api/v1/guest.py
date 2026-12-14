@@ -453,9 +453,12 @@ async def guest_upload_document(
         chunk_overlap=50,
         embedder=embedder if strategy == "semantic" else None,
     )
+    from app.services.document_ingestion import assign_deterministic_chunk_ids
+
     chunks = await anyio.to_thread.run_sync(
         lambda: chunker.chunk_document(document=doc, page_texts=page_texts)
     )
+    assign_deterministic_chunk_ids(doc_id, chunks)
     for c in chunks:
         c.metadata["user_id"] = gid
         c.metadata["workspace_id"] = gid

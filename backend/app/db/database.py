@@ -105,6 +105,33 @@ def init_db() -> None:
                     )
                 except Exception:
                     pass
+    if inspector.has_table("documents"):
+        from sqlalchemy import text as sa_text
+
+        existing_doc_cols = {c["name"] for c in inspector.get_columns("documents")}
+        ts_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name != "sqlite" else "DATETIME"
+        doc_additive_cols = [
+            ("current_stage", "VARCHAR(64) DEFAULT 'uploaded'"),
+            ("total_chunks", "INTEGER NOT NULL DEFAULT 0"),
+            ("processed_chunks", "INTEGER NOT NULL DEFAULT 0"),
+            ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("idempotency_key", "VARCHAR(128)"),
+            ("started_at", ts_type),
+            ("completed_at", ts_type),
+        ]
+        with engine.begin() as conn:
+            for col_name, sql_type in doc_additive_cols:
+                if col_name not in existing_doc_cols:
+                    try:
+                        conn.execute(sa_text(f"ALTER TABLE documents ADD COLUMN {col_name} {sql_type}"))
+                    except Exception:
+                        pass
+            try:
+                conn.execute(
+                    sa_text("CREATE INDEX IF NOT EXISTS ix_documents_idempotency_key ON documents (idempotency_key)")
+                )
+            except Exception:
+                pass
     if inspector.has_table("user_preferences"):
         from sqlalchemy import text as sa_text
 

@@ -8,11 +8,11 @@ Supports large files up to 50 MB - 200 MB+ with configurable MAX_UPLOAD_SIZE_MB.
 import hashlib
 import os
 from pathlib import Path
-from typing import Dict, Optional, Tuple, Union
+from typing import Callable, Dict, Optional, Tuple, Union
 from app.core.config import get_settings
 from app.core.errors import FileSizeLimitError
 from app.ingestion.cleaner import TextCleaner
-from app.ingestion.parsers import get_parser_for_filename, validate_file_content
+from app.ingestion.parsers import PDFParser, get_parser_for_filename, validate_file_content
 from app.schemas.document import Document, DocumentMetadata
 
 
@@ -30,6 +30,8 @@ class IngestionPipeline:
         document_id: Optional[str] = None,
         content_type: Optional[str] = None,
         file_path: Optional[Union[str, Path]] = None,
+        on_extract_progress: Optional[Callable[[int, int], None]] = None,
+        on_stage_change: Optional[Callable[[str, Optional[int]], None]] = None,
     ) -> Tuple[Document, Dict[int, str]]:
         """Execute complete ingestion pipeline for a raw file from memory or disk path.
         
@@ -86,10 +88,22 @@ class IngestionPipeline:
 
         # Step 4: Dispatch to appropriate format parser
         parser = get_parser_for_filename(filename)
+        if on_stage_change:
+            on_stage_change(
+                "pdf_extraction" if file_type == "pdf" else "document_extraction",
+                None,
+            )
         file_input = file_path if file_path is not None else (file_bytes or b"")
-        raw_text, total_pages, raw_page_texts = parser.parse(file_input, filename)
+        if isinstance(parser, PDFParser) and on_extract_progress is not None:
+            raw_text, total_pages, raw_page_texts = parser.parse(
+                file_input, filename, progress_callback=on_extract_progress
+            )
+        else:
+            raw_text, total_pages, raw_page_texts = parser.parse(file_input, filename)
 
         # Step 5: Execute text cleaning and normalization
+        if on_stage_change:
+            on_stage_change("text_cleaning", total_pages)
         cleaned_text = TextCleaner.clean(raw_text)
 
         # Step 6: Also clean individual page strings

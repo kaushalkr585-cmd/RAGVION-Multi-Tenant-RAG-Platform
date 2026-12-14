@@ -28,8 +28,14 @@ import {
   GoogleDriveConnectorStatus,
   GoogleDriveFile,
   ManagedDocument,
+  UploadTransferItem,
   WorkspaceItem,
 } from "@/lib/types";
+import { isDocumentActivelyProcessing } from "@/lib/uploadProgress";
+import {
+  DocumentProcessingCard,
+  UploadTransferCard,
+} from "./DocumentUploadProgressCard";
 import { GoogleDriveIcon } from "./GoogleDriveIcon";
 import { UserAvatar } from "./shared/UserAvatar";
 
@@ -43,8 +49,16 @@ interface VaultViewProps {
   onToggleDocument: (id: string) => void;
   onUploadFiles: (files: FileList, strategy: ChunkingStrategy) => Promise<void>;
   onRetryDocument: (docId: string) => Promise<void>;
+  onCancelDocumentProcessing?: (docId: string) => Promise<void>;
   onRechunkDocuments?: (docIds: string[], strategy: ChunkingStrategy) => Promise<void>;
   onDeleteDocument: (docId: string) => Promise<void>;
+  activeUploads?: UploadTransferItem[];
+  trackedProcessingDocIds?: string[];
+  dismissedProcessingIds?: string[];
+  onCancelUpload?: (localId: string) => void;
+  onRetryUpload?: (localId: string) => void;
+  onDismissUpload?: (localId: string) => void;
+  onDismissProcessedCard?: (docId: string) => void;
   defaultChunkStrategy?: ChunkingStrategy;
   driveStatus: GoogleDriveConnectorStatus | null;
   driveFiles: GoogleDriveFile[];
@@ -86,7 +100,8 @@ type DocumentStatusMeta = {
   textClass: string;
 };
 
-function getDocumentStatusMeta(status: string, progressPct: number): DocumentStatusMeta {
+function getDocumentStatusMeta(doc: ManagedDocument): DocumentStatusMeta {
+  const { status, progressPct, currentStage, processedChunks, totalChunks } = doc;
   if (status === "completed") {
     return {
       label: "Ready",
@@ -101,6 +116,14 @@ function getDocumentStatusMeta(status: string, progressPct: number): DocumentSta
       textClass: "text-red-600 dark:text-red-400",
     };
   }
+  if (status === "cancelled") {
+    return {
+      label: "Failed",
+      detail: "Cancelled",
+      dotClass: "bg-neutral-400 dark:bg-neutral-500",
+      textClass: "text-muted",
+    };
+  }
   if (status === "uploaded" || status === "queued") {
     return {
       label: "Pending",
@@ -111,18 +134,28 @@ function getDocumentStatusMeta(status: string, progressPct: number): DocumentSta
   }
   const stageMap: Record<string, string> = {
     validating: "Validating",
+    pdf_extraction: "Extracting PDF",
+    document_extraction: "Extracting",
     extracting: "Extracting",
+    text_cleaning: "Cleaning",
+    cleaning: "Cleaning",
+    chunk_generation: "Chunking",
     chunking: "Chunking",
+    embedding_generation:
+      totalChunks > 0 && typeof processedChunks === "number"
+        ? `Embedding ${processedChunks}/${totalChunks}`
+        : "Embedding",
     embedding: "Embedding",
+    qdrant_indexing: "Indexing",
     indexing: "Indexing",
     deleting: "Removing",
   };
-  const stage = stageMap[status] || status;
+  const stage = stageMap[currentStage || status] || currentStage || status;
   return {
     label: "Processing",
     detail: `${stage}${progressPct > 0 ? ` · ${progressPct}%` : ""}`,
-    dotClass: "bg-amber-500/80",
-    textClass: "text-amber-700 dark:text-amber-400",
+    dotClass: "bg-blue-500/85",
+    textClass: "text-blue-600 dark:text-blue-400",
   };
 }
 
@@ -180,8 +213,8 @@ const WorkspaceDocumentRow = React.memo(function WorkspaceDocumentRow({
   onDelete,
   onRechunk,
 }: WorkspaceDocumentRowProps) {
-  const isProcessing = !["completed", "failed", "deleted"].includes(doc.status);
-  const statusMeta = getDocumentStatusMeta(doc.status, doc.progressPct);
+  const isProcessing = isDocumentActivelyProcessing(doc.status);
+  const statusMeta = getDocumentStatusMeta(doc);
   const formatLabel = formatDocumentFormat(doc.filename, doc.fileType);
   const sizeLabel = formatBytes(doc.fileSizeBytes);
   const showRechunk = canRechunk && doc.status === "completed" && doc.strategy !== chunkStrategy;
@@ -320,8 +353,16 @@ export function VaultView({
   onToggleDocument,
   onUploadFiles,
   onRetryDocument,
+  onCancelDocumentProcessing,
   onRechunkDocuments,
   onDeleteDocument,
+  activeUploads = [],
+  trackedProcessingDocIds = [],
+  dismissedProcessingIds = [],
+  onCancelUpload,
+  onRetryUpload,
+  onDismissUpload,
+  onDismissProcessedCard,
   defaultChunkStrategy = "recursive",
   driveStatus,
   driveFiles,
@@ -436,23 +477,12 @@ export function VaultView({
     }
 
     setUploading(true);
-    setUploadStatus({
-      kind: "uploading",
-      message:
-        fileArray.length === 1
-          ? `Uploading ${fileArray[0].name}...`
-          : `Uploading ${fileArray.length} files...`,
-    });
+    setUploadStatus({ kind: "uploading" });
+    if (fileInputRef.current) fileInputRef.current.value = "";
 
     try {
       await onUploadFiles(files, chunkStrategy);
-      setUploadStatus({
-        kind: "success",
-        message:
-          fileArray.length === 1
-            ? `Uploaded ${fileArray[0].name}. Indexing in progress.`
-            : `Uploaded ${fileArray.length} files. Indexing in progress.`,
-      });
+      setUploadStatus({ kind: "idle" });
     } catch (err: any) {
       setUploadStatus({
         kind: "error",
@@ -460,9 +490,23 @@ export function VaultView({
       });
     } finally {
       setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
+
+  const visibleTransferCards = useMemo(
+    () => activeUploads.filter((u) => !u.dismissed && u.workspaceId === activeWorkspaceId),
+    [activeUploads, activeWorkspaceId]
+  );
+
+  const visibleProcessingCards = useMemo(() => {
+    const trackedSet = new Set(trackedProcessingDocIds);
+    const dismissedSet = new Set(dismissedProcessingIds);
+    return documents.filter((d) => {
+      if (dismissedSet.has(d.id)) return false;
+      if (isDocumentActivelyProcessing(d.status)) return true;
+      return trackedSet.has(d.id);
+    });
+  }, [documents, trackedProcessingDocIds, dismissedProcessingIds]);
 
   const handleCreateWorkspace = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -820,10 +864,10 @@ export function VaultView({
             tabIndex={0}
             aria-label="Upload local documents"
             onClick={() => {
-              if (!uploading) fileInputRef.current?.click();
+              fileInputRef.current?.click();
             }}
             onKeyDown={(e) => {
-              if ((e.key === "Enter" || e.key === " ") && !uploading) {
+              if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
                 fileInputRef.current?.click();
               }
@@ -839,7 +883,7 @@ export function VaultView({
             onDrop={(e) => {
               e.preventDefault();
               setIsDragging(false);
-              if (!uploading && e.dataTransfer.files?.length) {
+              if (e.dataTransfer.files?.length) {
                 handleFiles(e.dataTransfer.files);
               }
             }}
@@ -852,14 +896,16 @@ export function VaultView({
             <div className="flex items-center gap-3 min-w-0">
               <div className="w-9 h-9 rounded-lg bg-paper border border-[var(--border-subtle)] flex items-center justify-center shrink-0">
                 {uploading ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-ink" />
+                  <Loader2 className="w-4 h-4 animate-spin text-blue-500" />
                 ) : (
                   <Upload className="w-4 h-4 text-secondary" />
                 )}
               </div>
               <div className="min-w-0">
                 <div className="text-[13px] font-medium text-ink">
-                  {uploading ? uploadStatus.message : "Drop files here or click to upload"}
+                  {visibleTransferCards.length > 0
+                    ? `Uploading ${visibleTransferCards.length} ${visibleTransferCards.length === 1 ? "file" : "files"} — drop more files anytime`
+                    : "Drop files here or click to upload"}
                 </div>
                 <div className="text-[12px] text-muted mt-0.5">
                   PDF, DOCX, TXT, Markdown, CSV, XLSX &middot; Up to 50 MB per file &middot; Multiple files supported
@@ -868,16 +914,33 @@ export function VaultView({
             </div>
 
             <span className="h-8 px-3 rounded-lg border border-[var(--border-subtle)] bg-paper text-[12px] font-medium text-ink inline-flex items-center justify-center shrink-0 self-start sm:self-center">
-              {uploading ? "Uploading..." : "Browse files"}
+              Browse files
             </span>
           </div>
 
-          {uploadStatus.kind === "success" && uploadStatus.message && (
-            <div className="ragvion-banner-enter text-[12px] text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
-              <Check className="w-3.5 h-3.5 shrink-0 ragvion-success-pop" />
-              <span>{uploadStatus.message}</span>
+          {(visibleTransferCards.length > 0 || visibleProcessingCards.length > 0) && (
+            <div className="space-y-2.5 pt-1">
+              {visibleTransferCards.map((item) => (
+                <UploadTransferCard
+                  key={item.localId}
+                  item={item}
+                  onCancel={onCancelUpload}
+                  onRetry={onRetryUpload}
+                  onDismiss={onDismissUpload}
+                />
+              ))}
+              {visibleProcessingCards.map((doc) => (
+                <DocumentProcessingCard
+                  key={doc.id}
+                  doc={doc}
+                  onCancel={onCancelDocumentProcessing}
+                  onRetry={onRetryDocument}
+                  onDismiss={onDismissProcessedCard}
+                />
+              ))}
             </div>
           )}
+
           {uploadStatus.kind === "error" && uploadStatus.message && (
             <div className="text-[12px] text-red-600 dark:text-red-400 flex items-center gap-1.5">
               <AlertCircle className="w-3.5 h-3.5 shrink-0" />

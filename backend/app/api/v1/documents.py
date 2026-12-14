@@ -7,12 +7,13 @@ from fastapi import (
     Depends,
     File,
     Form,
+    Header,
     HTTPException,
     Query,
     UploadFile,
     status,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 import anyio
 from sqlalchemy.orm import Session
 
@@ -29,7 +30,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import AppException, FileSizeLimitError
 from app.core.security import get_current_user, record_audit_event
 from app.db.database import get_db
-from app.db.models import DocumentRecord, User
+from app.db.models import DocumentIngestionJobRecord, DocumentRecord, User
 from app.embeddings.fastembed_bge import FastEmbedBGEProvider
 from app.generation.groq_client import GroqLLMClient
 from app.ingestion.parsers import validate_file_content
@@ -37,6 +38,8 @@ from app.ingestion.pipeline import IngestionPipeline
 from app.retrieval.sparse_bm25 import BM25Index
 from app.retrieval.vector_qdrant import QdrantVectorStore
 from app.schemas.document import (
+    BatchDocumentStatusRequest,
+    BatchDocumentStatusResponse,
     DocumentRecordOut,
     DocumentStatusOut,
     DocumentSuggestionsRequest,
@@ -45,8 +48,11 @@ from app.schemas.document import (
 )
 from app.services.document_ingestion import (
     STORAGE_ROOT,
+    build_document_status_out,
     create_pending_document_record,
     delete_stored_file,
+    enqueue_document_ingestion_job,
+    ensure_document_bm25_synced,
     process_document_lifecycle,
     purge_document_vectors_and_chunks,
     resolve_user_workspace,
@@ -54,6 +60,7 @@ from app.services.document_ingestion import (
     stream_upload_file,
     to_document_record_out,
 )
+from app.services.ingestion_worker import signal_ingestion_worker
 from app.services.document_preview import (
     build_document_preview,
     guess_media_type,
@@ -82,6 +89,7 @@ async def list_documents(
     offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    bm25_index: BM25Index = Depends(get_bm25_index),
 ) -> List[DocumentRecordOut]:
     query = db.query(DocumentRecord).filter(
         DocumentRecord.owner_id == current_user.id,
@@ -95,7 +103,22 @@ async def list_documents(
         .limit(limit)
         .all()
     )
-    return [to_document_record_out(r) for r in rows]
+    job_map: Dict[str, DocumentIngestionJobRecord] = {}
+    if rows:
+        doc_ids = [r.id for r in rows]
+        job_rows = (
+            db.query(DocumentIngestionJobRecord)
+            .filter(DocumentIngestionJobRecord.document_id.in_(doc_ids))
+            .order_by(DocumentIngestionJobRecord.created_at.desc())
+            .all()
+        )
+        for job in job_rows:
+            if job.document_id not in job_map:
+                job_map[job.document_id] = job
+        for r in rows:
+            if r.status == "completed":
+                ensure_document_bm25_synced(db, r, bm25_index)
+    return [to_document_record_out(r, job_map.get(r.id)) for r in rows]
 
 
 @router.get(
@@ -128,17 +151,59 @@ async def upload_document(
     workspace_id: Optional[str] = Query(default=None, description="Target workspace ID"),
     workspace_id_form: Optional[str] = Form(default=None),
     async_process: bool = Query(default=False, description="Process in background and poll /status"),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     ingestion: IngestionPipeline = Depends(get_ingestion_pipeline),
     embedder: FastEmbedBGEProvider = Depends(get_embedding_provider),
     vector_store: QdrantVectorStore = Depends(get_vector_store),
     bm25_index: BM25Index = Depends(get_bm25_index),
-) -> IngestionResponse:
-    """Receive document upload via stream, validate bytes, persist DB record + original file, and index."""
+) -> Any:
+    """Receive document upload via stream, validate bytes, persist DB record + original file, and index or queue."""
     settings = get_settings()
     filename = file.filename or "uploaded_document"
     resolved_ws = resolve_user_workspace(db, current_user.id, workspace_id or workspace_id_form)
+    eff_chunk_size = chunk_size or settings.DEFAULT_CHUNK_SIZE
+    eff_chunk_overlap = chunk_overlap if chunk_overlap is not None else settings.DEFAULT_CHUNK_OVERLAP
+    clean_idem = idempotency_key.strip()[:128] if idempotency_key and idempotency_key.strip() else None
+
+    if clean_idem:
+        existing_by_idem = (
+            db.query(DocumentRecord)
+            .filter(
+                DocumentRecord.owner_id == current_user.id,
+                DocumentRecord.workspace_id == resolved_ws,
+                DocumentRecord.idempotency_key == clean_idem,
+                DocumentRecord.is_deleted.is_(False),
+            )
+            .order_by(DocumentRecord.created_at.desc())
+            .first()
+        )
+        if existing_by_idem:
+            existing_job = (
+                db.query(DocumentIngestionJobRecord)
+                .filter(DocumentIngestionJobRecord.document_id == existing_by_idem.id)
+                .order_by(DocumentIngestionJobRecord.created_at.desc())
+                .first()
+            )
+            payload = IngestionResponse(
+                document_id=existing_by_idem.id,
+                filename=existing_by_idem.filename,
+                total_chunks=existing_by_idem.chunk_count or 0,
+                indexed_chunks=existing_by_idem.chunk_count or 0,
+                total_pages=existing_by_idem.total_pages,
+                embedding_dimension=embedder.dimension,
+                total_characters=0,
+                duration_ms=0.0,
+                status=existing_by_idem.status,
+                job_id=existing_job.id if existing_job else None,
+                message="Existing document upload returned idempotently.",
+            )
+            if async_process:
+                signal_ingestion_worker()
+                return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload.model_dump())
+            return payload
+
     doc_id = str(uuid4())
     safe_name = sanitize_filename(filename)
     target_path = STORAGE_ROOT / current_user.id / doc_id / safe_name
@@ -166,8 +231,42 @@ async def upload_document(
             detail=f"Failed receiving file '{filename}': {str(e)}",
         ) from e
 
-    eff_chunk_size = chunk_size or settings.DEFAULT_CHUNK_SIZE
-    eff_chunk_overlap = chunk_overlap if chunk_overlap is not None else settings.DEFAULT_CHUNK_OVERLAP
+    # Prevent duplicate concurrent in-flight ingestion for identical binary + config in same workspace
+    in_flight_dup = (
+        db.query(DocumentRecord)
+        .filter(
+            DocumentRecord.owner_id == current_user.id,
+            DocumentRecord.workspace_id == resolved_ws,
+            DocumentRecord.sha256_hash == sha256_hash,
+            DocumentRecord.chunking_strategy == strategy,
+            DocumentRecord.chunk_size == eff_chunk_size,
+            DocumentRecord.chunk_overlap == eff_chunk_overlap,
+            DocumentRecord.is_deleted.is_(False),
+            DocumentRecord.status.in_(["queued", "processing", "validating", "extracting", "cleaning", "chunking", "embedding", "indexing"]),
+        )
+        .order_by(DocumentRecord.created_at.desc())
+        .first()
+    )
+    if in_flight_dup:
+        delete_stored_file(str(target_path))
+        dup_job = enqueue_document_ingestion_job(db, in_flight_dup, idempotency_key=clean_idem)
+        signal_ingestion_worker()
+        payload = IngestionResponse(
+            document_id=in_flight_dup.id,
+            filename=in_flight_dup.filename,
+            total_chunks=in_flight_dup.chunk_count or 0,
+            indexed_chunks=in_flight_dup.chunk_count or 0,
+            total_pages=in_flight_dup.total_pages,
+            embedding_dimension=embedder.dimension,
+            total_characters=0,
+            duration_ms=0.0,
+            status=in_flight_dup.status,
+            job_id=dup_job.id,
+            message="Document is already queued or processing.",
+        )
+        if async_process:
+            return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload.model_dump())
+        return payload
 
     doc_row = DocumentRecord(
         id=doc_id,
@@ -184,8 +283,13 @@ async def upload_document(
         chunk_size=eff_chunk_size,
         chunk_overlap=eff_chunk_overlap,
         status="queued",
-        progress_pct=10,
+        current_stage="uploaded",
+        progress_pct=5,
         chunk_count=0,
+        total_chunks=0,
+        processed_chunks=0,
+        retry_count=0,
+        idempotency_key=clean_idem,
         embedding_status="pending",
     )
     db.add(doc_row)
@@ -198,26 +302,25 @@ async def upload_document(
         details={"filename": filename, "workspace_id": resolved_ws, "size_bytes": file_size},
     )
     db.commit()
+    db.refresh(doc_row)
 
     if async_process:
-        background_tasks.add_task(
-            process_document_lifecycle,
-            doc_id=doc_row.id,
-            file_bytes=None,
-            ingestion=ingestion,
-            embedder=embedder,
-            vector_store=vector_store,
-            bm25_index=bm25_index,
-            file_path=str(target_path),
-        )
-        return IngestionResponse(
+        job_row = enqueue_document_ingestion_job(db, doc_row, idempotency_key=clean_idem)
+        signal_ingestion_worker()
+        payload = IngestionResponse(
             document_id=doc_row.id,
             filename=filename,
             total_chunks=0,
+            indexed_chunks=0,
+            total_pages=None,
+            embedding_dimension=embedder.dimension,
             total_characters=0,
             duration_ms=0.0,
             status="queued",
+            job_id=job_row.id,
+            message="Document uploaded and queued for processing.",
         )
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload.model_dump())
 
     resp, err = process_document_lifecycle(
         doc_id=doc_row.id,
@@ -245,6 +348,7 @@ async def get_document_status(
     document_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    bm25_index: BM25Index = Depends(get_bm25_index),
 ) -> DocumentStatusOut:
     doc_row = (
         db.query(DocumentRecord)
@@ -257,17 +361,129 @@ async def get_document_status(
     )
     if not doc_row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
-    return DocumentStatusOut(
-        document_id=doc_row.id,
-        filename=doc_row.filename,
-        status=doc_row.status,
-        progress_pct=doc_row.progress_pct,
-        chunk_count=doc_row.chunk_count,
-        chunking_strategy=doc_row.chunking_strategy,
-        embedding_status=doc_row.embedding_status,
-        error_details=doc_row.error_details,
-        updated_at=doc_row.updated_at.isoformat(),
+    job_row = (
+        db.query(DocumentIngestionJobRecord)
+        .filter(DocumentIngestionJobRecord.document_id == doc_row.id)
+        .order_by(DocumentIngestionJobRecord.created_at.desc())
+        .first()
     )
+    if doc_row.status == "completed":
+        ensure_document_bm25_synced(db, doc_row, bm25_index)
+    return build_document_status_out(doc_row, job_row)
+
+
+@router.post(
+    "/status/batch",
+    response_model=BatchDocumentStatusResponse,
+    summary="Batch poll processing status for active workspace documents",
+)
+async def get_documents_status_batch(
+    payload: BatchDocumentStatusRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    bm25_index: BM25Index = Depends(get_bm25_index),
+) -> BatchDocumentStatusResponse:
+    unique_ids = list(dict.fromkeys(payload.document_ids))
+    if not unique_ids:
+        return BatchDocumentStatusResponse(statuses=[])
+    doc_rows = (
+        db.query(DocumentRecord)
+        .filter(
+            DocumentRecord.id.in_(unique_ids),
+            DocumentRecord.owner_id == current_user.id,
+            DocumentRecord.is_deleted.is_(False),
+        )
+        .all()
+    )
+    doc_by_id = {d.id: d for d in doc_rows}
+    job_map: Dict[str, DocumentIngestionJobRecord] = {}
+    if doc_by_id:
+        job_rows = (
+            db.query(DocumentIngestionJobRecord)
+            .filter(DocumentIngestionJobRecord.document_id.in_(list(doc_by_id.keys())))
+            .order_by(DocumentIngestionJobRecord.created_at.desc())
+            .all()
+        )
+        for job in job_rows:
+            if job.document_id not in job_map:
+                job_map[job.document_id] = job
+
+    statuses: List[DocumentStatusOut] = []
+    for doc_id in unique_ids:
+        doc_row = doc_by_id.get(doc_id)
+        if not doc_row:
+            continue
+        if doc_row.status == "completed":
+            ensure_document_bm25_synced(db, doc_row, bm25_index)
+        statuses.append(build_document_status_out(doc_row, job_map.get(doc_row.id)))
+    return BatchDocumentStatusResponse(statuses=statuses)
+
+
+@router.post(
+    "/{document_id}/cancel",
+    response_model=DocumentStatusOut,
+    summary="Cancel queued or running background document ingestion",
+)
+async def cancel_document_ingestion(
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    vector_store: QdrantVectorStore = Depends(get_vector_store),
+    bm25_index: BM25Index = Depends(get_bm25_index),
+) -> DocumentStatusOut:
+    doc_row = (
+        db.query(DocumentRecord)
+        .filter(
+            DocumentRecord.id == document_id,
+            DocumentRecord.owner_id == current_user.id,
+            DocumentRecord.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if not doc_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+
+    latest_job = (
+        db.query(DocumentIngestionJobRecord)
+        .filter(DocumentIngestionJobRecord.document_id == doc_row.id)
+        .order_by(DocumentIngestionJobRecord.created_at.desc())
+        .first()
+    )
+    if doc_row.status == "completed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Completed document ingestion cannot be cancelled.",
+        )
+    if doc_row.status == "cancelled":
+        return build_document_status_out(doc_row, latest_job)
+
+    was_queued = doc_row.status == "queued"
+    doc_row.status = "cancelled"
+    doc_row.current_stage = "cancelled"
+    doc_row.embedding_status = "cancelled"
+    doc_row.error_details = "Ingestion cancelled by user."
+    if latest_job is not None and latest_job.status in ("queued", "processing"):
+        latest_job.status = "cancelled"
+        latest_job.current_stage = "cancelled"
+        latest_job.lease_expires_at = None
+        latest_job.error_message = "Ingestion cancelled by user."
+    db.commit()
+
+    if was_queued:
+        try:
+            purge_document_vectors_and_chunks(
+                db=db,
+                doc_id=doc_row.id,
+                owner_id=current_user.id,
+                vector_store=vector_store,
+                bm25_index=bm25_index,
+            )
+        except Exception:
+            pass
+    db.refresh(doc_row)
+    if latest_job is not None:
+        db.refresh(latest_job)
+    return build_document_status_out(doc_row, latest_job)
 
 
 def _get_owned_document_or_404(db: Session, document_id: str, owner_id: str) -> DocumentRecord:
@@ -389,24 +605,22 @@ async def rechunk_document(
     db.commit()
 
     if async_process:
-        background_tasks.add_task(
-            process_document_lifecycle,
-            doc_id=doc_row.id,
-            file_bytes=None,
-            ingestion=ingestion,
-            embedder=embedder,
-            vector_store=vector_store,
-            bm25_index=bm25_index,
-            file_path=doc_row.storage_path,
-        )
-        return IngestionResponse(
+        job_row = enqueue_document_ingestion_job(db, doc_row)
+        signal_ingestion_worker()
+        payload = IngestionResponse(
             document_id=doc_row.id,
             filename=doc_row.filename,
             total_chunks=0,
+            indexed_chunks=0,
+            total_pages=doc_row.total_pages,
+            embedding_dimension=embedder.dimension,
             total_characters=0,
             duration_ms=0.0,
             status="queued",
+            job_id=job_row.id,
+            message="Document queued for re-chunking.",
         )
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload.model_dump())
 
     resp, err = process_document_lifecycle(
         doc_id=doc_row.id,
@@ -459,23 +673,22 @@ async def retry_document_ingestion(
     db.commit()
 
     if async_process:
-        background_tasks.add_task(
-            process_document_lifecycle,
-            doc_id=doc_row.id,
-            file_bytes=None,
-            ingestion=ingestion,
-            embedder=embedder,
-            vector_store=vector_store,
-            bm25_index=bm25_index,
-        )
-        return IngestionResponse(
+        job_row = enqueue_document_ingestion_job(db, doc_row)
+        signal_ingestion_worker()
+        payload = IngestionResponse(
             document_id=doc_row.id,
             filename=doc_row.filename,
             total_chunks=0,
+            indexed_chunks=0,
+            total_pages=doc_row.total_pages,
+            embedding_dimension=embedder.dimension,
             total_characters=0,
             duration_ms=0.0,
             status="queued",
+            job_id=job_row.id,
+            message="Document retry queued for processing.",
         )
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload.model_dump())
 
     resp, err = process_document_lifecycle(
         doc_id=doc_row.id,
@@ -515,6 +728,20 @@ async def delete_document(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
 
     doc_row.status = "deleting"
+    doc_row.current_stage = "cancelled"
+    active_jobs = (
+        db.query(DocumentIngestionJobRecord)
+        .filter(
+            DocumentIngestionJobRecord.document_id == doc_row.id,
+            DocumentIngestionJobRecord.status.in_(["queued", "processing"]),
+        )
+        .all()
+    )
+    for job in active_jobs:
+        job.status = "cancelled"
+        job.current_stage = "cancelled"
+        job.lease_expires_at = None
+        job.error_message = "Document deleted by user."
     db.commit()
 
     try:

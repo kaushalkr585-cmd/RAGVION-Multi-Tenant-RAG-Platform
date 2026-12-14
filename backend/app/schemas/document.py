@@ -62,6 +62,8 @@ class IngestionResponse(BaseModel):
     total_characters: int = Field(..., ge=0, description="Total characters extracted and normalized")
     duration_ms: float = Field(..., ge=0.0, description="Total ingestion latency in milliseconds")
     status: str = Field(default="INDEXED", description="Terminal state of ingestion pipeline")
+    job_id: Optional[str] = Field(default=None, description="Durable ingestion job identifier when queued asynchronously")
+    message: Optional[str] = Field(default=None, description="Human-readable status message")
 
 
 class DocumentRecordOut(BaseModel):
@@ -83,7 +85,14 @@ class DocumentRecordOut(BaseModel):
     chunk_count: int
     total_pages: Optional[int] = None
     embedding_status: str
+    current_stage: Optional[str] = None
+    total_chunks: int = 0
+    processed_chunks: int = 0
+    retry_count: int = 0
+    job_id: Optional[str] = None
     error_details: Optional[str] = None
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
     created_at: str
     updated_at: str
 
@@ -98,8 +107,33 @@ class DocumentStatusOut(BaseModel):
     chunk_count: int
     chunking_strategy: Optional[str] = None
     embedding_status: str
+    current_stage: Optional[str] = None
+    progress_percentage: Optional[int] = None
+    total_chunks: int = 0
+    processed_chunks: int = 0
+    retry_count: int = 0
+    file_type: Optional[str] = None
+    file_size_bytes: Optional[int] = None
+    total_pages: Optional[int] = None
+    job_id: Optional[str] = None
     error_details: Optional[str] = None
+    error_message: Optional[str] = None
+    created_at: Optional[str] = None
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
     updated_at: str
+
+
+class BatchDocumentStatusRequest(BaseModel):
+    """Batch lookup request for workspace document processing statuses."""
+
+    document_ids: List[str] = Field(..., min_length=1, max_length=100)
+
+
+class BatchDocumentStatusResponse(BaseModel):
+    """Batch lookup response mapping requested workspace document statuses."""
+
+    statuses: List[DocumentStatusOut] = Field(default_factory=list)
 
 
 class DocumentSuggestionsRequest(BaseModel):

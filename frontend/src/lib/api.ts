@@ -121,6 +121,42 @@ function linkAbortSignals(
   };
 }
 
+async function refreshAccessSession(): Promise<boolean> {
+  if (!refreshTokensRequest) {
+    refreshTokensRequest = (async () => {
+      const { refreshToken } = getStoredTokens();
+      const requestRefresh = (token: string | null) =>
+        fetch(`${API_BASE}/auth/refresh`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify(token ? { refresh_token: token } : {}),
+        });
+      let refreshRes: Response;
+      try {
+        refreshRes = await requestRefresh(refreshToken);
+        const latestRefreshToken = getStoredTokens().refreshToken;
+        if (refreshRes.status === 401 && latestRefreshToken && latestRefreshToken !== refreshToken) {
+          refreshRes = await requestRefresh(latestRefreshToken);
+        }
+      } catch (error) {
+        throw normalizeConnectionError(error);
+      }
+      if (refreshRes.ok) {
+        const data = await refreshRes.json();
+        setStoredTokens(data.access_token, data.refresh_token);
+        return true;
+      }
+      if (refreshRes.status === 400 || refreshRes.status === 401) clearStoredTokens();
+      else throw new ApiError("Session refresh is temporarily unavailable.", refreshRes.status);
+      return false;
+    })().finally(() => {
+      refreshTokensRequest = null;
+    });
+  }
+  return refreshTokensRequest;
+}
+
 async function apiFetch(
   path: string,
   init: RequestInit = {},
@@ -157,36 +193,7 @@ async function apiFetch(
 
   const mayRefreshSession = !path.startsWith("/auth/") || path === "/auth/me";
   if (res.status === 401 && retry && mayRefreshSession) {
-    if (!refreshTokensRequest) {
-      refreshTokensRequest = (async () => {
-        const { refreshToken } = getStoredTokens();
-        const requestRefresh = (token: string | null) => fetch(`${API_BASE}/auth/refresh`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          credentials: "include",
-          body: JSON.stringify(token ? { refresh_token: token } : {}),
-        });
-        let refreshRes: Response;
-        try {
-          refreshRes = await requestRefresh(refreshToken);
-          const latestRefreshToken = getStoredTokens().refreshToken;
-          if (refreshRes.status === 401 && latestRefreshToken && latestRefreshToken !== refreshToken) {
-            refreshRes = await requestRefresh(latestRefreshToken);
-          }
-        } catch (error) {
-          throw normalizeConnectionError(error);
-        }
-        if (refreshRes.ok) {
-          const data = await refreshRes.json();
-          setStoredTokens(data.access_token, data.refresh_token);
-          return true;
-        }
-        if (refreshRes.status === 400 || refreshRes.status === 401) clearStoredTokens();
-        else throw new ApiError("Session refresh is temporarily unavailable.", refreshRes.status);
-        return false;
-      })().finally(() => { refreshTokensRequest = null; });
-    }
-    if (await refreshTokensRequest) return apiFetch(path, init, false, timeoutMs);
+    if (await refreshAccessSession()) return apiFetch(path, init, false, timeoutMs);
   }
   return res;
 }
@@ -379,12 +386,18 @@ export async function listDocuments(workspaceId?: string): Promise<ManagedDocume
     fileType: r.file_type,
     fileSizeBytes: r.file_size_bytes || 0,
     source: r.source === "google_drive" ? "google_drive" : "local",
-    totalChunks: r.chunk_count || 0,
+    totalChunks: r.total_chunks || r.chunk_count || 0,
+    processedChunks: r.processed_chunks ?? 0,
     selected: r.status === "completed",
     strategy: r.chunking_strategy,
     status: r.status,
-    progressPct: r.progress_pct ?? 100,
+    currentStage: r.current_stage ?? null,
+    progressPct: r.progress_pct ?? (r.status === "completed" ? 100 : 0),
+    retryCount: r.retry_count ?? 0,
+    jobId: r.job_id ?? null,
     errorDetails: r.error_details,
+    startedAt: r.started_at ?? null,
+    completedAt: r.completed_at ?? null,
     createdAt: r.created_at,
   }));
 }
@@ -411,22 +424,202 @@ export async function getDocumentLimits(): Promise<DocumentUploadLimits> {
   };
 }
 
-export async function uploadDocument(
-  file: File,
-  strategy: ChunkingStrategy = "recursive",
-  workspaceId?: string,
-  chunkSize = 500,
-  asyncProcess = true
-): Promise<{
+export interface UploadProgressEvent {
+  loadedBytes: number;
+  totalBytes: number;
+  percentage: number;
+}
+
+export interface DocumentUploadResponsePayload {
   document_id: string;
   filename: string;
   total_chunks: number;
   duration_ms: number;
   status: string;
-}> {
-  const formData = new FormData();
-  formData.append("file", file);
+  job_id?: string | null;
+  message?: string | null;
+}
 
+export interface DocumentUploadOptions {
+  onProgress?: (progress: UploadProgressEvent) => void;
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+  stallTimeoutMs?: number;
+  responseTimeoutMs?: number;
+}
+
+async function xhrMultipartUpload<T>(
+  path: string,
+  buildFormData: () => FormData,
+  fallbackErrorMsg: string,
+  options: DocumentUploadOptions & { includeAuth?: boolean; retryOn401?: boolean } = {}
+): Promise<T> {
+  const {
+    onProgress,
+    idempotencyKey,
+    signal,
+    stallTimeoutMs = 60000,
+    responseTimeoutMs = 120000,
+    includeAuth = true,
+    retryOn401 = true,
+  } = options;
+
+  const executeAttempt = (allowRetry: boolean): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      if (signal?.aborted) {
+        const abortErr = new Error("Upload cancelled.");
+        abortErr.name = "AbortError";
+        reject(abortErr);
+        return;
+      }
+
+      const xhr = new XMLHttpRequest();
+      let settled = false;
+      let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearTimers = () => {
+        if (inactivityTimer !== null) {
+          clearTimeout(inactivityTimer);
+          inactivityTimer = null;
+        }
+        if (signal) {
+          signal.removeEventListener("abort", handleAbort);
+        }
+      };
+
+      const resetTimer = (ms: number, message: string) => {
+        if (inactivityTimer !== null) clearTimeout(inactivityTimer);
+        inactivityTimer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try {
+            xhr.abort();
+          } catch {
+            // ignore
+          }
+          clearTimers();
+          reject(new Error(message));
+        }, ms);
+      };
+
+      const handleAbort = () => {
+        if (settled) return;
+        settled = true;
+        try {
+          xhr.abort();
+        } catch {
+          // ignore
+        }
+        clearTimers();
+        const abortErr = new Error("Upload cancelled.");
+        abortErr.name = "AbortError";
+        reject(abortErr);
+      };
+
+      if (signal) {
+        signal.addEventListener("abort", handleAbort, { once: true });
+      }
+
+      xhr.open("POST", `${API_BASE}${path}`, true);
+      xhr.withCredentials = includeAuth;
+      xhr.timeout = 0; // Do not cap active large-file transfers by total elapsed wall-clock time
+
+      if (includeAuth) {
+        const { accessToken } = getStoredTokens();
+        if (accessToken) {
+          xhr.setRequestHeader("Authorization", `Bearer ${accessToken}`);
+        }
+      }
+      if (idempotencyKey) {
+        xhr.setRequestHeader("Idempotency-Key", idempotencyKey);
+      }
+
+      resetTimer(stallTimeoutMs, "Upload stalled without network progress for 60s.");
+
+      xhr.upload.onprogress = (evt: ProgressEvent<EventTarget>) => {
+        if (settled) return;
+        resetTimer(stallTimeoutMs, "Upload stalled without network progress for 60s.");
+        const totalBytes = evt.lengthComputable && evt.total > 0 ? evt.total : 0;
+        const loadedBytes = Math.max(0, evt.loaded || 0);
+        const percentage =
+          totalBytes > 0
+            ? Math.max(0, Math.min(100, Math.round((loadedBytes / totalBytes) * 100)))
+            : 0;
+        onProgress?.({ loadedBytes, totalBytes, percentage });
+      };
+
+      xhr.upload.onload = () => {
+        if (settled) return;
+        // Bytes finished transferring; wait generously for server to stream-validate & enqueue job
+        resetTimer(responseTimeoutMs, "Server took too long to queue uploaded document.");
+      };
+
+      xhr.onerror = () => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        reject(new Error("Network connection failed while uploading file. Please retry."));
+      };
+
+      xhr.onabort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        const abortErr = new Error("Upload cancelled.");
+        abortErr.name = "AbortError";
+        reject(abortErr);
+      };
+
+      xhr.onload = async () => {
+        if (settled) return;
+        clearTimers();
+
+        if (xhr.status === 401 && allowRetry && includeAuth) {
+          try {
+            const refreshed = await refreshAccessSession();
+            if (refreshed) {
+              settled = true;
+              resolve(await executeAttempt(false));
+              return;
+            }
+          } catch (refreshErr) {
+            settled = true;
+            reject(refreshErr);
+            return;
+          }
+        }
+
+        settled = true;
+        let parsed: any = {};
+        try {
+          parsed = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+        } catch {
+          parsed = {};
+        }
+
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(parsed as T);
+          return;
+        }
+        const detail =
+          typeof parsed.detail === "string" ? parsed.detail : parsed.message;
+        reject(new ApiError(detail || fallbackErrorMsg, xhr.status));
+      };
+
+      xhr.send(buildFormData());
+    });
+
+  return executeAttempt(retryOn401);
+}
+
+export async function uploadDocumentWithProgress(
+  file: File,
+  strategy: ChunkingStrategy = "recursive",
+  workspaceId?: string,
+  chunkSize = 500,
+  asyncProcess = true,
+  options: DocumentUploadOptions = {}
+): Promise<DocumentUploadResponsePayload> {
   const params = new URLSearchParams({
     strategy,
     chunk_size: String(chunkSize),
@@ -434,24 +627,92 @@ export async function uploadDocument(
   });
   if (workspaceId) params.set("workspace_id", workspaceId);
 
-  const res = await apiFetch(`/documents/upload?${params.toString()}`, {
-    method: "POST",
-    body: formData,
-  });
-  return parseJsonOrThrow(res, "Document upload failed");
+  return xhrMultipartUpload<DocumentUploadResponsePayload>(
+    `/documents/upload?${params.toString()}`,
+    () => {
+      const formData = new FormData();
+      formData.append("file", file);
+      return formData;
+    },
+    "Document upload failed",
+    {
+      ...options,
+      onProgress: options.onProgress
+        ? (p) =>
+            options.onProgress?.({
+              loadedBytes: p.loadedBytes,
+              totalBytes: p.totalBytes > 0 ? p.totalBytes : file.size,
+              percentage:
+                p.totalBytes > 0
+                  ? p.percentage
+                  : file.size > 0
+                  ? Math.max(0, Math.min(100, Math.round((p.loadedBytes / file.size) * 100)))
+                  : 0,
+            })
+        : undefined,
+      includeAuth: true,
+      retryOn401: true,
+    }
+  );
 }
 
-export async function getDocumentStatus(documentId: string): Promise<{
+export async function uploadDocument(
+  file: File,
+  strategy: ChunkingStrategy = "recursive",
+  workspaceId?: string,
+  chunkSize = 500,
+  asyncProcess = true
+): Promise<DocumentUploadResponsePayload> {
+  return uploadDocumentWithProgress(file, strategy, workspaceId, chunkSize, asyncProcess);
+}
+
+export interface DocumentStatusResponse {
   document_id: string;
+  job_id?: string | null;
   filename: string;
   status: ManagedDocument["status"];
+  current_stage?: string | null;
   progress_pct: number;
+  progress_percentage?: number;
   chunk_count: number;
+  total_chunks?: number;
+  processed_chunks?: number;
+  retry_count?: number;
   chunking_strategy?: ChunkingStrategy;
   error_details?: string | null;
-}> {
+  error_message?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export async function getDocumentStatus(documentId: string): Promise<DocumentStatusResponse> {
   const res = await apiFetch(`/documents/${encodeURIComponent(documentId)}/status`);
   return parseJsonOrThrow(res, "Failed to fetch document status");
+}
+
+export async function getDocumentsStatusBatch(
+  documentIds: string[]
+): Promise<DocumentStatusResponse[]> {
+  if (documentIds.length === 0) return [];
+  const res = await apiFetch("/documents/status/batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ document_ids: documentIds.slice(0, 100) }),
+  });
+  const parsed = await parseJsonOrThrow<{ statuses: DocumentStatusResponse[] }>(
+    res,
+    "Failed to fetch document statuses"
+  );
+  return parsed.statuses || [];
+}
+
+export async function cancelDocumentProcessing(
+  documentId: string
+): Promise<DocumentStatusResponse> {
+  const res = await apiFetch(`/documents/${encodeURIComponent(documentId)}/cancel`, {
+    method: "POST",
+  });
+  return parseJsonOrThrow(res, "Failed to cancel document processing");
 }
 
 export async function rechunkDocument(
@@ -1482,6 +1743,41 @@ export async function deleteUserAccount(): Promise<{ status: string; deleted_use
 
 // ---------- Ephemeral Guest Mode API (Zero Database/Storage Persistence) ----------
 
+export async function guestUploadDocumentWithProgress(
+  file: File,
+  guestSessionId: string,
+  strategy: ChunkingStrategy = "recursive",
+  options: DocumentUploadOptions = {}
+): Promise<{
+  document_id: string;
+  filename: string;
+  file_type: string;
+  file_size_bytes: number;
+  total_chunks: number;
+  ttl_minutes: number;
+  status: string;
+}> {
+  const params = new URLSearchParams({
+    guest_session_id: guestSessionId,
+    strategy,
+  });
+  return xhrMultipartUpload(
+    `/guest/documents/upload?${params.toString()}`,
+    () => {
+      const formData = new FormData();
+      formData.append("file", file);
+      return formData;
+    },
+    "Temporary guest upload failed",
+    {
+      ...options,
+      includeAuth: false,
+      retryOn401: false,
+      responseTimeoutMs: 180000,
+    }
+  );
+}
+
 export async function guestUploadDocument(
   file: File,
   guestSessionId: string,
@@ -1495,17 +1791,7 @@ export async function guestUploadDocument(
   ttl_minutes: number;
   status: string;
 }> {
-  const formData = new FormData();
-  formData.append("file", file);
-  const params = new URLSearchParams({
-    guest_session_id: guestSessionId,
-    strategy,
-  });
-  const res = await fetch(`${API_BASE}/guest/documents/upload?${params.toString()}`, {
-    method: "POST",
-    body: formData,
-  });
-  return parseJsonOrThrow(res, "Temporary guest upload failed");
+  return guestUploadDocumentWithProgress(file, guestSessionId, strategy);
 }
 
 export async function guestDeleteDocument(documentId: string, guestSessionId: string): Promise<void> {

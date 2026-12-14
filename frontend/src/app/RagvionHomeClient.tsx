@@ -57,9 +57,17 @@ import {
   SuggestionMode,
   ThemeMode,
   TraceRecord,
+  UploadTransferItem,
   UserAccountState,
   WorkspaceItem,
 } from "@/lib/types";
+import {
+  applyUploadTransferProgress,
+  createUploadTransferItem,
+  formatDocumentTypeLabel,
+  isDocumentActivelyProcessing,
+  mergeDocumentStatusUpdate,
+} from "@/lib/uploadProgress";
 import {
   authChangePassword,
   authLogout,
@@ -81,6 +89,7 @@ import {
   fetchDocumentSuggestions,
   fetchEvaluationHistoryStats,
   cancelEvaluationRun,
+  cancelDocumentProcessing,
   pauseEvaluationRun,
   fetchGuestDocumentSuggestions,
   fetchGuestEvalDataset,
@@ -88,14 +97,14 @@ import {
   fetchRecentTraces,
   getConversationMessages,
   editConversationMessage,
-  getDocumentStatus,
+  getDocumentsStatusBatch,
   getDriveOAuthUrl,
   getDrivePickerConfig,
   getDriveStatus,
   guestClearSession,
   guestDeleteDocument,
   guestStreamChatCompletion,
-  guestUploadDocument,
+  guestUploadDocumentWithProgress,
   importGoogleDriveFile,
   listConversations,
   listDocuments,
@@ -118,7 +127,7 @@ import {
   syncGoogleDrive,
   testDriveConnection,
   updateDriveFolder,
-  uploadDocument,
+  uploadDocumentWithProgress,
   uploadUserAvatar,
   ApiError,
 } from "@/lib/api";
@@ -334,6 +343,12 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [importingId, setImportingId] = useState<string | null>(null);
   const [guestUploading, setGuestUploading] = useState(false);
   const [authUploading, setAuthUploading] = useState(false);
+  const [uploadTransfers, setUploadTransfers] = useState<UploadTransferItem[]>([]);
+  const [trackedProcessingDocIds, setTrackedProcessingDocIds] = useState<string[]>([]);
+  const [dismissedProcessingIds, setDismissedProcessingIds] = useState<string[]>([]);
+  const uploadAbortMapRef = useRef<Map<string, AbortController>>(new Map());
+  const uploadRetryFileMapRef = useRef<Map<string, File>>(new Map());
+  const pollErrorCountRef = useRef(0);
   const guestFileInputRef = useRef<HTMLInputElement>(null);
 
   // Hybrid Context-Aware Suggestion State (Empty -> Processing -> Ready -> Error)
@@ -1224,48 +1239,74 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }
   };
 
-  // Poll processing documents for authenticated workspace users
+  // Batch-poll processing documents with adaptive backoff; stops automatically on terminal states
+  const activePollingDocKey = useMemo(
+    () =>
+      documents
+        .filter((d) => isDocumentActivelyProcessing(d.status))
+        .map((d) => d.id)
+        .sort()
+        .join(","),
+    [documents]
+  );
+
   useEffect(() => {
-    if (!isAuthenticated) return;
-    const activeIds = documents
-      .filter((d) => !["completed", "failed", "deleted"].includes(d.status))
-      .map((d) => d.id);
+    if (!isAuthenticated || !activePollingDocKey) {
+      pollErrorCountRef.current = 0;
+      return;
+    }
+    const activeIds = activePollingDocKey.split(",").filter(Boolean);
     if (activeIds.length === 0) return;
 
-    const timer = setInterval(async () => {
-      for (const docId of activeIds) {
-        try {
-          const st = await getDocumentStatus(docId);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const runPoll = async () => {
+      if (cancelled) return;
+      const pollWs = activeWorkspaceIdRef.current;
+      try {
+        const statuses = await getDocumentsStatusBatch(activeIds);
+        if (cancelled || pollWs !== activeWorkspaceIdRef.current) return;
+        pollErrorCountRef.current = 0;
+
+        if (statuses.length > 0) {
+          const byId = new Map(statuses.map((s) => [s.document_id, s]));
           setDocuments((prev) => {
-            const next = prev.map((d) =>
-              d.id === docId
-                ? {
-                    ...d,
-                    status: st.status,
-                    progressPct: st.progress_pct,
-                    totalChunks: st.chunk_count,
-                    strategy: st.chunking_strategy || d.strategy,
-                    errorDetails: st.error_details,
-                    selected: st.status === "completed" ? true : d.selected,
-                  }
-                : d
-            );
-            if (st.status === "completed" && authUserIdRef.current && activeWorkspaceIdRef.current) {
-              persistDocumentSelection(next, authUserIdRef.current, activeWorkspaceIdRef.current);
-              clearCachedDocumentSuggestionsForScope(
-                `auth:${authUserIdRef.current}:${activeWorkspaceIdRef.current}`
-              );
+            let completedNow = false;
+            const next = prev.map((d) => {
+              const st = byId.get(d.id);
+              if (!st) return d;
+              if (d.status !== "completed" && st.status === "completed") {
+                completedNow = true;
+              }
+              return mergeDocumentStatusUpdate(d, st);
+            });
+            if (completedNow && authUserIdRef.current && pollWs) {
+              persistDocumentSelection(next, authUserIdRef.current, pollWs);
+              clearCachedDocumentSuggestionsForScope(`auth:${authUserIdRef.current}:${pollWs}`);
             }
             return next;
           });
-        } catch {
-          // Ignore transient poll errors
         }
+      } catch {
+        pollErrorCountRef.current = Math.min(4, pollErrorCountRef.current + 1);
       }
-    }, 1500);
 
-    return () => clearInterval(timer);
-  }, [documents, isAuthenticated]);
+      if (!cancelled) {
+        const nextDelayMs = Math.min(
+          5000,
+          1000 * Math.pow(1.5, pollErrorCountRef.current)
+        );
+        timer = setTimeout(() => void runPoll(), nextDelayMs);
+      }
+    };
+
+    timer = setTimeout(() => void runPoll(), 750);
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [activePollingDocKey, isAuthenticated]);
 
   const refreshDriveFiles = useCallback(
     async (opts?: { folderId?: string; q?: string; append?: boolean; pageToken?: string }) => {
@@ -1557,7 +1598,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       setGuestUploading(true);
       try {
         for (const file of fileList) {
-          const uploaded = await guestUploadDocument(file, gid, chunkStrat);
+          const uploaded = await guestUploadDocumentWithProgress(file, gid, chunkStrat);
           clearCachedDocumentSuggestionsForScope(`guest:${gid}`);
           setDocuments((prev) => [
             {
@@ -1568,9 +1609,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               fileSizeBytes: uploaded.file_size_bytes,
               source: "local",
               totalChunks: uploaded.total_chunks,
+              processedChunks: uploaded.total_chunks,
               selected: true,
               strategy: chunkStrat,
               status: "completed",
+              currentStage: "ready",
               progressPct: 100,
             },
             ...prev,
@@ -1588,28 +1631,166 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
 
     let firstError: Error | null = null;
     const uploadWorkspaceId = activeWorkspaceIdRef.current;
+    const filesArray = Array.from(fileList);
     setAuthUploading(true);
-    try {
-      for (const file of fileList) {
-        try {
-          await uploadDocument(
-            file,
-            chunkStrat,
-            uploadWorkspaceId || undefined,
-            account?.preferences.default_chunk_size || 500,
-            true
+
+    const runSingleTransfer = async (
+      file: File,
+      localId: string,
+      idempotencyKey: string,
+      strategyToUse: ChunkingStrategy
+    ) => {
+      const controller = new AbortController();
+      uploadAbortMapRef.current.set(localId, controller);
+      uploadRetryFileMapRef.current.set(localId, file);
+
+      try {
+        const res = await uploadDocumentWithProgress(
+          file,
+          strategyToUse,
+          uploadWorkspaceId || undefined,
+          account?.preferences.default_chunk_size || 500,
+          true,
+          {
+            idempotencyKey,
+            signal: controller.signal,
+            onProgress: (evt) => {
+              setUploadTransfers((prev) =>
+                prev.map((item) =>
+                  item.localId === localId
+                    ? applyUploadTransferProgress(item, evt.loadedBytes, evt.totalBytes)
+                    : item
+                )
+              );
+            },
+          }
+        );
+
+        uploadAbortMapRef.current.delete(localId);
+        uploadRetryFileMapRef.current.delete(localId);
+        setUploadTransfers((prev) => prev.filter((item) => item.localId !== localId));
+
+        setTrackedProcessingDocIds((prev) =>
+          prev.includes(res.document_id) ? prev : [res.document_id, ...prev]
+        );
+        setDismissedProcessingIds((prev) => prev.filter((id) => id !== res.document_id));
+
+        const queuedDoc: ManagedDocument = {
+          id: res.document_id,
+          workspaceId: uploadWorkspaceId,
+          filename: res.filename || file.name,
+          fileType: formatDocumentTypeLabel(file.name).toLowerCase(),
+          fileSizeBytes: file.size,
+          source: "local",
+          totalChunks: res.total_chunks || 0,
+          processedChunks: 0,
+          selected: res.status === "completed",
+          strategy: strategyToUse,
+          status: (res.status as ManagedDocument["status"]) || "queued",
+          currentStage: res.status === "completed" ? "ready" : "uploaded",
+          progressPct: res.status === "completed" ? 100 : 5,
+          jobId: res.job_id ?? null,
+          createdAt: new Date().toISOString(),
+        };
+
+        setDocuments((prev) => {
+          const exists = prev.some((d) => d.id === queuedDoc.id);
+          return exists
+            ? prev.map((d) => (d.id === queuedDoc.id ? { ...d, ...queuedDoc } : d))
+            : [queuedDoc, ...prev];
+        });
+      } catch (err: any) {
+        uploadAbortMapRef.current.delete(localId);
+        if (err?.name === "AbortError") {
+          uploadRetryFileMapRef.current.delete(localId);
+          setUploadTransfers((prev) =>
+            prev.map((item) =>
+              item.localId === localId ? { ...item, phase: "cancelled" } : item
+            )
           );
-        } catch (err: any) {
-          const msg = err.message || `Upload failed for ${file.name}`;
-          setGlobalError(msg);
-          if (!firstError) firstError = err instanceof Error ? err : new Error(msg);
+          return;
         }
+        const msg = err?.message || `Upload failed for ${file.name}`;
+        setUploadTransfers((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? { ...item, phase: "upload_failed", errorMessage: msg }
+              : item
+          )
+        );
+        setGlobalError(msg);
+        if (!firstError) firstError = err instanceof Error ? err : new Error(msg);
       }
+    };
+
+    try {
+      const prepared = filesArray.map((file) => {
+        const rand =
+          typeof crypto !== "undefined" && crypto.randomUUID
+            ? crypto.randomUUID()
+            : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+        const localId = `upload_${rand}`;
+        const idempotencyKey = `up_${rand}`;
+        const item = createUploadTransferItem({
+          localId,
+          workspaceId: uploadWorkspaceId,
+          filename: file.name,
+          fileSizeBytes: file.size,
+          strategy: chunkStrat,
+          idempotencyKey,
+        });
+        return { file, localId, idempotencyKey, item };
+      });
+
+      setUploadTransfers((prev) => [...prepared.map((p) => p.item), ...prev]);
+
+      // Upload up to 2 files concurrently so multi-PDF drops stay fast without saturating bandwidth
+      const concurrency = 2;
+      let cursor = 0;
+      const runWorker = async () => {
+        while (cursor < prepared.length) {
+          const entry = prepared[cursor++];
+          await runSingleTransfer(entry.file, entry.localId, entry.idempotencyKey, chunkStrat);
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, prepared.length) }, () => runWorker())
+      );
+
       if (authUserIdRef.current && uploadWorkspaceId) {
         clearCachedDocumentSuggestionsForScope(`auth:${authUserIdRef.current}:${uploadWorkspaceId}`);
       }
-      if (uploadWorkspaceId) {
-        setLoadedDocuments(await listDocuments(uploadWorkspaceId), uploadWorkspaceId);
+      if (uploadWorkspaceId && activeWorkspaceIdRef.current === uploadWorkspaceId) {
+        const latestDocs = await listDocuments(uploadWorkspaceId);
+        if (activeWorkspaceIdRef.current === uploadWorkspaceId) {
+          setDocuments((prev) => {
+            const prevSelected = new Map(prev.map((d) => [d.id, d.selected]));
+            const prevMap = new Map(prev.map((d) => [d.id, d]));
+            const merged = latestDocs.map((d) => {
+              const local = prevMap.get(d.id);
+              const keepMoreRecentPct =
+                local &&
+                isDocumentActivelyProcessing(d.status) &&
+                isDocumentActivelyProcessing(local.status) &&
+                local.progressPct > d.progressPct
+                  ? {
+                      progressPct: local.progressPct,
+                      currentStage: local.currentStage,
+                      processedChunks: local.processedChunks,
+                      totalChunks: local.totalChunks,
+                    }
+                  : {};
+              return {
+                ...d,
+                ...keepMoreRecentPct,
+                selected: prevSelected.get(d.id) ?? d.selected,
+              };
+            });
+            return authUserIdRef.current
+              ? restoreDocumentSelection(merged, authUserIdRef.current, uploadWorkspaceId)
+              : merged;
+          });
+        }
       }
     } finally {
       setAuthUploading(false);
@@ -1619,6 +1800,99 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }
   };
   handleUploadFilesRef.current = (fl: FileList) => handleUploadFiles(fl);
+
+  const handleCancelUploadTransfer = useCallback((localId: string) => {
+    const controller = uploadAbortMapRef.current.get(localId);
+    if (controller) {
+      controller.abort();
+    } else {
+      setUploadTransfers((prev) => prev.filter((item) => item.localId !== localId));
+    }
+  }, []);
+
+  const handleDismissUploadTransfer = useCallback((localId: string) => {
+    uploadAbortMapRef.current.delete(localId);
+    uploadRetryFileMapRef.current.delete(localId);
+    setUploadTransfers((prev) => prev.filter((item) => item.localId !== localId));
+  }, []);
+
+  const handleRetryUploadTransfer = useCallback(
+    async (localId: string) => {
+      const file = uploadRetryFileMapRef.current.get(localId);
+      const item = uploadTransfers.find((u) => u.localId === localId);
+      if (!file || !item) return;
+      setUploadTransfers((prev) =>
+        prev.map((u) =>
+          u.localId === localId
+            ? { ...u, phase: "uploading", loadedBytes: 0, uploadPercentage: 0, errorMessage: null }
+            : u
+        )
+      );
+      const controller = new AbortController();
+      uploadAbortMapRef.current.set(localId, controller);
+      try {
+        const res = await uploadDocumentWithProgress(
+          file,
+          item.strategy,
+          item.workspaceId || undefined,
+          account?.preferences.default_chunk_size || 500,
+          true,
+          {
+            idempotencyKey: item.idempotencyKey,
+            signal: controller.signal,
+            onProgress: (evt) => {
+              setUploadTransfers((prev) =>
+                prev.map((u) =>
+                  u.localId === localId
+                    ? applyUploadTransferProgress(u, evt.loadedBytes, evt.totalBytes)
+                    : u
+                )
+              );
+            },
+          }
+        );
+        uploadAbortMapRef.current.delete(localId);
+        uploadRetryFileMapRef.current.delete(localId);
+        setUploadTransfers((prev) => prev.filter((u) => u.localId !== localId));
+        setTrackedProcessingDocIds((prev) =>
+          prev.includes(res.document_id) ? prev : [res.document_id, ...prev]
+        );
+        if (item.workspaceId && activeWorkspaceIdRef.current === item.workspaceId) {
+          const refreshed = await listDocuments(item.workspaceId);
+          if (activeWorkspaceIdRef.current === item.workspaceId) {
+            const uid = authUserIdRef.current;
+            setDocuments(uid ? restoreDocumentSelection(refreshed, uid, item.workspaceId) : refreshed);
+          }
+        }
+      } catch (err: any) {
+        uploadAbortMapRef.current.delete(localId);
+        if (err?.name === "AbortError") return;
+        const msg = err?.message || `Retry failed for ${file.name}`;
+        setUploadTransfers((prev) =>
+          prev.map((u) =>
+            u.localId === localId ? { ...u, phase: "upload_failed", errorMessage: msg } : u
+          )
+        );
+      }
+    },
+    [account?.preferences.default_chunk_size, uploadTransfers]
+  );
+
+  const handleCancelDocumentProcessing = useCallback(async (docId: string) => {
+    try {
+      const st = await cancelDocumentProcessing(docId);
+      setDocuments((prev) =>
+        prev.map((d) => (d.id === docId ? mergeDocumentStatusUpdate(d, st) : d))
+      );
+    } catch (err: any) {
+      setGlobalError(err?.message || "Failed to cancel document processing");
+    }
+  }, []);
+
+  const handleDismissProcessedCard = useCallback((docId: string) => {
+    setDismissedProcessingIds((prev) => (prev.includes(docId) ? prev : [...prev, docId]));
+    setTrackedProcessingDocIds((prev) => prev.filter((id) => id !== docId));
+  }, []);
 
   const handleDeleteDocument = async (docId: string) => {
     if (isGuest) {
@@ -2985,6 +3259,14 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 documents={documents}
                 onToggleDocument={toggleDocumentSelection}
                 onUploadFiles={(files, strat) => handleUploadFiles(files, strat, true)}
+                onCancelDocumentProcessing={handleCancelDocumentProcessing}
+                activeUploads={uploadTransfers}
+                trackedProcessingDocIds={trackedProcessingDocIds}
+                dismissedProcessingIds={dismissedProcessingIds}
+                onCancelUpload={handleCancelUploadTransfer}
+                onRetryUpload={handleRetryUploadTransfer}
+                onDismissUpload={handleDismissUploadTransfer}
+                onDismissProcessedCard={handleDismissProcessedCard}
                 onRechunkDocuments={async (docIds, strat) => {
                   setGlobalError(null);
                   for (const id of docIds) {
@@ -2995,6 +3277,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                           `auth:${authUserIdRef.current}:${activeWorkspaceIdRef.current}`
                         );
                       }
+                      setTrackedProcessingDocIds((prev) =>
+                        prev.includes(id) ? prev : [id, ...prev]
+                      );
+                      setDismissedProcessingIds((prev) => prev.filter((x) => x !== id));
                       setDocuments((prev) =>
                         prev.map((d) =>
                           d.id === id
@@ -3002,8 +3288,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                                 ...d,
                                 strategy: strat,
                                 status: "queued",
-                                progressPct: 10,
+                                currentStage: "uploaded",
+                                progressPct: 5,
                                 totalChunks: 0,
+                                processedChunks: 0,
                                 errorDetails: null,
                               }
                             : d
@@ -3022,9 +3310,22 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                       `auth:${authUserIdRef.current}:${activeWorkspaceIdRef.current}`
                     );
                   }
+                  setTrackedProcessingDocIds((prev) =>
+                    prev.includes(docId) ? prev : [docId, ...prev]
+                  );
+                  setDismissedProcessingIds((prev) => prev.filter((x) => x !== docId));
                   setDocuments((prev) =>
                     prev.map((d) =>
-                      d.id === docId ? { ...d, status: "queued", progressPct: 10, errorDetails: null } : d
+                      d.id === docId
+                        ? {
+                            ...d,
+                            status: "queued",
+                            currentStage: "uploaded",
+                            progressPct: 5,
+                            processedChunks: 0,
+                            errorDetails: null,
+                          }
+                        : d
                     )
                   );
                 }}

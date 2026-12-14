@@ -439,10 +439,22 @@ async def serve() -> None:
         for _ in range(settings.EVALUATION_WORKER_COUNT)
     ]
     reaper = asyncio.create_task(_lease_reaper(stop))
-    logger.info("Evaluation workers started", extra={"worker_count": len(workers)})
+
+    from app.services.ingestion_worker import (
+        build_ingestion_worker_id,
+        ingestion_lease_reaper,
+        ingestion_worker_loop,
+        recover_stale_ingestion_jobs,
+    )
+
+    recover_stale_ingestion_jobs(startup=True)
+    ingest_worker = asyncio.create_task(ingestion_worker_loop(build_ingestion_worker_id(), stop))
+    ingest_reaper = asyncio.create_task(ingestion_lease_reaper(stop))
+
+    logger.info("Evaluation & document ingestion workers started", extra={"worker_count": len(workers)})
     await stop.wait()
-    logger.info("Evaluation worker shutdown requested; active cases will finish before exit")
-    await asyncio.gather(*workers, reaper)
+    logger.info("Worker shutdown requested; active tasks will finish before exit")
+    await asyncio.gather(*workers, reaper, ingest_worker, ingest_reaper)
     close = getattr(evaluator.metrics.llm, "aclose", None)
     if close:
         await close()

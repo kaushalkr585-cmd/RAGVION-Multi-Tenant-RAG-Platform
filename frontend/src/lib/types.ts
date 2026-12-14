@@ -81,12 +81,15 @@ export type DocumentLifecycleStatus =
   | "uploaded"
   | "validating"
   | "queued"
+  | "processing"
   | "extracting"
+  | "cleaning"
   | "chunking"
   | "embedding"
   | "indexing"
   | "completed"
   | "failed"
+  | "cancelled"
   | "deleting"
   | "deleted";
 
@@ -98,12 +101,34 @@ export interface ManagedDocument {
   fileSizeBytes: number;
   source: "local" | "google_drive";
   totalChunks: number;
+  processedChunks?: number;
   selected: boolean;
   strategy?: ChunkingStrategy;
   status: DocumentLifecycleStatus;
+  currentStage?: string | null;
   progressPct: number;
+  retryCount?: number;
+  jobId?: string | null;
   errorDetails?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
   createdAt?: string;
+}
+
+export interface UploadTransferItem {
+  localId: string;
+  workspaceId: string;
+  filename: string;
+  fileType: string;
+  fileSizeBytes: number;
+  strategy: ChunkingStrategy;
+  phase: "uploading" | "upload_failed" | "cancelled";
+  loadedBytes: number;
+  totalBytes: number;
+  uploadPercentage: number;
+  idempotencyKey: string;
+  errorMessage?: string | null;
+  dismissed?: boolean;
 }
 
 export interface CitationItem {

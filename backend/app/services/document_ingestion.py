@@ -2,11 +2,12 @@
 
 import hashlib
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import time
-from typing import Dict, Optional, Tuple, Union
-from uuid import uuid4
+from typing import Callable, Dict, List, Optional, Tuple, Union
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from fastapi import UploadFile
 from sqlalchemy.orm import Session
@@ -16,12 +17,22 @@ from app.core.config import get_settings
 from app.core.errors import FileSizeLimitError
 from app.core.logging import get_logger
 from app.db.database import SessionLocal
-from app.db.models import DocumentChunkRecord, DocumentRecord, Workspace
+from app.db.models import (
+    DocumentChunkRecord,
+    DocumentIngestionJobRecord,
+    DocumentRecord,
+    Workspace,
+)
 from app.embeddings.fastembed_bge import FastEmbedBGEProvider
 from app.ingestion.pipeline import IngestionPipeline
 from app.retrieval.sparse_bm25 import BM25Index
 from app.retrieval.vector_qdrant import QdrantVectorStore
-from app.schemas.document import DocumentRecordOut, IngestionResponse
+from app.schemas.document import (
+    DocumentRecordOut,
+    DocumentStatusOut,
+    IngestionResponse,
+    TextChunk,
+)
 
 logger = get_logger(__name__)
 
@@ -135,7 +146,116 @@ def delete_stored_file(storage_path: Optional[str]) -> None:
         logger.warning(f"Failed removing stored file '{storage_path}': {exc}")
 
 
-def to_document_record_out(row: DocumentRecord) -> DocumentRecordOut:
+def ensure_document_bm25_synced(
+    db: Session,
+    doc_row: DocumentRecord,
+    bm25_index: BM25Index,
+) -> None:
+    """Hydrate BM25 in the API process when a separate worker process finished indexing a document."""
+    if doc_row.status != "completed" or doc_row.is_deleted or (doc_row.chunk_count or 0) <= 0:
+        return
+    if bm25_index.has_document(doc_row.id):
+        return
+    rows = (
+        db.query(DocumentChunkRecord)
+        .filter(
+            DocumentChunkRecord.document_id == doc_row.id,
+            DocumentChunkRecord.owner_id == doc_row.owner_id,
+        )
+        .order_by(DocumentChunkRecord.chunk_index.asc())
+        .all()
+    )
+    if not rows:
+        return
+    upserts = [
+        TextChunk(
+            chunk_id=r.id,
+            document_id=r.document_id,
+            text=r.text,
+            chunk_index=r.chunk_index,
+            page_number=r.page_number,
+            char_count=r.char_count,
+            metadata={
+                **(r.metadata_json or {}),
+                "filename": (r.metadata_json or {}).get("filename") or doc_row.filename,
+                "user_id": r.owner_id,
+                "workspace_id": r.workspace_id,
+            },
+        )
+        for r in rows
+    ]
+    bm25_index.index_chunks(upserts)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def deterministic_chunk_id(document_id: str, chunk_index: int) -> str:
+    """Return a deterministic UUIDv5 string so retries upsert idempotently without duplicate vectors."""
+    return str(uuid5(NAMESPACE_URL, f"ragvion:doc:{document_id}:chunk:{chunk_index}"))
+
+
+def assign_deterministic_chunk_ids(document_id: str, chunks: List[TextChunk]) -> List[TextChunk]:
+    """Rewrite chunk_id fields deterministically for idempotent vector & SQL indexing."""
+    for chunk in chunks:
+        chunk.chunk_id = deterministic_chunk_id(document_id, chunk.chunk_index)
+    return chunks
+
+
+def _compute_stage_progress(
+    stage: str,
+    processed_chunks: int = 0,
+    total_chunks: int = 0,
+    fraction: float = 0.0,
+) -> int:
+    clamped = max(0.0, min(1.0, float(fraction)))
+    if stage == "uploaded":
+        return 5
+    if stage in ("pdf_extraction", "document_extraction"):
+        return 10 + round(14 * clamped)
+    if stage == "text_cleaning":
+        return 28
+    if stage == "chunk_generation":
+        return 35
+    if stage == "embedding_generation":
+        denom = max(1, total_chunks)
+        ratio = max(0.0, min(1.0, processed_chunks / denom))
+        return 35 + round(45 * ratio)
+    if stage == "qdrant_indexing":
+        return 80 + round(16 * clamped)
+    if stage == "ready":
+        return 100
+    return 0
+
+
+class DocumentIngestionCancelled(RuntimeError):
+    """Raised when an ingestion job was explicitly cancelled during execution."""
+
+
+def to_document_record_out(
+    row: DocumentRecord,
+    job_row: Optional[DocumentIngestionJobRecord] = None,
+) -> DocumentRecordOut:
+    total_chunks = (
+        int(job_row.total_chunks)
+        if job_row is not None and (job_row.total_chunks or 0) > 0
+        else int(getattr(row, "total_chunks", 0) or row.chunk_count or 0)
+    )
+    processed_chunks = (
+        int(job_row.processed_chunks)
+        if job_row is not None and (job_row.processed_chunks or 0) > 0
+        else int(getattr(row, "processed_chunks", 0) or 0)
+    )
+    if row.status == "completed" and total_chunks > 0:
+        processed_chunks = total_chunks
+    stage = (
+        job_row.current_stage
+        if job_row is not None and job_row.current_stage
+        else (getattr(row, "current_stage", None) or ("ready" if row.status == "completed" else "uploaded"))
+    )
+    started = (job_row.started_at if job_row else None) or getattr(row, "started_at", None)
+    completed = (job_row.completed_at if job_row else None) or getattr(row, "completed_at", None)
     return DocumentRecordOut(
         document_id=row.id,
         workspace_id=row.workspace_id,
@@ -150,12 +270,91 @@ def to_document_record_out(row: DocumentRecord) -> DocumentRecordOut:
         chunk_overlap=row.chunk_overlap,
         status=row.status,
         progress_pct=row.progress_pct,
-        chunk_count=row.chunk_count,
+        chunk_count=row.chunk_count or total_chunks,
         total_pages=row.total_pages,
         embedding_status=row.embedding_status,
+        current_stage=stage,
+        total_chunks=total_chunks,
+        processed_chunks=processed_chunks,
+        retry_count=int(
+            job_row.retry_count if job_row is not None else (getattr(row, "retry_count", 0) or 0)
+        ),
+        job_id=job_row.id if job_row is not None else None,
         error_details=row.error_details,
+        started_at=started.isoformat() if started else None,
+        completed_at=completed.isoformat() if completed else None,
         created_at=row.created_at.isoformat(),
         updated_at=row.updated_at.isoformat(),
+    )
+
+
+def build_document_status_out(
+    doc_row: DocumentRecord,
+    job_row: Optional[DocumentIngestionJobRecord] = None,
+) -> DocumentStatusOut:
+    """Build normalized single/batch polling payload from persisted document & job rows."""
+    progress = (
+        int(job_row.progress_percentage)
+        if job_row is not None
+        else int(doc_row.progress_pct or 0)
+    )
+    if doc_row.status == "completed":
+        progress = 100
+    total_chunks = max(
+        int(doc_row.chunk_count or 0),
+        int(getattr(doc_row, "total_chunks", 0) or 0),
+        int(job_row.total_chunks if job_row is not None else 0),
+    )
+    processed_chunks = max(
+        int(getattr(doc_row, "processed_chunks", 0) or 0),
+        int(job_row.processed_chunks if job_row is not None else 0),
+    )
+    if doc_row.status == "completed" and total_chunks > 0:
+        processed_chunks = total_chunks
+    stage = (
+        (job_row.current_stage if job_row is not None and job_row.current_stage else None)
+        or getattr(doc_row, "current_stage", None)
+        or (
+            "ready"
+            if doc_row.status == "completed"
+            else ("failed" if doc_row.status == "failed" else ("cancelled" if doc_row.status == "cancelled" else "uploaded"))
+        )
+    )
+    error_msg = (
+        (job_row.error_message if job_row is not None and job_row.error_message else None)
+        or doc_row.error_details
+    )
+    started = (job_row.started_at if job_row else None) or getattr(doc_row, "started_at", None)
+    completed = (job_row.completed_at if job_row else None) or getattr(doc_row, "completed_at", None)
+    created = (job_row.created_at if job_row else None) or doc_row.created_at
+    updated = max(
+        [dt for dt in (doc_row.updated_at, job_row.updated_at if job_row else None) if dt is not None]
+    )
+    return DocumentStatusOut(
+        document_id=doc_row.id,
+        job_id=job_row.id if job_row is not None else None,
+        filename=doc_row.filename,
+        status=doc_row.status,
+        current_stage=stage,
+        progress_pct=progress,
+        progress_percentage=progress,
+        chunk_count=total_chunks,
+        total_chunks=total_chunks,
+        processed_chunks=processed_chunks,
+        retry_count=int(
+            job_row.retry_count if job_row is not None else (getattr(doc_row, "retry_count", 0) or 0)
+        ),
+        file_type=doc_row.file_type,
+        file_size_bytes=doc_row.file_size_bytes,
+        total_pages=doc_row.total_pages,
+        chunking_strategy=doc_row.chunking_strategy,
+        embedding_status=doc_row.embedding_status,
+        error_details=error_msg,
+        error_message=error_msg,
+        created_at=created.isoformat() if created else None,
+        started_at=started.isoformat() if started else None,
+        completed_at=completed.isoformat() if completed else None,
+        updated_at=updated.isoformat(),
     )
 
 
@@ -175,8 +374,10 @@ def create_pending_document_record(
     storage_path: Optional[str] = None,
     file_size_bytes: Optional[int] = None,
     sha256_hash: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+    doc_id: Optional[str] = None,
 ) -> DocumentRecord:
-    doc_id = str(uuid4())
+    doc_id = doc_id or str(uuid4())
     _, ext = os.path.splitext(filename)
     file_type = ext.lstrip(".").lower() or "bin"
 
@@ -204,14 +405,68 @@ def create_pending_document_record(
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
         status="queued",
-        progress_pct=10,
+        current_stage="uploaded",
+        progress_pct=5,
         chunk_count=0,
+        total_chunks=0,
+        processed_chunks=0,
+        retry_count=0,
+        idempotency_key=idempotency_key,
         embedding_status="pending",
     )
     db.add(row)
     db.commit()
     db.refresh(row)
     return row
+
+
+def enqueue_document_ingestion_job(
+    db: Session,
+    doc_row: DocumentRecord,
+    idempotency_key: Optional[str] = None,
+    max_retries: Optional[int] = None,
+) -> DocumentIngestionJobRecord:
+    """Create or reuse the active durable ingestion job row for a document."""
+    settings = get_settings()
+    resolved_max_retries = settings.INGESTION_MAX_RETRIES if max_retries is None else int(max_retries)
+    active_job = (
+        db.query(DocumentIngestionJobRecord)
+        .filter(
+            DocumentIngestionJobRecord.document_id == doc_row.id,
+            DocumentIngestionJobRecord.status.in_(["queued", "processing"]),
+        )
+        .order_by(DocumentIngestionJobRecord.created_at.desc())
+        .first()
+    )
+    if active_job:
+        return active_job
+
+    now = _utcnow()
+    doc_row.status = "queued"
+    doc_row.current_stage = "uploaded"
+    doc_row.progress_pct = 5
+    doc_row.processed_chunks = 0
+    doc_row.error_details = None
+    doc_row.completed_at = None
+
+    job = DocumentIngestionJobRecord(
+        document_id=doc_row.id,
+        owner_id=doc_row.owner_id,
+        workspace_id=doc_row.workspace_id,
+        idempotency_key=idempotency_key or getattr(doc_row, "idempotency_key", None),
+        status="queued",
+        current_stage="uploaded",
+        progress_percentage=5,
+        total_chunks=0,
+        processed_chunks=0,
+        retry_count=0,
+        max_retries=resolved_max_retries,
+        next_retry_at=now,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job
 
 
 def purge_document_vectors_and_chunks(
@@ -248,9 +503,11 @@ def process_document_lifecycle(
     bm25_index: Optional[BM25Index] = None,
     raise_on_error: bool = False,
     file_path: Optional[str] = None,
+    job_id: Optional[str] = None,
 ) -> Tuple[Optional[IngestionResponse], Optional[str]]:
-    """Run real step-by-step document lifecycle in its own DB session without loading large files into RAM."""
+    """Run durable step-by-step document lifecycle in its own DB session with batch progress."""
     start_time = time.perf_counter()
+    settings = get_settings()
     from app.api.deps import (
         get_bm25_index,
         get_embedding_provider,
@@ -268,6 +525,115 @@ def process_document_lifecycle(
         if not doc_row or doc_row.is_deleted:
             return None, "Document record not found or deleted."
 
+        job_row: Optional[DocumentIngestionJobRecord] = None
+        if job_id:
+            job_row = (
+                db.query(DocumentIngestionJobRecord)
+                .filter(DocumentIngestionJobRecord.id == job_id)
+                .first()
+            )
+        else:
+            job_row = (
+                db.query(DocumentIngestionJobRecord)
+                .filter(
+                    DocumentIngestionJobRecord.document_id == doc_row.id,
+                    DocumentIngestionJobRecord.status.in_(["queued", "processing"]),
+                )
+                .order_by(DocumentIngestionJobRecord.created_at.desc())
+                .first()
+            )
+
+        log_job_id = (job_row.id if job_row else doc_row.id)[:8]
+
+        def _check_not_cancelled() -> None:
+            latest_doc_status = (
+                db.query(DocumentRecord.status, DocumentRecord.is_deleted)
+                .filter(DocumentRecord.id == doc_row.id)
+                .first()
+            )
+            if not latest_doc_status or latest_doc_status[1] or latest_doc_status[0] == "cancelled":
+                raise DocumentIngestionCancelled(f"Document '{doc_row.id}' was cancelled or deleted.")
+            if job_row is not None:
+                latest_job_status = (
+                    db.query(DocumentIngestionJobRecord.status)
+                    .filter(DocumentIngestionJobRecord.id == job_row.id)
+                    .scalar()
+                )
+                if latest_job_status == "cancelled":
+                    raise DocumentIngestionCancelled(f"Ingestion job '{job_row.id}' was cancelled.")
+
+        def _sync_progress(
+            stage: str,
+            *,
+            doc_status: Optional[str] = None,
+            progress_pct: Optional[int] = None,
+            total_chunks: Optional[int] = None,
+            processed_chunks: Optional[int] = None,
+            embedding_status: Optional[str] = None,
+            mark_started: bool = False,
+            mark_completed: bool = False,
+            check_cancel: bool = True,
+        ) -> None:
+            if check_cancel:
+                _check_not_cancelled()
+            now = _utcnow()
+            resolved_total = (
+                total_chunks
+                if total_chunks is not None
+                else int(getattr(doc_row, "total_chunks", 0) or 0)
+            )
+            resolved_processed = (
+                processed_chunks
+                if processed_chunks is not None
+                else int(getattr(doc_row, "processed_chunks", 0) or 0)
+            )
+            resolved_pct = (
+                int(progress_pct)
+                if progress_pct is not None
+                else _compute_stage_progress(stage, resolved_processed, resolved_total)
+            )
+
+            doc_row.current_stage = stage
+            if doc_status is not None:
+                doc_row.status = doc_status
+            doc_row.progress_pct = resolved_pct
+            if total_chunks is not None:
+                doc_row.total_chunks = total_chunks
+                doc_row.chunk_count = total_chunks
+            if processed_chunks is not None:
+                doc_row.processed_chunks = processed_chunks
+            if embedding_status is not None:
+                doc_row.embedding_status = embedding_status
+            doc_row.error_details = None
+            if mark_started and not doc_row.started_at:
+                doc_row.started_at = now
+            if mark_completed:
+                doc_row.completed_at = now
+
+            if job_row is not None:
+                job_row.current_stage = stage
+                if doc_status is not None:
+                    job_row.status = doc_status
+                job_row.progress_percentage = resolved_pct
+                if total_chunks is not None:
+                    job_row.total_chunks = total_chunks
+                if processed_chunks is not None:
+                    job_row.processed_chunks = processed_chunks
+                job_row.error_message = None
+                job_row.heartbeat_at = now
+                if job_row.status == "processing":
+                    from datetime import timedelta
+
+                    job_row.lease_expires_at = now + timedelta(
+                        seconds=settings.INGESTION_WORKER_LEASE_SECONDS
+                    )
+                if mark_started and not job_row.started_at:
+                    job_row.started_at = now
+                if mark_completed:
+                    job_row.completed_at = now
+                    job_row.lease_expires_at = None
+            db.commit()
+
         try:
             # Resolve file path on disk
             target_file_path = file_path or doc_row.storage_path
@@ -284,18 +650,20 @@ def process_document_lifecycle(
                 else:
                     raise FileNotFoundError(f"Stored document file '{target_file_path}' does not exist.")
 
-            # Stage 1: Validating
-            doc_row.status = "validating"
-            doc_row.progress_pct = 15
-            doc_row.error_details = None
-            db.commit()
-
-            job_id = doc_row.id[:8]
-            logger.info(
-                f"[ingestion job={job_id}] Validating document='{doc_row.id}' user='{doc_row.owner_id}' file='{doc_row.filename}'"
+            extract_stage = "pdf_extraction" if doc_row.file_type == "pdf" else "document_extraction"
+            _sync_progress(
+                extract_stage,
+                doc_status="processing",
+                progress_pct=10,
+                embedding_status="pending",
+                mark_started=True,
             )
 
-            # Purge any stale vectors from prior attempts
+            logger.info(
+                f"[ingestion job={log_job_id}] Extracting document='{doc_row.id}' user='{doc_row.owner_id}' file='{doc_row.filename}'"
+            )
+
+            # Purge any stale vectors/chunks from prior attempts before writing new state
             purge_document_vectors_and_chunks(
                 db=db,
                 doc_id=doc_row.id,
@@ -304,11 +672,23 @@ def process_document_lifecycle(
                 bm25_index=bm25_index,
             )
 
-            # Stage 2: Extract & Clean
-            doc_row.status = "extracting"
-            doc_row.progress_pct = 30
-            doc_row.embedding_status = "pending"
-            db.commit()
+            def _on_stage_change(stage_name: str, total_pages: Optional[int]) -> None:
+                if total_pages is not None and total_pages != doc_row.total_pages:
+                    doc_row.total_pages = total_pages
+                if stage_name == "text_cleaning":
+                    _sync_progress(
+                        "text_cleaning",
+                        doc_status="processing",
+                        progress_pct=_compute_stage_progress("text_cleaning"),
+                    )
+
+            def _on_extract_progress(page_num: int, total_pages: int) -> None:
+                if doc_row.total_pages != total_pages:
+                    doc_row.total_pages = total_pages
+                pct = _compute_stage_progress(
+                    extract_stage, fraction=page_num / max(1, total_pages)
+                )
+                _sync_progress(extract_stage, doc_status="processing", progress_pct=pct)
 
             document, page_texts = ingestion.process_file(
                 file_bytes=file_bytes if not target_file_path else None,
@@ -322,6 +702,8 @@ def process_document_lifecycle(
                 },
                 document_id=doc_row.id,
                 content_type=doc_row.mime_type,
+                on_extract_progress=_on_extract_progress,
+                on_stage_change=_on_stage_change,
             )
             doc_row.total_pages = document.metadata.total_pages
             if not document.text or not document.text.strip():
@@ -329,10 +711,12 @@ def process_document_lifecycle(
                     f"Extracted empty text from '{doc_row.filename}'. Scanned/image-only or empty documents cannot be indexed."
                 )
 
-            # Stage 3: Chunking
-            doc_row.status = "chunking"
-            doc_row.progress_pct = 50
-            db.commit()
+            # Stage 3: Chunk generation
+            _sync_progress(
+                "chunk_generation",
+                doc_status="processing",
+                progress_pct=_compute_stage_progress("chunk_generation"),
+            )
 
             chunker = get_chunker(
                 strategy=doc_row.chunking_strategy,  # type: ignore[arg-type]
@@ -344,6 +728,7 @@ def process_document_lifecycle(
             if not chunks:
                 raise ValueError(f"Zero chunks produced from '{doc_row.filename}'; aborting indexing.")
 
+            assign_deterministic_chunk_ids(doc_row.id, chunks)
             created_ts = doc_row.created_at.isoformat() if doc_row.created_at else None
             for c in chunks:
                 c.metadata["user_id"] = doc_row.owner_id
@@ -356,19 +741,51 @@ def process_document_lifecycle(
                     c.metadata["created_at"] = created_ts
                 c.metadata["sha256"] = document.metadata.sha256_hash
 
-            # Stage 4: Embedding (batched in 64 items to protect memory and connection limits)
-            doc_row.status = "embedding"
-            doc_row.progress_pct = 72
-            doc_row.embedding_status = "embedding"
-            db.commit()
+            total_chunk_count = len(chunks)
+            _sync_progress(
+                "embedding_generation",
+                doc_status="processing",
+                progress_pct=_compute_stage_progress("embedding_generation", 0, total_chunk_count),
+                total_chunks=total_chunk_count,
+                processed_chunks=0,
+                embedding_status="embedding",
+            )
 
-            batch_size = 64
+            # Stage 4: Controlled embedding batching with retries and persisted chunk progress
+            batch_size = max(1, int(settings.INGESTION_EMBED_BATCH_SIZE))
             chunk_texts = [c.text for c in chunks]
             all_vectors: list = []
             for b_idx in range(0, len(chunk_texts), batch_size):
+                _check_not_cancelled()
                 sub_texts = chunk_texts[b_idx : b_idx + batch_size]
-                sub_vecs = embedder.embed_documents(sub_texts)
+                sub_vecs = None
+                last_embed_exc: Optional[Exception] = None
+                for attempt in range(3):
+                    try:
+                        sub_vecs = embedder.embed_documents(sub_texts)
+                        break
+                    except Exception as emb_exc:
+                        last_embed_exc = emb_exc
+                        if attempt < 2:
+                            backoff = 0.4 * (2 ** attempt)
+                            logger.warning(
+                                f"[ingestion job={log_job_id}] Embedding batch retry {attempt + 1} after error: {emb_exc}"
+                            )
+                            time.sleep(backoff)
+                if sub_vecs is None:
+                    raise RuntimeError(
+                        f"Embedding generation failed at chunk offset {b_idx}: {last_embed_exc}"
+                    ) from last_embed_exc
                 all_vectors.extend(sub_vecs)
+                done_count = min(total_chunk_count, b_idx + len(sub_texts))
+                _sync_progress(
+                    "embedding_generation",
+                    doc_status="processing",
+                    progress_pct=_compute_stage_progress("embedding_generation", done_count, total_chunk_count),
+                    total_chunks=total_chunk_count,
+                    processed_chunks=done_count,
+                    embedding_status="embedding",
+                )
             vectors = all_vectors
 
             if len(vectors) != len(chunks):
@@ -376,19 +793,42 @@ def process_document_lifecycle(
                     f"Embedding vector count mismatch ({len(vectors)} != {len(chunks)}) for '{doc_row.filename}'."
                 )
 
-            # Stage 5: Indexing (Qdrant in batches of 100 + BM25 + SQL Chunk Persistence)
-            doc_row.status = "indexing"
-            doc_row.progress_pct = 90
-            db.commit()
+            # Stage 5: Qdrant + SQL + BM25 indexing
+            _sync_progress(
+                "qdrant_indexing",
+                doc_status="processing",
+                progress_pct=_compute_stage_progress("qdrant_indexing", total_chunk_count, total_chunk_count, 0.0),
+                total_chunks=total_chunk_count,
+                processed_chunks=total_chunk_count,
+            )
 
             try:
-                upsert_batch_size = 100
+                upsert_batch_size = max(1, int(settings.INGESTION_UPSERT_BATCH_SIZE))
                 for u_idx in range(0, len(chunks), upsert_batch_size):
+                    _check_not_cancelled()
                     sub_chunks = chunks[u_idx : u_idx + upsert_batch_size]
                     sub_vecs = vectors[u_idx : u_idx + upsert_batch_size]
                     vector_store.upsert_chunks(chunks=sub_chunks, vectors=sub_vecs)
+                    done_upserts = min(total_chunk_count, u_idx + len(sub_chunks))
+                    _sync_progress(
+                        "qdrant_indexing",
+                        doc_status="processing",
+                        progress_pct=_compute_stage_progress(
+                            "qdrant_indexing",
+                            total_chunk_count,
+                            total_chunk_count,
+                            done_upserts / max(1, total_chunk_count),
+                        ),
+                        total_chunks=total_chunk_count,
+                        processed_chunks=total_chunk_count,
+                    )
 
                 bm25_index.index_chunks(chunks=chunks)
+                # Ensure zero duplicate primary keys on SQL chunk persistence
+                db.query(DocumentChunkRecord).filter(
+                    DocumentChunkRecord.document_id == doc_row.id,
+                    DocumentChunkRecord.owner_id == doc_row.owner_id,
+                ).delete()
                 for chunk in chunks:
                     db.add(
                         DocumentChunkRecord(
@@ -404,9 +844,12 @@ def process_document_lifecycle(
                         )
                     )
                 db.flush()
+            except DocumentIngestionCancelled:
+                db.rollback()
+                raise
             except Exception as index_exc:
                 logger.error(
-                    f"[ingestion job={job_id}] Indexing failed partway; cleaning up partial vectors/chunks: {index_exc}"
+                    f"[ingestion job={log_job_id}] Indexing failed partway; cleaning up partial vectors/chunks: {index_exc}"
                 )
                 db.rollback()
                 try:
@@ -418,19 +861,23 @@ def process_document_lifecycle(
                         bm25_index=bm25_index,
                     )
                 except Exception as cleanup_exc:
-                    logger.warning(f"[ingestion job={job_id}] Partial cleanup warning: {cleanup_exc}")
+                    logger.warning(f"[ingestion job={log_job_id}] Partial cleanup warning: {cleanup_exc}")
                 raise
 
-            doc_row.status = "completed"
-            doc_row.progress_pct = 100
-            doc_row.chunk_count = len(chunks)
-            doc_row.embedding_status = "completed"
-            doc_row.error_details = None
-            db.commit()
+            _check_not_cancelled()
+            _sync_progress(
+                "ready",
+                doc_status="completed",
+                progress_pct=100,
+                total_chunks=total_chunk_count,
+                processed_chunks=total_chunk_count,
+                embedding_status="completed",
+                mark_completed=True,
+            )
             from app.services.document_suggestions import invalidate_suggestion_cache_for_scope
             invalidate_suggestion_cache_for_scope(f"auth:{doc_row.owner_id}:{doc_row.workspace_id}")
             logger.info(
-                f"[ingestion job={job_id}] Completed document='{doc_row.id}' chunks={len(chunks)} source={doc_row.source}"
+                f"[ingestion job={log_job_id}] Completed document='{doc_row.id}' chunks={len(chunks)} source={doc_row.source}"
             )
 
             duration_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
@@ -444,14 +891,49 @@ def process_document_lifecycle(
                 total_characters=len(document.text),
                 duration_ms=duration_ms,
                 status="completed",
+                job_id=job_row.id if job_row else None,
             )
             return resp, None
 
+        except DocumentIngestionCancelled as cancel_exc:
+            logger.info(f"[ingestion job={log_job_id}] Cancelled document='{doc_row.id}': {cancel_exc}")
+            try:
+                purge_document_vectors_and_chunks(
+                    db=db,
+                    doc_id=doc_row.id,
+                    owner_id=doc_row.owner_id,
+                    vector_store=vector_store,
+                    bm25_index=bm25_index,
+                )
+            except Exception:
+                pass
+            doc_row.status = "cancelled"
+            doc_row.current_stage = "cancelled"
+            doc_row.embedding_status = "cancelled"
+            doc_row.error_details = "Ingestion cancelled by user."
+            doc_row.completed_at = _utcnow()
+            if job_row is not None:
+                job_row.status = "cancelled"
+                job_row.current_stage = "cancelled"
+                job_row.error_message = "Ingestion cancelled by user."
+                job_row.lease_expires_at = None
+                job_row.completed_at = _utcnow()
+            db.commit()
+            return None, "Ingestion cancelled by user."
+
         except Exception as exc:
             logger.error(f"Ingestion failure for document '{doc_row.id}' ({doc_row.filename}): {exc}")
+            db.rollback()
+            doc_row = db.query(DocumentRecord).filter(DocumentRecord.id == doc_id).first() or doc_row
+            if job_id:
+                job_row = db.query(DocumentIngestionJobRecord).filter(DocumentIngestionJobRecord.id == job_id).first()
             doc_row.status = "failed"
+            doc_row.current_stage = "failed"
             doc_row.embedding_status = "failed"
             doc_row.error_details = str(exc)
+            if job_row is not None:
+                job_row.error_message = str(exc)
+                job_row.lease_expires_at = None
             db.commit()
             if raise_on_error:
                 raise

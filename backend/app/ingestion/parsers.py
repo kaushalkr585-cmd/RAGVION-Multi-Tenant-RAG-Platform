@@ -9,7 +9,7 @@ import csv
 import io
 import os
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 from docx import Document as DocxDocument
 import openpyxl
 from pypdf import PdfReader
@@ -76,12 +76,22 @@ class BaseParser:
 class PDFParser(BaseParser):
     """Extracts text from PDF documents page by page using pypdf."""
 
-    def parse(self, file_input: FileInputType, filename: str) -> Tuple[str, Optional[int], Dict[int, str]]:
+    def parse(
+        self,
+        file_input: FileInputType,
+        filename: str,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
+    ) -> Tuple[str, Optional[int], Dict[int, str]]:
         try:
             if isinstance(file_input, (str, Path)):
                 reader = PdfReader(str(file_input))
             else:
                 reader = PdfReader(io.BytesIO(file_input))
+
+            if getattr(reader, "is_encrypted", False):
+                raise DocumentParsingError(
+                    f"PDF file '{filename}' is encrypted or password-protected and cannot be indexed."
+                )
 
             total_pages = len(reader.pages)
             if total_pages == 0:
@@ -89,16 +99,33 @@ class PDFParser(BaseParser):
 
             page_texts: Dict[int, str] = {}
             full_text_parts: List[str] = []
+            page_errors = 0
+            report_every = max(1, total_pages // 8)
 
             for idx, page in enumerate(reader.pages):
                 page_num = idx + 1
                 try:
                     extracted = page.extract_text() or ""
-                except Exception:
+                except Exception as page_exc:
+                    page_errors += 1
                     extracted = ""
                 page_texts[page_num] = extracted
                 if extracted.strip():
                     full_text_parts.append(extracted)
+                if progress_callback and (page_num % report_every == 0 or page_num == total_pages):
+                    try:
+                        progress_callback(page_num, total_pages)
+                    except Exception:
+                        pass
+
+            if not full_text_parts:
+                if page_errors >= total_pages:
+                    raise DocumentParsingError(
+                        f"PDF file '{filename}' appears corrupted and could not be extracted."
+                    )
+                raise DocumentParsingError(
+                    f"PDF file '{filename}' contains no extractable text (it may be scanned or image-only)."
+                )
 
             full_text = "\n\n".join(full_text_parts)
             return full_text, total_pages, page_texts

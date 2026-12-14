@@ -146,7 +146,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception as worker_err:
             logger.warning(f"Embedded evaluation worker unavailable: {worker_err}")
 
+    if settings.INGESTION_EMBEDDED_WORKER and settings.APP_ENV != "testing":
+        try:
+            from app.services.ingestion_worker import start_embedded_ingestion_worker
+
+            start_embedded_ingestion_worker()
+            logger.info("Embedded document ingestion worker started.")
+        except Exception as ingest_worker_err:
+            logger.warning(f"Embedded document ingestion worker unavailable: {ingest_worker_err}")
+
     yield
+
+    if settings.INGESTION_EMBEDDED_WORKER and settings.APP_ENV != "testing":
+        try:
+            from app.services.ingestion_worker import stop_embedded_ingestion_worker
+
+            await stop_embedded_ingestion_worker()
+        except Exception:
+            pass
 
     if settings.EVALUATION_EMBEDDED_WORKER and settings.APP_ENV != "testing":
         try:
