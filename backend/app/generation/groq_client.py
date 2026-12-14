@@ -27,6 +27,8 @@ from app.generation.prompt_templates import (
     GENERAL_AI_MODE_SYSTEM_PROMPT,
     GENERAL_FALLBACK_SYSTEM_PROMPT,
     HYBRID_GROUNDING_PROMPT,
+    STRICT_DOCUMENT_SYSTEM_PROMPT,
+    STRICT_INSUFFICIENT_EVIDENCE_PROMPT,
     SYSTEM_GROUNDING_PROMPT,
     build_rag_user_prompt,
     format_context_passages,
@@ -629,9 +631,12 @@ class GroqLLMClient:
         query: str,
         history: Optional[List[ChatMessage]] = None,
         available_filenames: Optional[List[str]] = None,
+        strict_mode: bool = False,
     ) -> str:
-        """Generate a natural, helpful response when uploaded docs lack evidence for the query."""
+        """Generate an insufficient-evidence acknowledgment when uploaded docs lack evidence."""
         if not self._ensure_live_or_testing():
+            if strict_mode:
+                return "INSUFFICIENT_EVIDENCE: Based on the provided documents, I do not have enough relevant information to answer this question."
             return "Based on the provided documents, I do not have enough relevant information to answer this question."
 
         files_note = (
@@ -640,23 +645,28 @@ class GroqLLMClient:
             else "Uploaded documents in the active workspace were searched."
         )
         user_msg = f"[{files_note}]\n\nUser question: {query}"
+        sys_prompt = STRICT_INSUFFICIENT_EVIDENCE_PROMPT if strict_mode else CONVERSATIONAL_GAP_SYSTEM_PROMPT
         messages: List[Dict[str, str]] = [
-            {"role": "system", "content": CONVERSATIONAL_GAP_SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             *self._build_history_messages(history, limit=8),
             {"role": "user", "content": user_msg},
         ]
-        temp = max(self.temperature, 0.35)
-        return await self._complete_messages(messages, mode_label="rag_gap", temperature=temp)
+        temp = 0.0 if strict_mode else max(self.temperature, 0.25)
+        return await self._complete_messages(messages, mode_label="strict_gap" if strict_mode else "rag_gap", temperature=temp)
 
     async def generate_conversational_gap_stream(
         self,
         query: str,
         history: Optional[List[ChatMessage]] = None,
         available_filenames: Optional[List[str]] = None,
+        strict_mode: bool = False,
     ) -> AsyncIterator[str]:
-        """Stream a natural, helpful Scenario C response when uploaded docs lack evidence."""
+        """Stream an insufficient-evidence acknowledgment when uploaded docs lack evidence."""
         if not self._ensure_live_or_testing():
-            yield "Based on the provided documents, I do not have enough relevant information to answer this question."
+            if strict_mode:
+                yield "INSUFFICIENT_EVIDENCE: Based on the provided documents, I do not have enough relevant information to answer this question."
+            else:
+                yield "Based on the provided documents, I do not have enough relevant information to answer this question."
             return
 
         files_note = (
@@ -665,13 +675,14 @@ class GroqLLMClient:
             else "Uploaded documents in the active workspace were searched."
         )
         user_msg = f"[{files_note}]\n\nUser question: {query}"
+        sys_prompt = STRICT_INSUFFICIENT_EVIDENCE_PROMPT if strict_mode else CONVERSATIONAL_GAP_SYSTEM_PROMPT
         messages: List[Dict[str, str]] = [
-            {"role": "system", "content": CONVERSATIONAL_GAP_SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             *self._build_history_messages(history, limit=8),
             {"role": "user", "content": user_msg},
         ]
-        temp = max(self.temperature, 0.35)
-        async for delta in self._stream_messages(messages, mode_label="rag_gap", temperature=temp):
+        temp = 0.0 if strict_mode else max(self.temperature, 0.25)
+        async for delta in self._stream_messages(messages, mode_label="strict_gap" if strict_mode else "rag_gap", temperature=temp):
             yield delta
 
     async def generate(
@@ -702,6 +713,7 @@ class GroqLLMClient:
             hybrid_grounding_prompt=HYBRID_GROUNDING_PROMPT,
             hybrid_mode=hybrid_mode,
             allow_hybrid_fallback=allow_hybrid_fallback,
+            strict_grounding_prompt=STRICT_DOCUMENT_SYSTEM_PROMPT,
         )
         if format_directive:
             sys_prompt = f"{sys_prompt}\n\n{format_directive}"
@@ -819,6 +831,7 @@ class GroqLLMClient:
             hybrid_grounding_prompt=HYBRID_GROUNDING_PROMPT,
             hybrid_mode=hybrid_mode,
             allow_hybrid_fallback=allow_hybrid_fallback,
+            strict_grounding_prompt=STRICT_DOCUMENT_SYSTEM_PROMPT,
         )
         if format_directive:
             sys_prompt = f"{sys_prompt}\n\n{format_directive}"

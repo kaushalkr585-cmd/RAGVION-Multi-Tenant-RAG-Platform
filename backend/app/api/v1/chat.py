@@ -59,6 +59,13 @@ from app.core.knowledge_mode import (
     log_knowledge_mode_decision,
     normalize_knowledge_mode,
 )
+from app.core.mode_policy import (
+    build_mode_telemetry,
+    evaluate_mode_policy_compliance,
+    resolve_mode_policy,
+    sanitize_history_for_mode,
+    strip_general_knowledge_from_strict_answer,
+)
 from app.intelligence.provenance import (
     has_general_knowledge_marker,
     resolve_response_mode,
@@ -894,9 +901,16 @@ async def chat_completions(
     effective_knowledge_mode = _resolve_user_knowledge_mode(
         db=db, owner_id=active_user_id, requested_mode=request.knowledge_mode
     )
+    policy = resolve_mode_policy(effective_knowledge_mode)
+    effective_knowledge_mode = policy.mode
+    effective_document_id = request.document_id if policy.retrieval_enabled else None
+    effective_document_ids = request.document_ids if policy.retrieval_enabled else None
+    effective_suggestion_evidence = (
+        request.suggestion_evidence if policy.retrieval_enabled else None
+    )
     generation_config = {
-        "document_id": request.document_id,
-        "document_ids": request.document_ids,
+        "document_id": effective_document_id,
+        "document_ids": effective_document_ids,
         "selected_context": request.selected_context,
         "top_k": effective_top_k,
         "strategy": effective_strategy,
@@ -906,21 +920,32 @@ async def chat_completions(
 
     try:
         has_user_docs = _user_has_documents(
-            active_user_id, conv.workspace_id, request.document_id, request.document_ids
+            active_user_id,
+            conv.workspace_id,
+            effective_document_id,
+            effective_document_ids,
         )
         history = (
             request.history
             if request.history is not None
             else workflow.memory.get_history(conv.id)
         )
+        history = sanitize_history_for_mode(history, policy)
         recalled_memory = (
             workflow.memory.get_relevant_memory_message(
                 owner_id=active_user_id,
                 query=request.message,
                 exclude_conversation_id=conv.id,
             )
-            if workflow.router.needs_conversation_context(request.message, history=history)
-            and not analyze_response_intent(request.message).is_metadata_or_structure_query
+            if (
+                policy.retrieval_enabled
+                and workflow.router.needs_conversation_context(
+                    request.message, history=history
+                )
+                and not analyze_response_intent(
+                    request.message
+                ).is_metadata_or_structure_query
+            )
             else None
         )
         if recalled_memory:
@@ -933,9 +958,9 @@ async def chat_completions(
             "strategy": effective_strategy,
             "query_mode": effective_query_mode,
             "top_k": effective_top_k,
-            "document_id": request.document_id,
-            "document_ids": request.document_ids,
-            "suggestion_evidence": request.suggestion_evidence,
+            "document_id": effective_document_id,
+            "document_ids": effective_document_ids,
+            "suggestion_evidence": effective_suggestion_evidence,
             "workspace_id": conv.workspace_id,
             "user_id": active_user_id,
             "knowledge_mode": effective_knowledge_mode,
@@ -1042,6 +1067,8 @@ async def chat_completions(
             trace_id=trace_id,
             experiment_id=assignment.experiment_id,
             variant_name=assignment.variant_name,
+            mode_telemetry=final_state.get("mode_telemetry"),
+            policy_compliance=final_state.get("policy_compliance"),
         )
 
     except LLMInferenceError as e:
@@ -1122,9 +1149,16 @@ async def chat_stream(
     effective_knowledge_mode = _resolve_user_knowledge_mode(
         db=db, owner_id=active_user_id, requested_mode=request.knowledge_mode
     )
+    policy = resolve_mode_policy(effective_knowledge_mode)
+    effective_knowledge_mode = policy.mode
+    effective_document_id = request.document_id if policy.retrieval_enabled else None
+    effective_document_ids = request.document_ids if policy.retrieval_enabled else None
+    effective_suggestion_evidence = (
+        request.suggestion_evidence if policy.retrieval_enabled else None
+    )
     generation_config = {
-        "document_id": request.document_id,
-        "document_ids": request.document_ids,
+        "document_id": effective_document_id,
+        "document_ids": effective_document_ids,
         "selected_context": request.selected_context,
         "top_k": effective_top_k,
         "strategy": effective_strategy,
@@ -1137,12 +1171,14 @@ async def chat_stream(
             name="rag_stream_pipeline",
             session_id=conv_id,
             user_id=active_user_id,
-            tags=["stream", "rag", effective_strategy],
+            tags=["stream", "rag", effective_strategy, f"mode:{policy.policy_id}"],
             metadata={
                 "request_id": request_id,
                 "strategy": effective_strategy,
                 "query_mode": effective_query_mode,
                 "top_k": effective_top_k,
+                "knowledge_mode": effective_knowledge_mode,
+                "policy_id": policy.policy_id,
             },
         )
         trace_id = trace_record.trace_id
@@ -1157,9 +1193,23 @@ async def chat_stream(
         route_ms = 0.0
         retrieval_stage_timings: Dict[str, float] = {}
         retrieved_count = 0
+        has_user_docs: Optional[bool] = None
+        retrieval_executed = False
+        dense_search_executed = False
+        bm25_executed = False
+        reranking_executed = False
+        document_context_injected = False
+        evidence_gate_executed = False
+        fallback_executed = False
+        fallback_type = "none"
+        general_ai_leak_detected = False
+        generation_route = "not_started"
 
         async def _emit_response_delivery(
-            events: List[str], prompt_text: str, response_text: str
+            events: List[str],
+            prompt_text: str,
+            response_text: str,
+            mode_telemetry: Optional[Dict[str, Any]] = None,
         ) -> AsyncIterator[str]:
             with workflow.observability.span(
                 trace_id,
@@ -1170,11 +1220,23 @@ async def chat_stream(
                 for event in events:
                     yield event
             workflow.observability.finalize_trace(
-                trace_id, prompt_text, response_text, model=llm.model
+                trace_id,
+                prompt_text,
+                response_text,
+                model=llm.model,
+                mode_telemetry=mode_telemetry,
             )
 
         def _record_retrieval_stage(**stage_data: Any) -> None:
+            nonlocal dense_search_executed, bm25_executed, reranking_executed
             stage_name = str(stage_data.get("name", "retrieval_stage"))
+            lowered_stage = stage_name.lower()
+            if "dense" in lowered_stage:
+                dense_search_executed = True
+            if "bm25" in lowered_stage:
+                bm25_executed = True
+            if "rerank" in lowered_stage:
+                reranking_executed = True
             retrieval_stage_timings[stage_name] = float(stage_data.get("duration_ms", 0.0))
             workflow.observability.record_span(
                 trace_id=trace_id,
@@ -1217,6 +1279,30 @@ async def chat_stream(
                         tenant_user_id=active_user_id,
                     )
                     dur = (time.perf_counter() - start_time) * 1000.0
+                    guard_telemetry = build_mode_telemetry(
+                        policy=policy,
+                        retrieval_executed=False,
+                        dense_search_executed=False,
+                        bm25_executed=False,
+                        reranking_executed=False,
+                        document_context_injected=False,
+                        evidence_gate_executed=False,
+                        evidence_sufficiency="not_applicable",
+                        generation_route="input_guard_blocked",
+                        fallback_executed=False,
+                        fallback_type="none",
+                        citations_enabled=False,
+                        response_format="text",
+                        total_latency_ms=dur,
+                        has_workspace_documents=has_user_docs,
+                        strategy=effective_strategy,
+                        citations_count=0,
+                        response_mode="DOCUMENT_GROUNDED" if policy.mode == "strict_document" else "GENERAL_KNOWLEDGE",
+                        blocked_by_input_guard=True,
+                    )
+                    guard_compliance = workflow.observability.record_mode_telemetry(
+                        trace_id, guard_telemetry
+                    )
                     with SessionLocal() as bg_db:
                         c_row = (
                             bg_db.query(Conversation)
@@ -1243,11 +1329,12 @@ async def chat_stream(
                     async for event in _emit_response_delivery(
                         [
                             f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': [], 'citations': []})}\n\n",
-                            f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'execution_trace': trace})}\n\n",
+                            f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'knowledge_mode_used': effective_knowledge_mode, 'execution_trace': trace, 'mode_telemetry': guard_telemetry, 'policy_compliance': guard_compliance})}\n\n",
                             "event: done\ndata: {}\n\n",
                         ],
                         request.message,
                         refusal,
+                        mode_telemetry=guard_telemetry,
                     ):
                         yield event
                     return
@@ -1261,21 +1348,32 @@ async def chat_stream(
                 if request.history is not None
                 else workflow.memory.get_history(conv_id)
             )
+            history = sanitize_history_for_mode(history, policy)
             recalled_memory = (
                 workflow.memory.get_relevant_memory_message(
                     owner_id=active_user_id,
                     query=sanitized_query,
                     exclude_conversation_id=conv_id,
                 )
-                if workflow.router.needs_conversation_context(sanitized_query, history=history)
-                and not analyze_response_intent(sanitized_query).is_metadata_or_structure_query
+                if (
+                    policy.retrieval_enabled
+                    and workflow.router.needs_conversation_context(
+                        sanitized_query, history=history
+                    )
+                    and not analyze_response_intent(
+                        sanitized_query
+                    ).is_metadata_or_structure_query
+                )
                 else None
             )
             if recalled_memory:
                 history = [*history[-7:], recalled_memory]
             conversation_context_ms = (time.perf_counter() - context_started) * 1000.0
             has_user_docs = _user_has_documents(
-                active_user_id, conv_ws_id, request.document_id, request.document_ids
+                active_user_id,
+                conv_ws_id,
+                effective_document_id,
+                effective_document_ids,
             )
             last_mode = workflow.memory.get_last_mode(conv_id)
             route_started = time.perf_counter()
@@ -1283,13 +1381,22 @@ async def chat_stream(
                 trace_id,
                 "Query Routing",
                 input_data={"query": sanitized_query},
-                metadata={"has_user_documents": has_user_docs},
+                metadata={
+                    "has_user_documents": has_user_docs,
+                    "knowledge_mode": effective_knowledge_mode,
+                    "policy_id": policy.policy_id,
+                },
             ) as route_span:
                 route_decision = workflow.router.classify(
                     query=sanitized_query,
                     history=history,
                     has_user_documents=has_user_docs,
-                    selected_document=bool(request.document_id or request.document_ids) or (request.suggestion_evidence is not None),
+                    selected_document=(
+                        bool(effective_document_id or effective_document_ids)
+                        or (effective_suggestion_evidence is not None)
+                    )
+                    if policy.retrieval_enabled
+                    else False,
                     cached_last_mode=last_mode,
                     is_llm_live=llm.is_live,
                     knowledge_mode=effective_knowledge_mode,
@@ -1302,6 +1409,9 @@ async def chat_stream(
             trace.append(f"route:{route_decision.mode}:{route_decision.reason}")
             history_for_generation = (
                 history if route_decision.uses_conversation_context else []
+            )
+            history_for_generation = sanitize_history_for_mode(
+                history_for_generation, policy
             )
             intent_spec = analyze_response_intent(
                 sanitized_query,
@@ -1320,8 +1430,36 @@ async def chat_stream(
                 checked_doc_refs: Optional[List[RetrievedDocumentReference]] = None,
                 evidence_assessment: Optional[EvidenceAssessment] = None,
             ) -> AsyncIterator[str]:
-                nonlocal stage, llm_ms
+                nonlocal stage, llm_ms, fallback_executed, fallback_type, generation_route
+                if not policy.general_ai_enabled:
+                    # Strict Docs must never run General AI chat or fallback.
+                    checked_doc_names = list(
+                        dict.fromkeys(
+                            c.filename
+                            for c in (checked_chunks or [])
+                            if getattr(c, "filename", None)
+                        )
+                    )
+                    async for sse_evt in _finish_conversational_gap(
+                        gap_reason=fallback_reason or "general_ai_disabled_by_strict_policy",
+                        avail_files=checked_doc_names or None,
+                        checked_chunks_for_gap=checked_chunks,
+                        evidence_assessment=evidence_assessment,
+                    ):
+                        yield sse_evt
+                    return
                 is_fallback = bool(fallback_reason)
+                fallback_executed = is_fallback
+                fallback_type = "general_ai_fallback" if is_fallback else "none"
+                generation_route = (
+                    "hybrid_general_fallback"
+                    if is_fallback
+                    else (
+                        "general_ai_direct"
+                        if policy.mode == "general_ai"
+                        else "hybrid_no_docs_general"
+                    )
+                )
                 if fallback_reason:
                     trace.append(f"route_fallback:general_fallback:{fallback_reason}")
                 stage = "generating"
@@ -1609,6 +1747,34 @@ async def chat_stream(
                     f"ttft_ms={generation_timings.get('llm_ttft_ms', 0.0):.1f} "
                     f"llm_ms={llm_ms:.1f} total_ms={dur:.1f}"
                 )
+                gen_telemetry = build_mode_telemetry(
+                    policy=policy,
+                    retrieval_executed=retrieval_executed,
+                    dense_search_executed=dense_search_executed,
+                    bm25_executed=bm25_executed,
+                    reranking_executed=reranking_executed,
+                    document_context_injected=False,
+                    evidence_gate_executed=evidence_gate_executed,
+                    evidence_sufficiency=(
+                        evidence_assessment.evidence_level
+                        if evidence_assessment is not None
+                        else "not_applicable"
+                    ),
+                    generation_route=generation_route,
+                    fallback_executed=fallback_executed,
+                    fallback_type=fallback_type,
+                    citations_enabled=False,
+                    response_format=intent_spec.format_kind,
+                    total_latency_ms=dur,
+                    has_workspace_documents=has_user_docs,
+                    strategy=effective_strategy,
+                    citations_count=0,
+                    response_mode="GENERAL_KNOWLEDGE",
+                    document_warnings_present=bool(policy.mode == "general_ai" and is_pure_insufficient_evidence_answer(complete)),
+                )
+                gen_compliance = workflow.observability.record_mode_telemetry(
+                    trace_id, gen_telemetry
+                )
                 meta_json = json.dumps(
                     {
                         "conversation_id": conv_id,
@@ -1628,6 +1794,8 @@ async def chat_stream(
                         "execution_trace": trace,
                         "experiment_id": assignment.experiment_id,
                         "variant_name": assignment.variant_name,
+                        "mode_telemetry": gen_telemetry,
+                        "policy_compliance": gen_compliance,
                     }
                 )
                 async for event in _emit_response_delivery(
@@ -1638,10 +1806,17 @@ async def chat_stream(
                     ],
                     sanitized_query,
                     complete,
+                    mode_telemetry=gen_telemetry,
                 ):
                     yield event
 
             if route_decision.skip_retrieval and route_decision.mode == "general_chat":
+                async for sse_evt in _finish_general_chat():
+                    yield sse_evt
+                return
+
+            if not policy.retrieval_enabled:
+                # Defensive backstop: General AI Mode must never enter retrieval.
                 async for sse_evt in _finish_general_chat():
                     yield sse_evt
                 return
@@ -1728,14 +1903,26 @@ async def chat_stream(
                 metadata={"strategy": effective_strategy, "top_k": retrieval_top_k},
             ) as retrieval_span:
                 try:
+                    retrieval_executed = True
                     if sub_queries:
+                        dense_search_executed = effective_strategy in (
+                            "dense",
+                            "hybrid",
+                            "hybrid_rerank",
+                        )
+                        bm25_executed = effective_strategy in (
+                            "bm25",
+                            "hybrid",
+                            "hybrid_rerank",
+                        )
+                        reranking_executed = effective_strategy == "hybrid_rerank"
                         retrieved_chunks = (
                             await workflow.multi_retriever.execute_multi_search(
                                 queries=sub_queries,
                                 top_k=retrieval_top_k,
                                 strategy=effective_strategy,
-                                document_id=request.document_id,
-                                document_ids=request.document_ids,
+                                document_id=effective_document_id,
+                                document_ids=effective_document_ids,
                                 user_id=active_user_id,
                                 workspace_id=conv_ws_id,
                                 score_threshold=effective_threshold,
@@ -1747,8 +1934,8 @@ async def chat_stream(
                                 query=transformed_query,
                                 top_k=retrieval_top_k,
                                 strategy=effective_strategy,
-                                document_id=request.document_id,
-                                document_ids=request.document_ids,
+                                document_id=effective_document_id,
+                                document_ids=effective_document_ids,
                                 user_id=active_user_id,
                                 workspace_id=conv_ws_id,
                                 score_threshold=effective_threshold,
@@ -1760,6 +1947,27 @@ async def chat_stream(
                         dense_ms = float(ret_resp.metrics.dense_latency_ms or 0.0)
                         bm25_ms = float(ret_resp.metrics.bm25_latency_ms or 0.0)
                         rerank_ms = float(ret_resp.metrics.rerank_latency_ms or 0.0)
+                        dense_search_executed = bool(
+                            getattr(
+                                ret_resp.metrics,
+                                "dense_search_executed",
+                                effective_strategy in ("dense", "hybrid", "hybrid_rerank"),
+                            )
+                        )
+                        bm25_executed = bool(
+                            getattr(
+                                ret_resp.metrics,
+                                "bm25_executed",
+                                effective_strategy in ("bm25", "hybrid", "hybrid_rerank"),
+                            )
+                        )
+                        reranking_executed = bool(
+                            getattr(
+                                ret_resp.metrics,
+                                "reranking_executed",
+                                effective_strategy == "hybrid_rerank",
+                            )
+                        )
                         retrieval_span.metadata.update(
                             {
                                 "embed_latency_ms": ret_resp.metrics.embed_latency_ms,
@@ -1805,26 +2013,50 @@ async def chat_stream(
                     tenant_user_id=active_user_id,
                 )
                 dur = (time.perf_counter() - start_time) * 1000.0
+                err_telemetry = build_mode_telemetry(
+                    policy=policy,
+                    retrieval_executed=retrieval_executed,
+                    dense_search_executed=dense_search_executed,
+                    bm25_executed=bm25_executed,
+                    reranking_executed=reranking_executed,
+                    document_context_injected=False,
+                    evidence_gate_executed=False,
+                    evidence_sufficiency="error",
+                    generation_route="retrieval_error",
+                    fallback_executed=False,
+                    fallback_type="none",
+                    citations_enabled=False,
+                    response_format=intent_spec.format_kind,
+                    total_latency_ms=dur,
+                    has_workspace_documents=has_user_docs,
+                    strategy=effective_strategy,
+                    citations_count=0,
+                    response_mode="INSUFFICIENT_EVIDENCE",
+                )
+                err_compliance = workflow.observability.record_mode_telemetry(
+                    trace_id, err_telemetry
+                )
                 workflow.observability.finalize_trace(
                     trace_id,
                     sanitized_query,
                     retrieval_error_msg,
                     model=llm.model,
                     status="failed",
+                    mode_telemetry=err_telemetry,
                 )
                 yield f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': [], 'citations': []})}\n\n"
-                yield f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'execution_trace': trace})}\n\n"
+                yield f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'knowledge_mode_used': effective_knowledge_mode, 'execution_trace': trace, 'mode_telemetry': err_telemetry, 'policy_compliance': err_compliance})}\n\n"
                 yield "event: done\ndata: {}\n\n"
                 return
 
-            if request.suggestion_evidence is not None and not retrieval_failed:
+            if effective_suggestion_evidence is not None and not retrieval_failed:
                 ev_check = await anyio.to_thread.run_sync(
                     lambda: verify_live_suggestion_evidence_auth(
-                        provenance=request.suggestion_evidence,
+                        provenance=effective_suggestion_evidence,
                         owner_id=active_user_id,
                         workspace_id=conv_ws_id,
-                        active_document_id=request.document_id,
-                        active_document_ids=request.document_ids,
+                        active_document_id=effective_document_id,
+                        active_document_ids=effective_document_ids,
                     )
                 )
                 stale_note = ev_check.stale_explanation
@@ -1858,25 +2090,51 @@ async def chat_stream(
                 checked_chunks_for_gap: Optional[List[Any]] = None,
                 evidence_assessment: Optional[EvidenceAssessment] = None,
             ) -> AsyncIterator[str]:
-                nonlocal stage
+                nonlocal stage, fallback_executed, fallback_type, general_ai_leak_detected, generation_route
+                fallback_executed = False
+                fallback_type = "none"
+                generation_route = (
+                    "strict_insufficient_evidence"
+                    if policy.mode == "strict_document"
+                    else "rag_insufficient_evidence"
+                )
                 gap_query = (
                     f"{sanitized_query}\n\n[{stale_note}]" if stale_note else sanitized_query
                 )
+                strict_refusal_mode = not policy.general_ai_enabled
                 if llm.is_live:
                     stage = "generating"
-                    yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Reviewing context & responding...', 'request_id': request_id})}\n\n"
+                    yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': 'Verifying document evidence...' if strict_refusal_mode else 'Reviewing context & responding...', 'request_id': request_id})}\n\n"
                     trace.append(f"conversational_gap:{gap_reason}")
                     gap_parts: List[str] = []
-                    async for tok in llm.generate_conversational_gap_stream(
-                        query=gap_query,
-                        history=history_for_generation,
-                        available_filenames=avail_files,
-                    ):
+                    gap_kwargs: Dict[str, Any] = {
+                        "query": gap_query,
+                        "history": history_for_generation,
+                        "available_filenames": avail_files,
+                    }
+                    gap_sig = inspect.signature(llm.generate_conversational_gap_stream).parameters
+                    if "strict_mode" in gap_sig:
+                        gap_kwargs["strict_mode"] = strict_refusal_mode
+                    async for tok in llm.generate_conversational_gap_stream(**gap_kwargs):
                         if await http_request.is_disconnected():
                             return
                         gap_parts.append(tok)
-                        yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
+                        if not strict_refusal_mode:
+                            yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
                     gap_answer = "".join(gap_parts)
+                    if strict_refusal_mode:
+                        strict_fallback = (
+                            f"{stale_note} {UNSUPPORTED_REFUSAL_MESSAGE}"
+                            if stale_note
+                            else UNSUPPORTED_REFUSAL_MESSAGE
+                        )
+                        gap_answer, leaked = strip_general_knowledge_from_strict_answer(
+                            gap_answer, strict_fallback
+                        )
+                        if leaked:
+                            general_ai_leak_detected = True
+                            trace.append("strict_policy:stripped_general_knowledge")
+                        yield f"event: token\ndata: {json.dumps({'delta': gap_answer})}\n\n"
                     workflow.memory.add_turn(conv_id, sanitized_query, gap_answer)
                     workflow.memory.set_last_mode(conv_id, "rag")
                 else:
@@ -1896,7 +2154,10 @@ async def chat_stream(
                             for fn in (avail_files or [])
                         ]
                         or _list_checked_document_references(
-                            active_user_id, conv_ws_id, request.document_id, request.document_ids
+                            active_user_id,
+                            conv_ws_id,
+                            effective_document_id,
+                            effective_document_ids,
                         )
                     )
                 )
@@ -1983,6 +2244,35 @@ async def chat_stream(
                             replace_message_id=request.replace_message_id,
                             generation_config=generation_config,
                         )
+                gap_telemetry = build_mode_telemetry(
+                    policy=policy,
+                    retrieval_executed=retrieval_executed,
+                    dense_search_executed=dense_search_executed,
+                    bm25_executed=bm25_executed,
+                    reranking_executed=reranking_executed,
+                    document_context_injected=False,
+                    evidence_gate_executed=True,
+                    evidence_sufficiency=(
+                        evidence_assessment.evidence_level
+                        if evidence_assessment is not None
+                        else "insufficient"
+                    ),
+                    generation_route=generation_route,
+                    fallback_executed=False,
+                    fallback_type="none",
+                    citations_enabled=False,
+                    response_format=intent_spec.format_kind,
+                    total_latency_ms=dur,
+                    has_workspace_documents=has_user_docs,
+                    strategy=effective_strategy,
+                    citations_count=0,
+                    response_mode="INSUFFICIENT_EVIDENCE",
+                    document_warnings_present=bool(policy.mode == "general_ai"),
+                    general_ai_leak_detected=general_ai_leak_detected,
+                )
+                gap_compliance = workflow.observability.record_mode_telemetry(
+                    trace_id, gap_telemetry
+                )
                 logger.info(
                     f"[rag request_id={request_id}] conversational_gap user={active_user_id} "
                     f"qt_ms={query_transform_ms:.1f} embed_ms={embed_ms:.1f} ret_ms={retrieval_ms:.1f} "
@@ -1991,19 +2281,28 @@ async def chat_stream(
                 async for event in _emit_response_delivery(
                     [
                         f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': [], 'citations': []})}\n\n",
-                        f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'execution_trace': trace, 'conversation_mode': gap_mode, 'source_types': source_types, 'knowledge_mode_used': effective_knowledge_mode, 'provenance': provenance_obj.model_dump()})}\n\n",
+                        f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'execution_trace': trace, 'conversation_mode': gap_mode, 'source_types': source_types, 'knowledge_mode_used': effective_knowledge_mode, 'provenance': provenance_obj.model_dump(), 'mode_telemetry': gap_telemetry, 'policy_compliance': gap_compliance})}\n\n",
                         "event: done\ndata: {}\n\n",
                     ],
                     sanitized_query,
                     gap_answer,
+                    mode_telemetry=gap_telemetry,
                 ):
                     yield event
 
             if retrieved_count == 0:
+                evidence_gate_executed = True
                 checked_refs_empty = _list_checked_document_references(
-                    active_user_id, conv_ws_id, request.document_id, request.document_ids
+                    active_user_id,
+                    conv_ws_id,
+                    effective_document_id,
+                    effective_document_ids,
                 )
-                if route_decision.allow_general_fallback and not stale_note:
+                if (
+                    policy.general_ai_fallback_allowed
+                    and route_decision.allow_general_fallback
+                    and not stale_note
+                ):
                     empty_assessment = workflow.relevance_gate.assess_evidence(
                         query=transformed_query,
                         chunks=[],
@@ -2019,13 +2318,21 @@ async def chat_stream(
                         yield sse_evt
                     return
                 diag_code, diag_msg = _diagnose_empty_retrieval(
-                    active_user_id, conv_ws_id, request.document_id, request.document_ids
+                    active_user_id,
+                    conv_ws_id,
+                    effective_document_id,
+                    effective_document_ids,
                 )
                 if stale_note:
                     diag_msg = f"{stale_note} {diag_msg}"
                 if diag_code == "no_matching_passages" and llm.is_live:
-                    checked_files = [ref.filename for ref in checked_refs_empty] or _list_checked_filenames(
-                        active_user_id, conv_ws_id, request.document_id, document_ids=request.document_ids
+                    checked_files = [
+                        ref.filename for ref in checked_refs_empty
+                    ] or _list_checked_filenames(
+                        active_user_id,
+                        conv_ws_id,
+                        effective_document_id,
+                        document_ids=effective_document_ids,
                     )
                     async for sse_evt in _finish_conversational_gap(
                         "no_matching_passages", avail_files=checked_files or None
@@ -2108,14 +2415,43 @@ async def chat_stream(
                             replace_message_id=request.replace_message_id,
                             generation_config=generation_config,
                         )
+                empty_telemetry = build_mode_telemetry(
+                    policy=policy,
+                    retrieval_executed=retrieval_executed,
+                    dense_search_executed=dense_search_executed,
+                    bm25_executed=bm25_executed,
+                    reranking_executed=reranking_executed,
+                    document_context_injected=False,
+                    evidence_gate_executed=True,
+                    evidence_sufficiency="insufficient",
+                    generation_route=(
+                        "strict_empty_retrieval"
+                        if policy.mode == "strict_document"
+                        else "rag_empty_retrieval"
+                    ),
+                    fallback_executed=False,
+                    fallback_type="none",
+                    citations_enabled=False,
+                    response_format=intent_spec.format_kind,
+                    total_latency_ms=dur,
+                    has_workspace_documents=has_user_docs,
+                    strategy=effective_strategy,
+                    citations_count=0,
+                    response_mode="INSUFFICIENT_EVIDENCE",
+                    document_warnings_present=bool(policy.mode == "general_ai"),
+                )
+                empty_compliance = workflow.observability.record_mode_telemetry(
+                    trace_id, empty_telemetry
+                )
                 async for event in _emit_response_delivery(
                     [
                         f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': [], 'citations': []})}\n\n",
-                        f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'knowledge_mode_used': effective_knowledge_mode, 'provenance': provenance_empty.model_dump(), 'execution_trace': trace})}\n\n",
+                        f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'knowledge_mode_used': effective_knowledge_mode, 'provenance': provenance_empty.model_dump(), 'execution_trace': trace, 'mode_telemetry': empty_telemetry, 'policy_compliance': empty_compliance})}\n\n",
                         "event: done\ndata: {}\n\n",
                     ],
                     sanitized_query,
                     diag_msg,
+                    mode_telemetry=empty_telemetry,
                 ):
                     yield event
                 return
@@ -2149,6 +2485,7 @@ async def chat_stream(
 
             checked_chunks = list(retrieved_chunks)
             evidence_assessment: Optional[EvidenceAssessment] = None
+            evidence_gate_executed = True
             if guardrails_active:
                 stage = "relevance_gate"
                 with workflow.observability.span(
@@ -2176,7 +2513,11 @@ async def chat_stream(
                     f"relevance_gate:{'supported' if is_supported else 'unsupported'}:{evidence_assessment.evidence_level}"
                 )
                 if not is_supported:
-                    if route_decision.allow_general_fallback and not stale_note:
+                    if (
+                        policy.general_ai_fallback_allowed
+                        and route_decision.allow_general_fallback
+                        and not stale_note
+                    ):
                         async for sse_evt in _finish_general_chat(
                             fallback_reason=reason or "insufficient_document_evidence",
                             checked_chunks=checked_chunks,
@@ -2242,11 +2583,12 @@ async def chat_stream(
             rag_chars = 0
             rag_followup_task: Optional[asyncio.Task[List[str]]] = None
             allow_hybrid_fallback = bool(
-                effective_knowledge_mode == "hybrid_knowledge"
+                policy.general_ai_fallback_allowed
                 and route_decision.allow_general_fallback
                 and not stale_note
                 and llm.is_live
             )
+            document_context_injected = bool(retrieved_chunks)
             use_hybrid_prompt = bool(
                 allow_hybrid_fallback
                 and evidence_assessment is not None
@@ -2361,6 +2703,13 @@ async def chat_stream(
 
             stage = "output_guard"
             complete_answer = "".join(full_answer_parts)
+            if not policy.general_ai_enabled:
+                complete_answer, stripped_leak = strip_general_knowledge_from_strict_answer(
+                    complete_answer, UNSUPPORTED_REFUSAL_MESSAGE
+                )
+                if stripped_leak:
+                    general_ai_leak_detected = True
+                    trace.append("strict_policy:stripped_general_knowledge")
             with workflow.observability.span(
                 trace_id,
                 "Grounding Validation and Citation Extraction",
@@ -2594,6 +2943,60 @@ async def chat_stream(
                 f"llm_ms={llm_ms:.1f} total_ms={duration_ms:.1f} strategy={effective_strategy}"
             )
 
+            fallback_executed = bool(hybrid_recovery_used or response_mode == "HYBRID")
+            fallback_type = (
+                "post_generation_hybrid_recovery"
+                if hybrid_recovery_used
+                else ("hybrid_partial_supplementation" if response_mode == "HYBRID" else "none")
+            )
+            generation_route = (
+                "hybrid_post_generation_fallback"
+                if hybrid_recovery_used
+                else (
+                    "hybrid_partial_synthesis"
+                    if use_hybrid_prompt
+                    else ("strict_rag" if policy.mode == "strict_document" else "hybrid_rag")
+                )
+            )
+            rag_telemetry = build_mode_telemetry(
+                policy=policy,
+                retrieval_executed=retrieval_executed,
+                dense_search_executed=dense_search_executed,
+                bm25_executed=bm25_executed,
+                reranking_executed=reranking_executed,
+                document_context_injected=document_context_injected,
+                evidence_gate_executed=evidence_gate_executed,
+                evidence_sufficiency=(
+                    evidence_assessment.evidence_level
+                    if evidence_assessment is not None
+                    else "unknown"
+                ),
+                generation_route=generation_route,
+                fallback_executed=fallback_executed,
+                fallback_type=fallback_type,
+                citations_enabled=bool(policy.citations_required),
+                response_format=intent_spec.format_kind,
+                total_latency_ms=duration_ms,
+                has_workspace_documents=has_user_docs,
+                strategy=effective_strategy,
+                citations_count=len(citations_dicts),
+                response_mode=response_mode,
+                document_warnings_present=bool(
+                    policy.mode == "general_ai" and response_mode == "INSUFFICIENT_EVIDENCE"
+                ),
+                general_ai_leak_detected=general_ai_leak_detected
+                or (
+                    not policy.general_ai_enabled
+                    and (
+                        has_general_knowledge_marker(complete_answer)
+                        or response_mode in ("HYBRID", "GENERAL_KNOWLEDGE")
+                    )
+                ),
+            )
+            rag_compliance = workflow.observability.record_mode_telemetry(
+                trace_id, rag_telemetry
+            )
+
             metadata_payload = json.dumps(
                 {
                     "conversation_id": conv_id,
@@ -2615,6 +3018,8 @@ async def chat_stream(
                     "execution_trace": trace,
                     "experiment_id": assignment.experiment_id,
                     "variant_name": assignment.variant_name,
+                    "mode_telemetry": rag_telemetry,
+                    "policy_compliance": rag_compliance,
                 }
             )
             async for event in _emit_response_delivery(
@@ -2625,6 +3030,7 @@ async def chat_stream(
                 ],
                 sanitized_query,
                 complete_answer,
+                mode_telemetry=rag_telemetry,
             ):
                 yield event
 

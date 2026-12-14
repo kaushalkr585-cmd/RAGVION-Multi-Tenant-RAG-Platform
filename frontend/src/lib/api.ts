@@ -1210,8 +1210,23 @@ export async function fetchObservabilityStats(): Promise<ObservabilityStats> {
   return parseJsonOrThrow(res, "Failed to load observability stats");
 }
 
-export async function fetchRecentTraces(limit = 20): Promise<TraceRecord[]> {
-  const res = await apiFetch(`/observability/traces?limit=${limit}`);
+export async function fetchRecentTraces(
+  limit = 20,
+  filters?: {
+    mode?: string;
+    compliance?: string;
+    evidenceSufficiency?: string;
+    fallbackExecuted?: boolean;
+  }
+): Promise<TraceRecord[]> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (filters?.mode) params.set("mode", filters.mode);
+  if (filters?.compliance) params.set("compliance", filters.compliance);
+  if (filters?.evidenceSufficiency) params.set("evidence_sufficiency", filters.evidenceSufficiency);
+  if (typeof filters?.fallbackExecuted === "boolean") {
+    params.set("fallback_executed", String(filters.fallbackExecuted));
+  }
+  const res = await apiFetch(`/observability/traces?${params.toString()}`);
   return parseJsonOrThrow(res, "Failed to load traces");
 }
 

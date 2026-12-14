@@ -156,6 +156,9 @@ class HybridRetriever:
         dense_latency_ms: Optional[float] = None
         bm25_latency_ms: Optional[float] = None
         rerank_latency_ms: Optional[float] = None
+        dense_search_executed = False
+        bm25_executed = False
+        reranking_executed = False
         total_candidates = 0
 
         @contextmanager
@@ -205,6 +208,7 @@ class HybridRetriever:
             for r in results:
                 r.dense_score = r.score
             dense_latency_ms = (time.perf_counter() - t0) * 1000.0
+            dense_search_executed = True
             total_candidates = len(results)
 
         elif strategy == "bm25":
@@ -219,6 +223,7 @@ class HybridRetriever:
                     workspace_id=workspace_id,
                 )
             bm25_latency_ms = (time.perf_counter() - t0) * 1000.0
+            bm25_executed = True
             total_candidates = len(results)
 
         elif strategy in ("hybrid", "hybrid_rerank"):
@@ -267,11 +272,13 @@ class HybridRetriever:
                     workspace_id=workspace_id,
                 )
             dense_latency_ms = (time.perf_counter() - t0) * 1000.0
+            dense_search_executed = True
 
             # Join Stage 2: BM25 Sparse Retrieval
             bm25_candidates, bm25_latency_ms, b_started_at, b_ended_at, b_status, b_err = (
                 bm25_future.result()
             )
+            bm25_executed = True
             if stage_callback:
                 stage_callback(
                     name="BM25 Retrieval",
@@ -307,6 +314,7 @@ class HybridRetriever:
                     )
                 results = _deduplicate_chunks(results)
                 rerank_latency_ms = (time.perf_counter() - t2) * 1000.0
+                reranking_executed = True
             else:
                 results = fused_candidates[:top_k]
 
@@ -329,6 +337,9 @@ class HybridRetriever:
             dense_latency_ms=round(dense_latency_ms, 2) if dense_latency_ms is not None else None,
             bm25_latency_ms=round(bm25_latency_ms, 2) if bm25_latency_ms is not None else None,
             rerank_latency_ms=round(rerank_latency_ms, 2) if rerank_latency_ms is not None else None,
+            dense_search_executed=dense_search_executed,
+            bm25_executed=bm25_executed,
+            reranking_executed=reranking_executed,
         )
 
         logger.info(

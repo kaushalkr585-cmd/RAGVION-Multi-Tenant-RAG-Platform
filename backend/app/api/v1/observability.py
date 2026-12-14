@@ -1,5 +1,6 @@
 """Observability and Tracing Endpoints (Authenticated & Tenant-Isolated)."""
 
+from typing import Optional
 from datetime import datetime, timezone
 
 from fastapi import (
@@ -51,11 +52,22 @@ async def get_observability_stats(
 )
 async def list_traces(
     limit: int = Query(default=20, ge=1, le=100, description="Max traces to return"),
+    mode: Optional[str] = Query(default=None, description="Filter by mode: strict_docs, hybrid, general_ai"),
+    compliance: Optional[str] = Query(default=None, description="Filter by policy compliance: passed, warning, critical"),
+    evidence_sufficiency: Optional[str] = Query(default=None, description="Filter by evidence sufficiency"),
+    fallback_executed: Optional[bool] = Query(default=None, description="Filter by fallback execution"),
     current_user: User = Depends(get_current_user),
     service: LangfuseObservabilityService = Depends(get_observability_service),
 ) -> list[TraceRecord]:
     """List recent distributed root traces captured for the authenticated user."""
-    return service.list_traces(limit=limit, user_id=current_user.id)
+    return service.list_traces(
+        limit=limit,
+        user_id=current_user.id,
+        mode=mode,
+        compliance=compliance,
+        evidence_sufficiency=evidence_sufficiency,
+        fallback_executed=fallback_executed,
+    )
 
 
 @router.get(

@@ -672,6 +672,7 @@ def test_end_to_end_scenarios_a_through_k() -> None:
                     "workspace_id": ws_id,
                     "message": "What is RAG chunking?",
                     "knowledge_mode": "strict_document",
+                    "variant_override": "challenger_rerank",
                 },
             )
             c_multi = r_i1.json()["conversation_id"]
@@ -683,6 +684,7 @@ def test_end_to_end_scenarios_a_through_k() -> None:
                     "conversation_id": c_multi,
                     "message": "Why do we need it?",
                     "knowledge_mode": "hybrid_knowledge",
+                    "variant_override": "challenger_rerank",
                 },
             )
             assert r_i2.status_code == 200
@@ -696,6 +698,7 @@ def test_end_to_end_scenarios_a_through_k() -> None:
                     "conversation_id": c_multi,
                     "message": "Give an example in Python.",
                     "knowledge_mode": "hybrid_knowledge",
+                    "variant_override": "challenger_rerank",
                 },
             )
             assert r_i3.status_code == 200
@@ -720,5 +723,37 @@ def test_end_to_end_scenarios_a_through_k() -> None:
             assert parsed_k["title"] == "Structured Output Architecture Guide"
             assert parsed_k["author"] is None
             assert fake_llm.json_repair_calls >= 1
+
+            # Verify Guest /chat/stream strict JSON repair & follow-up path as well
+            guest_sid = "guest_conv_test_12345"
+            g_up = client.post(
+                f"/api/v1/guest/documents/upload?guest_session_id={guest_sid}&strategy=recursive",
+                files={
+                    "file": (
+                        "guest_guide.txt",
+                        io.BytesIO(doc_text.encode("utf-8")),
+                        "text/plain",
+                    )
+                },
+            )
+            assert g_up.status_code == 201, g_up.text
+            g_doc_id = g_up.json()["document_id"]
+            with client.stream(
+                "POST",
+                "/api/v1/guest/chat/stream",
+                json={
+                    "guest_session_id": guest_sid,
+                    "message": "Extract document title, author, publication year, and main topics in JSON.",
+                    "knowledge_mode": "strict_document",
+                    "document_ids": [g_doc_id],
+                    "strategy": "hybrid_rerank",
+                },
+            ) as g_stream:
+                assert g_stream.status_code == 200
+                evts_g = _parse_sse("".join(g_stream.iter_text()))
+            tokens_g = "".join(e["data"]["delta"] for e in evts_g if e["event"] == "token")
+            parsed_g = json.loads(tokens_g)
+            assert parsed_g["title"] == "Structured Output Architecture Guide"
+            assert parsed_g["author"] is None
     finally:
         app.dependency_overrides.clear()

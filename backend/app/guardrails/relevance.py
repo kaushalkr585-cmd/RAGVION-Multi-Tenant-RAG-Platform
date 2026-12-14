@@ -183,7 +183,10 @@ class RelevanceGate:
             # evaluate preserved dense cosine similarity!
             if chunk.dense_score is not None:
                 if overview_query:
-                    return chunk.dense_score >= self.settings.MIN_DENSE_RELEVANCE_SCORE
+                    return (
+                        chunk.dense_score >= self.settings.MIN_DENSE_RELEVANCE_SCORE
+                        or chunk.score >= 0.25
+                    )
                 ce_floor = -9.5 if compound_query else -6.5
                 return chunk.dense_score >= self.settings.MIN_DENSE_RELEVANCE_SCORE and chunk.score >= ce_floor
             return chunk.score >= (-11.5 if overview_query else (-7.5 if compound_query else -4.5))

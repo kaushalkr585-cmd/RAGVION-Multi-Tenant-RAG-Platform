@@ -10,6 +10,19 @@ import re
 from typing import TYPE_CHECKING, Any, Iterable, List, Literal, Optional
 
 from app.core.logging import get_logger
+from app.core.mode_policy import (
+    ACCEPTED_MODE_ALIASES,
+    KnowledgeModeTraceLabel,
+    MODE_POLICIES,
+    ModePolicy,
+    TRACE_LABELS,
+    build_mode_telemetry,
+    evaluate_mode_policy_compliance,
+    parse_knowledge_mode_strict,
+    resolve_mode_policy,
+    sanitize_history_for_mode,
+    strip_general_knowledge_from_strict_answer,
+)
 from app.schemas.guardrails import KnowledgeModeType
 
 if TYPE_CHECKING:
@@ -17,26 +30,8 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-KnowledgeModeTraceLabel = Literal["STRICT_DOCUMENT", "HYBRID", "GENERAL_AI"]
-
-_MODE_ALIASES: dict[str, KnowledgeModeType] = {
-    "strict_document": "strict_document",
-    "strict": "strict_document",
-    "strict_doc": "strict_document",
-    "strict_docs": "strict_document",
-    "document_only": "strict_document",
-    "hybrid_knowledge": "hybrid_knowledge",
-    "hybrid": "hybrid_knowledge",
-    "general_ai": "general_ai",
-    "general": "general_ai",
-    "general_knowledge": "general_ai",
-}
-
-_TRACE_LABELS: dict[KnowledgeModeType, KnowledgeModeTraceLabel] = {
-    "strict_document": "STRICT_DOCUMENT",
-    "hybrid_knowledge": "HYBRID",
-    "general_ai": "GENERAL_AI",
-}
+_MODE_ALIASES = ACCEPTED_MODE_ALIASES
+_TRACE_LABELS = TRACE_LABELS
 
 _GENERAL_MARKER_RE = re.compile(
     r"(?im)^\s*(?:\*\*)?general ai knowledge(?::\*\*|:)"
@@ -65,25 +60,20 @@ def normalize_knowledge_mode(
     value: Optional[str],
     default: KnowledgeModeType = "hybrid_knowledge",
 ) -> KnowledgeModeType:
-    """Normalize public/legacy knowledge mode values to canonical enum literals."""
-    if not isinstance(value, str):
+    """Normalize knowledge_mode strings; unknown non-empty strings fall back safely to strict_document."""
+    if value is None or (isinstance(value, str) and not value.strip()):
         return default
+    if not isinstance(value, str):
+        return "strict_document"
     cleaned = re.sub(r"[\s-]+", "_", value.strip().lower())
-    return _MODE_ALIASES.get(cleaned, default)
+    return _MODE_ALIASES.get(cleaned, "strict_document")
 
 
 def normalize_optional_knowledge_mode(
     value: Optional[str],
 ) -> Optional[KnowledgeModeType]:
-    """Normalize an optional request knowledge_mode field while preserving None."""
-    if value is None:
-        return None
-    if isinstance(value, str) and not value.strip():
-        return None
-    cleaned = re.sub(r"[\s-]+", "_", value.strip().lower()) if isinstance(value, str) else ""
-    if cleaned in _MODE_ALIASES:
-        return _MODE_ALIASES[cleaned]
-    return value  # type: ignore[return-value]
+    """Validate and normalize an optional request knowledge_mode field; reject unknown non-empty modes."""
+    return parse_knowledge_mode_strict(value)
 
 
 def knowledge_mode_trace_label(mode: Optional[str]) -> KnowledgeModeTraceLabel:
@@ -144,19 +134,8 @@ def is_pure_insufficient_evidence_answer(answer: str) -> bool:
 def filter_history_for_general_ai(
     history: Optional[Iterable[Any]],
 ) -> List["ChatMessage"]:
-    """Strip document-refusal boilerplate from history so General AI Mode answers freely."""
-    from app.schemas.chat import ChatMessage
-
-    cleaned: List[ChatMessage] = []
-    for turn in history or []:
-        role = getattr(turn, "role", None)
-        content = getattr(turn, "content", None)
-        if not role or not content or not str(content).strip():
-            continue
-        if role == "assistant" and is_pure_insufficient_evidence_answer(str(content)):
-            continue
-        cleaned.append(ChatMessage(role=role, content=str(content)))
-    return cleaned
+    """Strip document-refusal boilerplate and [Source N] markers from history for General AI Mode."""
+    return sanitize_history_for_mode(history, MODE_POLICIES["general_ai"])
 
 
 def resolve_rag_system_prompt(
@@ -165,27 +144,42 @@ def resolve_rag_system_prompt(
     hybrid_grounding_prompt: str,
     hybrid_mode: bool = False,
     allow_hybrid_fallback: bool = False,
+    strict_grounding_prompt: Optional[str] = None,
 ) -> str:
-    """Select the exact system prompt honoring Strict vs Hybrid knowledge rules."""
-    if hybrid_mode:
-        return hybrid_grounding_prompt
-    if not allow_hybrid_fallback:
-        return base_grounding_prompt
+    """Select the exact system prompt enforcing Strict vs Hybrid knowledge isolation."""
+    if hybrid_mode or allow_hybrid_fallback:
+        if hybrid_mode:
+            return hybrid_grounding_prompt
+        strict_rule_prefix = "3. INSUFFICIENT_EVIDENCE (Detail Absent from Context):"
+        hybrid_replacement = (
+            "3. HYBRID FALLBACK WHEN CONTEXT IS OFF-TOPIC OR MISSING:\n"
+            "   - You are running in Hybrid Knowledge Mode. If the passages in `<retrieved_context>` do not actually establish the answer:\n"
+            "   - Briefly state in one clear sentence that the uploaded documents do not contain evidence for the requested detail (NEVER emit the literal prefix `INSUFFICIENT_EVIDENCE:` and do NOT cite uploaded filenames or `[Source N]`).\n"
+            "   - Then immediately add a line starting with `General AI knowledge:` providing a helpful, accurate answer from general knowledge.\n"
+            "   - For organization-specific policies, SLAs, contractual obligations, pricing, or internal numbers absent from `<retrieved_context>`, explicitly state the actual value cannot be verified from the uploaded documents, and only share brief general context if appropriate."
+        )
+        if strict_rule_prefix in base_grounding_prompt:
+            head = base_grounding_prompt.split(strict_rule_prefix, 1)[0]
+            tail_idx = base_grounding_prompt.find("\nSECURITY RULES:")
+            tail = base_grounding_prompt[tail_idx:] if tail_idx != -1 else ""
+            return f"{head}{hybrid_replacement}\n{tail}".strip()
+        return f"{base_grounding_prompt}\n\n{hybrid_replacement}"
 
-    strict_rule_prefix = "3. INSUFFICIENT_EVIDENCE (Detail Absent from Context):"
-    hybrid_replacement = (
-        "3. HYBRID FALLBACK WHEN CONTEXT IS OFF-TOPIC OR MISSING:\n"
-        "   - You are running in Hybrid Knowledge Mode. If the passages in `<retrieved_context>` do not actually establish the answer:\n"
-        "   - Briefly state in one clear sentence that the uploaded documents do not contain evidence for the requested detail (NEVER emit the literal prefix `INSUFFICIENT_EVIDENCE:` and do NOT cite uploaded filenames or `[Source N]`).\n"
-        "   - Then immediately add a line starting with `General AI knowledge:` providing a helpful, accurate answer from general knowledge.\n"
-        "   - For organization-specific policies, SLAs, contractual obligations, pricing, or internal numbers absent from `<retrieved_context>`, explicitly state the actual value cannot be verified from the uploaded documents, and only share brief general context if appropriate."
-    )
-    if strict_rule_prefix in base_grounding_prompt:
-        head = base_grounding_prompt.split(strict_rule_prefix, 1)[0]
-        tail_idx = base_grounding_prompt.find("\nSECURITY RULES:")
-        tail = base_grounding_prompt[tail_idx:] if tail_idx != -1 else ""
-        return f"{head}{hybrid_replacement}\n{tail}".strip()
-    return f"{base_grounding_prompt}\n\n{hybrid_replacement}"
+    # Strict Document Mode: NEVER permit General AI knowledge or external fallback sections
+    if strict_grounding_prompt:
+        return strict_grounding_prompt
+    partial_marker = "2. PARTIAL / GENERAL KNOWLEDGE SEPARATION:"
+    step3_marker = "3. INSUFFICIENT_EVIDENCE (Detail Absent from Context):"
+    if partial_marker in base_grounding_prompt and step3_marker in base_grounding_prompt:
+        before = base_grounding_prompt.split(partial_marker, 1)[0]
+        after = step3_marker + base_grounding_prompt.split(step3_marker, 1)[1]
+        strict_rule2 = (
+            "2. STRICT DOCUMENT-ONLY BOUNDARY (GENERAL AI KNOWLEDGE DISABLED):\n"
+            "   - General AI knowledge, outside world facts, external code examples, and `General AI knowledge:` sections are STRICTLY FORBIDDEN.\n"
+            "   - If `<retrieved_context>` does not contain enough evidence to answer, proceed directly to INSUFFICIENT_EVIDENCE and STOP.\n"
+        )
+        return f"{before}{strict_rule2}{after}"
+    return base_grounding_prompt
 
 
 def append_knowledge_mode_trace(

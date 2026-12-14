@@ -34,6 +34,12 @@ from app.core.knowledge_mode import (
     log_knowledge_mode_decision,
     normalize_knowledge_mode,
 )
+from app.core.mode_policy import (
+    build_mode_telemetry,
+    resolve_mode_policy,
+    sanitize_history_for_mode,
+    strip_general_knowledge_from_strict_answer,
+)
 from app.intelligence.multi_retrieval import MultiQueryRetriever
 from app.intelligence.provenance import (
     has_general_knowledge_marker,
@@ -137,6 +143,21 @@ class RAGGraphState(TypedDict):
     evidence_assessment: Optional[EvidenceAssessment]
     fallback_reason: Optional[str]
     response_provenance: Optional[ResponseProvenance]
+
+    # Mode-Routing Execution Telemetry & Compliance
+    retrieval_executed: bool
+    dense_search_executed: bool
+    bm25_executed: bool
+    reranking_executed: bool
+    document_context_injected: bool
+    evidence_gate_executed: bool
+    fallback_executed: bool
+    fallback_type: str
+    generation_route: str
+    response_format: str
+    general_ai_leak_detected: bool
+    mode_telemetry: Optional[Dict[str, Any]]
+    policy_compliance: Optional[Dict[str, Any]]
 
 
 class RAGWorkflowOrchestrator:
@@ -242,9 +263,13 @@ class RAGWorkflowOrchestrator:
 
     @staticmethod
     def _route_after_relevance_gate(state: RAGGraphState) -> str:
+        policy = resolve_mode_policy(
+            state.get("knowledge_mode"), omitted_default="hybrid_knowledge"
+        )
         if state.get("unsupported_question", False):
             if (
-                state.get("allow_general_fallback", False)
+                policy.general_ai_fallback_allowed
+                and state.get("allow_general_fallback", False)
                 and not state.get("evidence_stale_note")
             ):
                 return "general_fallback"
@@ -253,9 +278,12 @@ class RAGWorkflowOrchestrator:
 
     @staticmethod
     def _route_after_output_guard(state: RAGGraphState) -> str:
+        policy = resolve_mode_policy(
+            state.get("knowledge_mode"), omitted_default="hybrid_knowledge"
+        )
         if (
             state.get("unsupported_question", False)
-            and normalize_knowledge_mode(state.get("knowledge_mode")) == "hybrid_knowledge"
+            and policy.general_ai_fallback_allowed
             and state.get("allow_general_fallback", False)
             and not state.get("force_rag", False)
             and not state.get("evidence_stale_note")
@@ -326,10 +354,17 @@ class RAGWorkflowOrchestrator:
         last_mode = state.get("cached_last_mode") or self.memory.get_last_mode(conv_id)
         tid = state.get("trace_id")
 
-        knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
-            state.get("knowledge_mode"), default="hybrid_knowledge"
+        policy = resolve_mode_policy(
+            state.get("knowledge_mode"), omitted_default="hybrid_knowledge"
         )
+        knowledge_mode: KnowledgeModeType = policy.mode
         effective_llm = state.get("generation_llm") or self.llm
+        # General AI Mode ignores active document filters/provenance to guarantee strict context isolation
+        selected_doc = (
+            False
+            if not policy.retrieval_enabled
+            else bool(state.get("document_id") or state.get("document_ids")) or (state.get("suggestion_evidence") is not None)
+        )
 
         if state.get("force_rag", False):
             if tid:
@@ -361,7 +396,7 @@ class RAGWorkflowOrchestrator:
                     query=query,
                     history=history,
                     has_user_documents=bool(state.get("has_user_documents", False)),
-                    selected_document=bool(state.get("document_id") or state.get("document_ids")) or (state.get("suggestion_evidence") is not None),
+                    selected_document=selected_doc,
                     cached_last_mode=last_mode,  # type: ignore[arg-type]
                     is_llm_live=effective_llm.is_live,
                     knowledge_mode=knowledge_mode,
@@ -371,7 +406,7 @@ class RAGWorkflowOrchestrator:
                 query=query,
                 history=history,
                 has_user_documents=bool(state.get("has_user_documents", False)),
-                selected_document=bool(state.get("document_id") or state.get("document_ids")) or (state.get("suggestion_evidence") is not None),
+                selected_document=selected_doc,
                 cached_last_mode=last_mode,  # type: ignore[arg-type]
                 is_llm_live=effective_llm.is_live,
                 knowledge_mode=knowledge_mode,
@@ -383,9 +418,9 @@ class RAGWorkflowOrchestrator:
             "knowledge_mode": knowledge_mode,
             "conversation_mode": decision.mode,
             "route_reason": decision.reason,
-            "skip_retrieval": decision.skip_retrieval,
-            "explicit_doc_intent": decision.explicit_doc_intent,
-            "allow_general_fallback": decision.allow_general_fallback,
+            "skip_retrieval": True if not policy.retrieval_enabled else decision.skip_retrieval,
+            "explicit_doc_intent": False if not policy.retrieval_enabled else decision.explicit_doc_intent,
+            "allow_general_fallback": False if not policy.general_ai_fallback_allowed else decision.allow_general_fallback,
             "uses_conversation_context": decision.uses_conversation_context,
             "execution_trace": trace,
         }
@@ -399,15 +434,12 @@ class RAGWorkflowOrchestrator:
         trace = list(state.get("execution_trace", []))
         trace.append("generation:general_chat")
         generation_llm = state.get("generation_llm") or self.llm
-        knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
-            state.get("knowledge_mode"), default="hybrid_knowledge"
+        policy = resolve_mode_policy(
+            state.get("knowledge_mode"), omitted_default="hybrid_knowledge"
         )
+        knowledge_mode: KnowledgeModeType = policy.mode
         response_history = (
-            (
-                filter_history_for_general_ai(history)
-                if knowledge_mode == "general_ai"
-                else history
-            )
+            sanitize_history_for_mode(history, policy)
             if state.get("uses_conversation_context", False)
             else []
         )
@@ -508,10 +540,27 @@ class RAGWorkflowOrchestrator:
             "fallback_reason": fallback_reason,
             "suggested_follow_ups": follow_ups,
             "execution_trace": trace,
+            "retrieval_executed": False,
+            "dense_search_executed": False,
+            "bm25_executed": False,
+            "reranking_executed": False,
+            "document_context_injected": False,
+            "evidence_gate_executed": False,
+            "fallback_executed": False,
+            "fallback_type": "none",
+            "generation_route": "general_ai_direct" if knowledge_mode == "general_ai" else "hybrid_no_docs_general",
+            "response_format": intent_spec.format_kind,
+            "general_ai_leak_detected": False,
         }
 
     async def _node_general_fallback(self, state: RAGGraphState) -> Dict[str, Any]:
         """Invoke source-aware General AI fallback after retrieval finds insufficient evidence."""
+        policy = resolve_mode_policy(
+            state.get("knowledge_mode"), omitted_default="hybrid_knowledge"
+        )
+        if not policy.general_ai_enabled:
+            # Strict defense-in-depth: Strict Docs can NEVER run general fallback
+            return await self._node_unsupported_refusal(state)
         query = state.get("sanitized_query") or state["query"]
         history = state.get("history", [])
         conv_id = state.get("conversation_id", "default")
@@ -627,6 +676,12 @@ class RAGWorkflowOrchestrator:
             "fallback_reason": fallback_reason,
             "suggested_follow_ups": follow_ups,
             "execution_trace": trace,
+            "document_context_injected": False,
+            "fallback_executed": True,
+            "fallback_type": "general_ai",
+            "generation_route": "hybrid_general_fallback",
+            "response_format": intent_spec.format_kind,
+            "general_ai_leak_detected": False,
         }
 
     async def _node_query_intelligence(self, state: RAGGraphState) -> Dict[str, Any]:
@@ -691,6 +746,20 @@ class RAGWorkflowOrchestrator:
 
     async def _node_retrieval(self, state: RAGGraphState) -> Dict[str, Any]:
         """Execute tenant-isolated retrieval matching the transformed query."""
+        policy = resolve_mode_policy(
+            state.get("knowledge_mode"), omitted_default="hybrid_knowledge"
+        )
+        if not policy.retrieval_enabled and not state.get("force_rag"):
+            return {
+                "retrieved_chunks": [],
+                "evidence_stale_note": None,
+                "execution_trace": [*list(state.get("execution_trace", [])), "retrieval:blocked_by_general_ai_policy"],
+                "retrieval_executed": False,
+                "dense_search_executed": False,
+                "bm25_executed": False,
+                "reranking_executed": False,
+            }
+
         mode = state.get("query_mode", "rewrite")
         strategy = state.get("strategy", "hybrid")
         top_k = state.get("top_k", 4)
@@ -706,10 +775,14 @@ class RAGWorkflowOrchestrator:
         trace.append(f"retrieval:{strategy}:user={user_id}")
 
         retrieved_chunks: List[RetrievedChunk] = []
+        dense_exec = strategy in ("dense", "hybrid", "hybrid_rerank")
+        bm25_exec = strategy in ("bm25", "hybrid", "hybrid_rerank")
+        rerank_exec = strategy == "hybrid_rerank" and bool(getattr(self.retriever, "reranker", None))
         sub_queries = state.get("sub_queries") or []
         eff_multi_k = max(top_k, 8) if len(sub_queries) >= 2 else top_k
 
         async def _do_search() -> List[RetrievedChunk]:
+            nonlocal dense_exec, bm25_exec, rerank_exec
             if (mode in ("decompose", "multi_query") or len(sub_queries) >= 2) and sub_queries:
                 return await self.multi_retriever.execute_multi_search(
                     queries=sub_queries,
@@ -770,7 +843,7 @@ class RAGWorkflowOrchestrator:
                             status_message=stage.get("status_message"),
                         )
 
-                def search_with_stage_metrics() -> List[RetrievedChunk]:
+                def search_with_stage_metrics():
                     return self.retriever.search_with_metrics(
                         query=active_q,
                         top_k=eff_k,
@@ -781,9 +854,13 @@ class RAGWorkflowOrchestrator:
                         workspace_id=ws_id,
                         score_threshold=threshold,
                         stage_callback=record_retrieval_stage,
-                    ).results
+                    )
 
-                return await anyio.to_thread.run_sync(search_with_stage_metrics)
+                ret_resp = await anyio.to_thread.run_sync(search_with_stage_metrics)
+                dense_exec = bool(getattr(ret_resp.metrics, "dense_search_executed", dense_exec))
+                bm25_exec = bool(getattr(ret_resp.metrics, "bm25_executed", bm25_exec))
+                rerank_exec = bool(getattr(ret_resp.metrics, "reranking_executed", rerank_exec))
+                return ret_resp.results
 
         if tid:
             with self.observability.span(tid, f"retrieval:{strategy}"):
@@ -817,6 +894,10 @@ class RAGWorkflowOrchestrator:
             "retrieved_chunks": retrieved_chunks,
             "evidence_stale_note": stale_note,
             "execution_trace": trace,
+            "retrieval_executed": True,
+            "dense_search_executed": dense_exec,
+            "bm25_executed": bm25_exec,
+            "reranking_executed": rerank_exec,
         }
 
     async def _node_relevance_gate(self, state: RAGGraphState) -> Dict[str, Any]:
@@ -884,6 +965,7 @@ class RAGWorkflowOrchestrator:
             "unsupported_question": not assessment.is_supported,
             "unsupported_reason": assessment.reason,
             "execution_trace": trace,
+            "evidence_gate_executed": True,
         }
 
     async def _node_unsupported_refusal(self, state: RAGGraphState) -> Dict[str, Any]:
@@ -906,9 +988,12 @@ class RAGWorkflowOrchestrator:
         )
         candidate_filenames = state.get("candidate_filenames") or []
         stale_note = state.get("evidence_stale_note")
-        knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
-            state.get("knowledge_mode"), default="hybrid_knowledge"
+        policy = resolve_mode_policy(
+            state.get("knowledge_mode"), omitted_default="hybrid_knowledge"
         )
+        knowledge_mode: KnowledgeModeType = policy.mode
+        leaked_general = False
+        strict_gap = not policy.general_ai_enabled
         if stale_note and not generation_llm.is_live:
             answer = f"{stale_note} {UNSUPPORTED_REFUSAL_MESSAGE}"
         elif generation_llm.is_live:
@@ -916,18 +1001,21 @@ class RAGWorkflowOrchestrator:
                 gap_query = (
                     f"{generation_query}\n\n[{stale_note}]" if stale_note else generation_query
                 )
+                gap_kw: Dict[str, Any] = {
+                    "query": gap_query,
+                    "history": sanitize_history_for_mode(response_history, policy),
+                    "available_filenames": candidate_filenames or None,
+                }
+                if "strict_mode" in inspect.signature(generation_llm.generate_conversational_gap).parameters:
+                    gap_kw["strict_mode"] = strict_gap
                 if tid:
                     with self.observability.span(tid, "conversational_gap"):
-                        answer = await generation_llm.generate_conversational_gap(
-                            query=gap_query,
-                            history=response_history,
-                            available_filenames=candidate_filenames or None,
-                        )
+                        answer = await generation_llm.generate_conversational_gap(**gap_kw)
                 else:
-                    answer = await generation_llm.generate_conversational_gap(
-                        query=gap_query,
-                        history=response_history,
-                        available_filenames=candidate_filenames or None,
+                    answer = await generation_llm.generate_conversational_gap(**gap_kw)
+                if strict_gap:
+                    answer, leaked_general = strip_general_knowledge_from_strict_answer(
+                        answer, UNSUPPORTED_REFUSAL_MESSAGE
                     )
                 self.memory.add_turn(conv_id, query, answer)
                 # Preserve RAG mode so subsequent document follow-ups continue querying documents
@@ -986,6 +1074,12 @@ class RAGWorkflowOrchestrator:
             "fallback_reason": reason,
             "suggested_follow_ups": [],
             "execution_trace": trace,
+            "document_context_injected": False,
+            "fallback_executed": False,
+            "fallback_type": "none",
+            "generation_route": "strict_insufficient_evidence" if strict_gap else "rag_insufficient_evidence",
+            "response_format": "text",
+            "general_ai_leak_detected": leaked_general,
         }
 
     async def _node_generation(self, state: RAGGraphState) -> Dict[str, Any]:
@@ -997,8 +1091,12 @@ class RAGWorkflowOrchestrator:
         trace = list(state.get("execution_trace", []))
         trace.append("generation:grounded_synthesis")
         generation_llm = state.get("generation_llm") or self.llm
+        policy = resolve_mode_policy(
+            state.get("knowledge_mode"), omitted_default="hybrid_knowledge"
+        )
+        knowledge_mode: KnowledgeModeType = policy.mode
         response_history = (
-            state.get("history", [])
+            sanitize_history_for_mode(state.get("history", []), policy)
             if state.get("uses_conversation_context", False)
             else []
         )
@@ -1016,12 +1114,9 @@ class RAGWorkflowOrchestrator:
             stale_note=state.get("evidence_stale_note"),
         )
 
-        knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
-            state.get("knowledge_mode"), default="hybrid_knowledge"
-        )
         assessment = state.get("evidence_assessment")
         allow_hybrid_fallback = bool(
-            knowledge_mode == "hybrid_knowledge"
+            policy.general_ai_fallback_allowed
             and not state.get("force_rag", False)
             and state.get("allow_general_fallback", False)
             and not state.get("evidence_stale_note")
@@ -1075,6 +1170,14 @@ class RAGWorkflowOrchestrator:
                 answer = json_res.normalized_text
                 trace.append("json_validated:valid")
 
+        leaked_general = False
+        if not policy.general_ai_enabled:
+            answer, leaked_general = strip_general_knowledge_from_strict_answer(
+                answer, UNSUPPORTED_REFUSAL_MESSAGE
+            )
+            if leaked_general:
+                trace.append("strict_policy:stripped_general_knowledge")
+
         follow_ups = []
         if not state.get("skip_follow_up_generation", False):
             follow_ups = await self.memory.suggest_follow_ups(
@@ -1097,6 +1200,16 @@ class RAGWorkflowOrchestrator:
             "uses_conversation_context": state.get("uses_conversation_context", False),
             "suggested_follow_ups": follow_ups,
             "execution_trace": trace,
+            "document_context_injected": bool(chunks),
+            "fallback_executed": False,
+            "fallback_type": "none",
+            "generation_route": (
+                "hybrid_supplemented"
+                if use_hybrid_prompt
+                else ("strict_document_grounded" if not policy.general_ai_enabled else "hybrid_document_grounded")
+            ),
+            "response_format": intent_spec.format_kind,
+            "general_ai_leak_detected": leaked_general,
         }
 
     async def _node_output_guard(self, state: RAGGraphState) -> Dict[str, Any]:
@@ -1229,6 +1342,19 @@ class RAGWorkflowOrchestrator:
         input_state.setdefault("skip_follow_up_generation", False)
         input_state.setdefault("uses_conversation_context", False)
         input_state.setdefault("generation_llm", None)
+        input_state.setdefault("retrieval_executed", False)
+        input_state.setdefault("dense_search_executed", False)
+        input_state.setdefault("bm25_executed", False)
+        input_state.setdefault("reranking_executed", False)
+        input_state.setdefault("document_context_injected", False)
+        input_state.setdefault("evidence_gate_executed", False)
+        input_state.setdefault("fallback_executed", False)
+        input_state.setdefault("fallback_type", "none")
+        input_state.setdefault("generation_route", "unknown")
+        input_state.setdefault("response_format", "text")
+        input_state.setdefault("general_ai_leak_detected", False)
+        input_state.setdefault("mode_telemetry", None)
+        input_state.setdefault("policy_compliance", None)
         trace_model = getattr(
             input_state.get("generation_llm") or self.llm, "model", self.llm.model
         )
@@ -1270,13 +1396,61 @@ class RAGWorkflowOrchestrator:
             )
             raise
 
-        # Finalize root trace with token accounting
-        self.observability.finalize_trace(
+        policy = resolve_mode_policy(
+            final_state.get("knowledge_mode") or input_state.get("knowledge_mode"),
+            omitted_default="hybrid_knowledge",
+        )
+        ev_assess = final_state.get("evidence_assessment")
+        ev_suff = (
+            ev_assess.evidence_level
+            if ev_assess is not None and final_state.get("evidence_gate_executed")
+            else ("insufficient" if final_state.get("unsupported_question") else "not_applicable")
+        )
+        rep = final_state.get("guardrail_report")
+        resp_mode = rep.response_mode if rep is not None else None
+        cits = final_state.get("citations") or []
+        req_format = str(final_state.get("response_format") or "text")
+        if req_format == "prose":
+            req_format = "text"
+        mode_tele = build_mode_telemetry(
+            policy=policy,
+            retrieval_executed=bool(final_state.get("retrieval_executed", False)),
+            dense_search_executed=bool(final_state.get("dense_search_executed", False)),
+            bm25_executed=bool(final_state.get("bm25_executed", False)),
+            reranking_executed=bool(final_state.get("reranking_executed", False)),
+            document_context_injected=bool(final_state.get("document_context_injected", False)),
+            evidence_gate_executed=bool(final_state.get("evidence_gate_executed", False)),
+            evidence_sufficiency=ev_suff,
+            generation_route=str(final_state.get("generation_route") or final_state.get("route_reason") or "unknown"),
+            fallback_executed=bool(final_state.get("fallback_executed", False)),
+            fallback_type="general_ai" if final_state.get("fallback_executed") else "none",
+            citations_enabled=bool(
+                policy.citations_required
+                and (bool(cits) or resp_mode == "DOCUMENT_GROUNDED")
+                and req_format != "json"
+            ),
+            response_format=req_format,
+            total_latency_ms=0.0,
+            has_workspace_documents=bool(input_state.get("has_user_documents", False)),
+            strategy=str(input_state.get("strategy", "hybrid")),
+            citations_count=len(cits),
+            response_mode=resp_mode,
+            document_warnings_present=bool(resp_mode == "INSUFFICIENT_EVIDENCE"),
+            general_ai_leak_detected=bool(final_state.get("general_ai_leak_detected", False)),
+            blocked_by_input_guard=not bool(final_state.get("input_safe", True)),
+        )
+
+        # Finalize root trace with token accounting + policy compliance evaluation
+        completed_trace = self.observability.finalize_trace(
             trace_id=trace_record.trace_id,
             prompt_text=input_state.get("query", ""),
             output_text=final_state.get("answer", ""),
             model=trace_model,
+            mode_telemetry=mode_tele,
         )
+        if completed_trace and completed_trace.mode_telemetry:
+            final_state["mode_telemetry"] = completed_trace.mode_telemetry
+            final_state["policy_compliance"] = completed_trace.policy_compliance
 
         final_state["trace_id"] = trace_record.trace_id
         return final_state

@@ -3,7 +3,7 @@
 Defines Pydantic schemas for queries, retrieved context chunks, and LLM responses.
 """
 
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from uuid import uuid4
 from pydantic import BaseModel, Field, field_validator
 
@@ -236,6 +236,14 @@ class ChatResponse(BaseModel):
     variant_name: Optional[str] = Field(
         default=None,
         description="Assigned A/B experiment variant name (e.g. 'control_hybrid', 'challenger_rerank')",
+    )
+    mode_telemetry: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Actual per-turn knowledge-mode execution telemetry for observability",
+    )
+    policy_compliance: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Evaluated knowledge-mode policy compliance and violation summary",
     )
 
 

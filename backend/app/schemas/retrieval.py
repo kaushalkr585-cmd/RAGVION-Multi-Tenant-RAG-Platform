@@ -50,6 +50,9 @@ class RetrievalMetrics(BaseModel):
     dense_latency_ms: Optional[float] = Field(default=None)
     bm25_latency_ms: Optional[float] = Field(default=None)
     rerank_latency_ms: Optional[float] = Field(default=None)
+    dense_search_executed: bool = Field(default=False)
+    bm25_executed: bool = Field(default=False)
+    reranking_executed: bool = Field(default=False)
 
 
 class RetrievalResponse(BaseModel):

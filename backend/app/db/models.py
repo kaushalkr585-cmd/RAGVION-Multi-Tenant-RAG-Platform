@@ -750,6 +750,12 @@ class TraceLogRecord(Base):
     retrieval_results_json: Mapped[List[Dict[str, Any]]] = mapped_column(
         JSON, default=list, nullable=False
     )
+    metadata_json: Mapped[Dict[str, Any]] = mapped_column(
+        JSON, default=dict, nullable=False
+    )
+    tags_json: Mapped[List[str]] = mapped_column(
+        JSON, default=list, nullable=False
+    )
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     completion_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

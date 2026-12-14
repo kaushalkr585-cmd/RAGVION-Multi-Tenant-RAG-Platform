@@ -341,9 +341,10 @@ def build_format_directive(spec: ResponseIntentSpec, knowledge_mode: str = "hybr
     if spec.wants_examples or spec.wants_code:
         if knowledge_mode == "strict_document":
             directives.append(
-                "EXAMPLES / CODE: Include concrete practical examples or code snippets requested by the user. "
-                "Use examples directly from the documents if present; if adding an illustrative example to explain a documented concept clearly, "
-                "explicitly label it as an 'Illustrative example:' so it is clearly distinguished from document claims."
+                "EXAMPLES / CODE (STRICT DOCS): Only provide examples or code that appear in or directly "
+                "illustrate facts explicitly established inside <retrieved_context>. Do NOT fall back to General AI "
+                "knowledge or write ungrounded programs/implementations not covered by the retrieved passages; "
+                "return INSUFFICIENT_EVIDENCE if the documents lack support."
             )
         else:
             directives.append(

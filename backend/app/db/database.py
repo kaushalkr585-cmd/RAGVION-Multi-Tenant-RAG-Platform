@@ -146,6 +146,21 @@ def init_db() -> None:
                     )
                 except Exception:
                     pass
+    if inspector.has_table("trace_logs"):
+        from sqlalchemy import text as sa_text
+
+        existing_trace_cols = {c["name"] for c in inspector.get_columns("trace_logs")}
+        with engine.begin() as conn:
+            if "metadata_json" not in existing_trace_cols:
+                try:
+                    conn.execute(sa_text("ALTER TABLE trace_logs ADD COLUMN metadata_json JSON NOT NULL DEFAULT '{}'"))
+                except Exception:
+                    pass
+            if "tags_json" not in existing_trace_cols:
+                try:
+                    conn.execute(sa_text("ALTER TABLE trace_logs ADD COLUMN tags_json JSON NOT NULL DEFAULT '[]'"))
+                except Exception:
+                    pass
     inspector = sa_inspect(engine)
     for table in Base.metadata.tables.values():
         try:

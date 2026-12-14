@@ -5,7 +5,7 @@ from typing import List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 from app.chunking.factory import ChunkingStrategy
-from app.core.knowledge_mode import normalize_knowledge_mode
+from app.core.knowledge_mode import parse_knowledge_mode_strict
 from app.schemas.chat import KnowledgeModeType, QueryModeType, RetrievalStrategyType
 
 
@@ -24,7 +24,8 @@ class RagvionPreferences(BaseModel):
     @field_validator("knowledge_mode", mode="before")
     @classmethod
     def _normalize_knowledge_mode(cls, value: Optional[str]) -> KnowledgeModeType:
-        return normalize_knowledge_mode(value, default="hybrid_knowledge")
+        parsed = parse_knowledge_mode_strict(value)
+        return parsed or "hybrid_knowledge"
     mask_pii_in_traces: bool = Field(default=True)
     enable_streaming: bool = Field(default=True)
     participate_ab_tests: bool = Field(default=True)

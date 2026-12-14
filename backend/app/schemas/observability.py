@@ -58,6 +58,8 @@ class TraceRecord(BaseModel):
     spans: List[TraceSpan] = Field(default_factory=list)
     tags: List[str] = Field(default_factory=list)
     metadata: Dict[str, Any] = Field(default_factory=dict)
+    mode_telemetry: Optional[Dict[str, Any]] = Field(default=None)
+    policy_compliance: Optional[Dict[str, Any]] = Field(default=None)
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
     user_feedback_score: Optional[float] = Field(default=None, description="User rating: 1.0 (thumbs up), 0.0 (down)")
     user_feedback_comment: Optional[str] = Field(default=None)

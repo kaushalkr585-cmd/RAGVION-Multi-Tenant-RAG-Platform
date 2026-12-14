@@ -21,6 +21,7 @@ import uuid
 from sqlalchemy import func
 
 from app.core.config import get_settings
+from app.core.mode_policy import evaluate_mode_policy_compliance
 from app.db.database import SessionLocal
 from app.db.models import TraceLogRecord, User
 from app.schemas.observability import (
@@ -175,6 +176,11 @@ class LangfuseObservabilityService:
                     return
                 row = db.query(TraceLogRecord).filter(TraceLogRecord.id == trace.trace_id).first()
                 stages = [s.model_dump() for s in trace.spans]
+                meta_payload = PIIMasker.mask_payload(dict(trace.metadata or {})) if self.mask_pii else dict(trace.metadata or {})
+                if trace.mode_telemetry is not None:
+                    meta_payload["mode_telemetry"] = trace.mode_telemetry
+                if trace.policy_compliance is not None:
+                    meta_payload["policy_compliance"] = trace.policy_compliance
                 if not row:
                     row = TraceLogRecord(
                         id=trace.trace_id,
@@ -185,6 +191,8 @@ class LangfuseObservabilityService:
                         total_duration_ms=trace.total_duration_ms,
                         stages_json=stages,
                         retrieval_results_json=[],
+                        metadata_json=meta_payload,
+                        tags_json=list(trace.tags or []),
                         prompt_tokens=trace.token_usage.prompt_tokens,
                         completion_tokens=trace.token_usage.completion_tokens,
                         total_tokens=trace.token_usage.total_tokens,
@@ -199,6 +207,8 @@ class LangfuseObservabilityService:
                     row.status = trace.status
                     row.error_details = trace.error_details or next((s.status_message for s in trace.spans if s.status_message), None)
                     row.stages_json = stages
+                    row.metadata_json = meta_payload
+                    row.tags_json = list(trace.tags or [])
                     row.prompt_tokens = trace.token_usage.prompt_tokens
                     row.completion_tokens = trace.token_usage.completion_tokens
                     row.total_tokens = trace.token_usage.total_tokens
@@ -301,6 +311,49 @@ class LangfuseObservabilityService:
         trace.spans.append(span_obj)
         return span_obj
 
+    def record_mode_telemetry(
+        self,
+        trace_id: Optional[str],
+        mode_telemetry: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Attach verified mode-routing execution telemetry and compliance status to a trace."""
+        if not trace_id:
+            return evaluate_mode_policy_compliance(mode_telemetry)
+        compliance = evaluate_mode_policy_compliance(mode_telemetry)
+        trace = self._in_memory_traces.get(trace_id)
+        if trace:
+            clean_telemetry = dict(mode_telemetry)
+            if self.mask_pii:
+                clean_telemetry = PIIMasker.mask_payload(clean_telemetry)
+            trace.mode_telemetry = clean_telemetry
+            trace.policy_compliance = compliance
+            trace.metadata.update(
+                {
+                    "selected_mode": clean_telemetry.get("selected_mode"),
+                    "retrieval_executed": clean_telemetry.get("retrieval_executed"),
+                    "dense_search_executed": clean_telemetry.get("dense_search_executed"),
+                    "bm25_executed": clean_telemetry.get("bm25_executed"),
+                    "reranking_executed": clean_telemetry.get("reranking_executed"),
+                    "general_ai_enabled": clean_telemetry.get("general_ai_enabled"),
+                    "document_context_injected": clean_telemetry.get("document_context_injected"),
+                    "evidence_gate_executed": clean_telemetry.get("evidence_gate_executed"),
+                    "evidence_sufficiency": clean_telemetry.get("evidence_sufficiency"),
+                    "generation_route": clean_telemetry.get("generation_route"),
+                    "fallback_executed": clean_telemetry.get("fallback_executed"),
+                    "fallback_type": clean_telemetry.get("fallback_type"),
+                    "citations_enabled": clean_telemetry.get("citations_enabled"),
+                    "response_format": clean_telemetry.get("response_format"),
+                    "total_latency": clean_telemetry.get("total_latency"),
+                    "compliance_status": compliance.get("status"),
+                }
+            )
+            mode_tag = f"mode:{clean_telemetry.get('selected_mode', 'unknown')}"
+            comp_tag = f"policy:{compliance.get('status', 'passed')}"
+            for tag in (mode_tag, comp_tag):
+                if tag not in trace.tags:
+                    trace.tags.append(tag)
+        return compliance
+
     def finalize_trace(
         self,
         trace_id: str,
@@ -308,8 +361,9 @@ class LangfuseObservabilityService:
         output_text: str = "",
         model: Optional[str] = None,
         status: Optional[str] = None,
+        mode_telemetry: Optional[Dict[str, Any]] = None,
     ) -> Optional[TraceRecord]:
-        """Complete a trace, calculate tokens & cost, and sync to Langfuse cloud if configured."""
+        """Complete a trace, evaluate mode policy compliance, calculate tokens & cost, and persist."""
         trace = self._in_memory_traces.get(trace_id)
         if not trace:
             return None
@@ -321,6 +375,15 @@ class LangfuseObservabilityService:
         trace.total_duration_ms = max(wall_dur, 0.0)
         trace.status = status or ("failed" if any(s.level == "ERROR" for s in trace.spans) else "completed")
         trace.error_details = next((s.status_message for s in trace.spans if s.status_message), None)
+
+        effective_telemetry = mode_telemetry or trace.mode_telemetry
+        if isinstance(effective_telemetry, dict):
+            updated_tele = dict(effective_telemetry)
+            if not updated_tele.get("total_latency") or trace.total_duration_ms > 0:
+                updated_tele["total_latency"] = round(
+                    max(float(updated_tele.get("total_latency") or 0.0), trace.total_duration_ms), 2
+                )
+            self.record_mode_telemetry(trace_id, updated_tele)
 
         # Estimate token usage from prompt and output text
         p_tokens = self.estimate_tokens(prompt_text)
@@ -368,6 +431,12 @@ class LangfuseObservabilityService:
 
     def _row_to_trace(self, row: TraceLogRecord) -> TraceRecord:
         spans = [TraceSpan(**s) for s in (row.stages_json or [])]
+        raw_meta = dict(getattr(row, "metadata_json", None) or {})
+        raw_tags = list(getattr(row, "tags_json", None) or [])
+        mode_tele = raw_meta.pop("mode_telemetry", None)
+        policy_comp = raw_meta.pop("policy_compliance", None)
+        if isinstance(mode_tele, dict) and not isinstance(policy_comp, dict):
+            policy_comp = evaluate_mode_policy_compliance(mode_tele)
         return TraceRecord(
             trace_id=row.id,
             name=row.name,
@@ -379,6 +448,10 @@ class LangfuseObservabilityService:
             error_details=row.error_details,
             total_duration_ms=row.total_duration_ms,
             spans=spans,
+            tags=raw_tags,
+            metadata=raw_meta,
+            mode_telemetry=mode_tele if isinstance(mode_tele, dict) else None,
+            policy_compliance=policy_comp if isinstance(policy_comp, dict) else None,
             token_usage=TokenUsage(
                 prompt_tokens=row.prompt_tokens,
                 completion_tokens=row.completion_tokens,
@@ -408,8 +481,52 @@ class LangfuseObservabilityService:
             pass
         return None
 
-    def list_traces(self, limit: int = 50, user_id: Optional[str] = None) -> List[TraceRecord]:
-        """Return recently recorded traces from DB + active cache."""
+    @staticmethod
+    def _matches_trace_filters(
+        trace: TraceRecord,
+        *,
+        mode: Optional[str] = None,
+        compliance: Optional[str] = None,
+        evidence_sufficiency: Optional[str] = None,
+        fallback_executed: Optional[bool] = None,
+    ) -> bool:
+        tele = trace.mode_telemetry if isinstance(trace.mode_telemetry, dict) else {}
+        comp = trace.policy_compliance if isinstance(trace.policy_compliance, dict) else {}
+        if mode:
+            wanted = mode.strip().lower()
+            actual_sel = str(tele.get("selected_mode") or "").lower()
+            actual_can = str(tele.get("canonical_mode") or "").lower()
+            if wanted not in (actual_sel, actual_can):
+                if wanted in ("strict_docs", "strict_document") and actual_sel != "strict_docs":
+                    return False
+                if wanted in ("hybrid", "hybrid_knowledge") and actual_sel != "hybrid":
+                    return False
+                if wanted == "general_ai" and actual_sel != "general_ai":
+                    return False
+        if compliance:
+            if str(comp.get("status") or "").lower() != compliance.strip().lower():
+                return False
+        if evidence_sufficiency:
+            if str(tele.get("evidence_sufficiency") or "").lower() != evidence_sufficiency.strip().lower():
+                return False
+        if fallback_executed is not None:
+            if bool(tele.get("fallback_executed", False)) != bool(fallback_executed):
+                return False
+        return True
+
+    def list_traces(
+        self,
+        limit: int = 50,
+        user_id: Optional[str] = None,
+        mode: Optional[str] = None,
+        compliance: Optional[str] = None,
+        evidence_sufficiency: Optional[str] = None,
+        fallback_executed: Optional[bool] = None,
+    ) -> List[TraceRecord]:
+        """Return recently recorded traces from DB + active cache with optional mode/compliance filters."""
+        has_filters = any(v is not None and v != "" for v in (mode, compliance, evidence_sufficiency, fallback_executed))
+        fetch_limit = max(limit * 4, 200) if has_filters else limit
+        records: List[TraceRecord] = []
         if user_id:
             try:
                 with SessionLocal() as db:
@@ -417,28 +534,44 @@ class LangfuseObservabilityService:
                         db.query(TraceLogRecord)
                         .filter(TraceLogRecord.owner_id == user_id)
                         .order_by(TraceLogRecord.created_at.desc())
-                        .limit(limit)
+                        .limit(fetch_limit)
                         .all()
                     )
                     if rows:
-                        return [self._row_to_trace(r) for r in reversed(rows)]
+                        records = [self._row_to_trace(r) for r in reversed(rows)]
             except Exception:
                 pass
-            return [t for t in self._in_memory_traces.values() if t.user_id == user_id][-limit:]
+            if not records:
+                records = [t for t in self._in_memory_traces.values() if t.user_id == user_id][-fetch_limit:]
+        else:
+            try:
+                with SessionLocal() as db:
+                    rows = (
+                        db.query(TraceLogRecord)
+                        .order_by(TraceLogRecord.created_at.desc())
+                        .limit(fetch_limit)
+                        .all()
+                    )
+                    if rows:
+                        records = [self._row_to_trace(r) for r in reversed(rows)]
+            except Exception:
+                pass
+            if not records:
+                records = list(self._in_memory_traces.values())[-fetch_limit:]
 
-        try:
-            with SessionLocal() as db:
-                rows = (
-                    db.query(TraceLogRecord)
-                    .order_by(TraceLogRecord.created_at.desc())
-                    .limit(limit)
-                    .all()
+        if has_filters:
+            records = [
+                t
+                for t in records
+                if self._matches_trace_filters(
+                    t,
+                    mode=mode,
+                    compliance=compliance,
+                    evidence_sufficiency=evidence_sufficiency,
+                    fallback_executed=fallback_executed,
                 )
-                if rows:
-                    return [self._row_to_trace(r) for r in reversed(rows)]
-        except Exception:
-            pass
-        return list(self._in_memory_traces.values())[-limit:]
+            ]
+        return records[-limit:]
 
     def get_stats(self, user_id: Optional[str] = None) -> ObservabilityStats:
         """Compute aggregated operational metrics scoped optionally by user_id."""

@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import ts from "typescript";
+
+const complianceSource = await readFile(new URL("../src/lib/traceCompliance.ts", import.meta.url), "utf8");
+const compiled = ts.transpileModule(complianceSource, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const mod = await import(
+  `data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`
+);
+
+const {
+  buildSanitizedTraceMetadataView,
+  computeTraceFilterCounts,
+  evaluateTraceCompliance,
+  extractModeTelemetry,
+  filterTraces,
+  summarizeTraceComplianceMetrics,
+} = mod;
+
+function makeTrace(id, overrides = {}) {
+  return {
+    trace_id: id,
+    name: "rag_stream_pipeline",
+    user_id: "u1",
+    start_time: new Date().toISOString(),
+    total_duration_ms: 140,
+    spans: [],
+    token_usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30, estimated_cost_usd: 0 },
+    mode_telemetry: {
+      selected_mode: "strict_document",
+      effective_mode: "strict_document",
+      policy_id: "strict_docs",
+      mode_label: "STRICT_DOCUMENT",
+      retrieval_executed: true,
+      dense_search_executed: true,
+      bm25_executed: true,
+      reranking_executed: true,
+      document_context_injected: true,
+      evidence_gate_executed: true,
+      evidence_sufficiency: "sufficient",
+      generation_route: "strict_rag",
+      fallback_executed: false,
+      fallback_type: "none",
+      citations_enabled: true,
+      citations_count: 2,
+      response_format: "text",
+      response_mode: "DOCUMENT_GROUNDED",
+      total_latency_ms: 140,
+      has_workspace_documents: true,
+      strategy: "hybrid_rerank",
+      ...overrides,
+    },
+  };
+}
+
+test("evaluates compliant Strict Docs, General AI, and Hybrid traces as passed", () => {
+  const tStrict = makeTrace("strict-ok");
+  assert.equal(evaluateTraceCompliance(tStrict).status, "passed");
+
+  const tGeneral = makeTrace("gen-ok", {
+    selected_mode: "general_ai",
+    effective_mode: "general_ai",
+    policy_id: "general_ai",
+    mode_label: "GENERAL_AI",
+    retrieval_executed: false,
+    dense_search_executed: false,
+    bm25_executed: false,
+    reranking_executed: false,
+    document_context_injected: false,
+    evidence_gate_executed: false,
+    evidence_sufficiency: "not_applicable",
+    generation_route: "general_ai_direct",
+    fallback_executed: false,
+    citations_enabled: false,
+    citations_count: 0,
+    response_mode: "GENERAL_KNOWLEDGE",
+  });
+  assert.equal(evaluateTraceCompliance(tGeneral).status, "passed");
+
+  const tHybrid = makeTrace("hyb-ok", {
+    selected_mode: "hybrid_knowledge",
+    effective_mode: "hybrid_knowledge",
+    policy_id: "hybrid",
+    mode_label: "HYBRID",
+    evidence_sufficiency: "insufficient",
+    generation_route: "hybrid_general_fallback",
+    fallback_executed: true,
+    fallback_type: "general_ai_fallback",
+    citations_enabled: false,
+    citations_count: 0,
+    response_mode: "GENERAL_KNOWLEDGE",
+  });
+  assert.equal(evaluateTraceCompliance(tHybrid).status, "passed");
+});
+
+test("detects critical violations and warnings accurately and redacts secrets in inspector", () => {
+  const tStrictLeak = makeTrace("strict-bad", { fallback_executed: true, general_ai_leak_detected: true });
+  const cStrictBad = evaluateTraceCompliance(tStrictLeak);
+  assert.equal(cStrictBad.status, "critical");
+  assert.ok(cStrictBad.critical_count >= 2);
+
+  const tGenLeak = makeTrace("gen-bad", {
+    selected_mode: "general_ai",
+    effective_mode: "general_ai",
+    policy_id: "general_ai",
+    mode_label: "GENERAL_AI",
+    retrieval_executed: true,
+    dense_search_executed: true,
+    document_context_injected: true,
+    document_warnings_present: true,
+    response_mode: "INSUFFICIENT_EVIDENCE",
+  });
+  assert.equal(evaluateTraceCompliance(tGenLeak).status, "critical");
+
+  const tMissingTele = {
+    trace_id: "legacy-1",
+    name: "legacy",
+    user_id: "u1",
+    start_time: new Date().toISOString(),
+    total_duration_ms: 80,
+    spans: [],
+    token_usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, estimated_cost_usd: 0 },
+  };
+  assert.equal(evaluateTraceCompliance(tMissingTele).status, "warning");
+  assert.equal(extractModeTelemetry(tMissingTele), null);
+
+  const all = [tStrictLeak, tGenLeak, tMissingTele, makeTrace("strict-ok")];
+  const counts = computeTraceFilterCounts(all);
+  assert.equal(counts.all, 4);
+  assert.equal(counts.critical, 2);
+  assert.equal(counts.passed, 1);
+  assert.equal(counts.warning, 1);
+  assert.equal(filterTraces(all, "critical").length, 2);
+  assert.equal(filterTraces(all, "general_ai").length, 1);
+
+  const summary = summarizeTraceComplianceMetrics(all);
+  assert.equal(summary.complianceRatePct, 50);
+
+  const sensitiveTrace = makeTrace("secret-check");
+  sensitiveTrace.metadata = {
+    api_key: "gsk_secret_123",
+    system_prompt: "PRIVATE PROMPT",
+    chunk_text: "RAW CHUNK",
+    safe_field: "visible",
+  };
+  const sanitized = buildSanitizedTraceMetadataView(sensitiveTrace);
+  assert.equal(sanitized.extra_metadata.api_key, "[redacted]");
+  assert.equal(sanitized.extra_metadata.system_prompt, "[redacted]");
+  assert.equal(sanitized.extra_metadata.chunk_text, "[redacted]");
+  assert.equal(sanitized.extra_metadata.safe_field, "visible");
+});

@@ -2,8 +2,10 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import {
+  AlertCircle,
   AlertTriangle,
   Check,
+  CheckCircle2,
   Copy,
   ChevronDown,
   ChevronRight,
@@ -13,6 +15,7 @@ import {
   Play,
   Plus,
   Pencil,
+  Shield,
   Trash2,
   Upload,
   XCircle,
@@ -22,6 +25,16 @@ import {
   normalizeLifecycleStatus,
   normalizeStrategyProgress,
 } from "@/lib/evaluationSync";
+import {
+  TraceFilterOption,
+  buildSanitizedTraceMetadataView,
+  computeTraceFilterCounts,
+  evaluateTraceCompliance,
+  extractModeTelemetry,
+  filterTraces,
+  formatModeDisplayLabel,
+  summarizeTraceComplianceMetrics,
+} from "@/lib/traceCompliance";
 import {
   BenchmarkRunResponse,
   EvaluationDataset,
@@ -279,6 +292,8 @@ export function TelemetryView({
     return () => window.clearInterval(timer);
   }, [benchmarkLoading, benchmarkProgress?.status]);
   const [selectedTraceId, setSelectedTraceId] = useState<string>("");
+  const [traceFilter, setTraceFilter] = useState<TraceFilterOption>("all");
+  const [showTraceDetails, setShowTraceDetails] = useState(false);
   const [expandedSpanId, setExpandedSpanId] = useState<string | null>(null);
   const [expandedQueryId, setExpandedQueryId] = useState<string | null>(null);
   const [showBuilder, setShowBuilder] = useState(false);
@@ -301,8 +316,15 @@ export function TelemetryView({
   const [datasetUploadError, setDatasetUploadError] = useState<string | null>(null);
   const uploadDatasetInputRef = useRef<HTMLInputElement>(null);
 
+  const traceFilterCounts = computeTraceFilterCounts(traces);
+  const traceComplianceSummary = summarizeTraceComplianceMetrics(traces);
+  const filteredTraces = filterTraces(traces, traceFilter);
   const activeTrace =
-    traces.find((t) => t.trace_id === selectedTraceId) || traces[traces.length - 1] || null;
+    filteredTraces.find((t) => t.trace_id === selectedTraceId) ||
+    filteredTraces[filteredTraces.length - 1] ||
+    null;
+  const activeTelemetry = extractModeTelemetry(activeTrace);
+  const activeCompliance = activeTrace ? evaluateTraceCompliance(activeTrace) : null;
   const maxTraceSpanDuration = activeTrace?.spans.reduce(
     (maxDuration, span) => Math.max(maxDuration, span.duration_ms),
     0,
@@ -1238,11 +1260,11 @@ export function TelemetryView({
           )}
         </section>
 
-      {/* Session / Persisted Trace Waterfall */}
+      {/* Session / Persisted Trace Waterfall & Mode Routing Verification */}
       <div className="min-w-0">
         <section className={`${surfaceClass} min-w-0 overflow-hidden`}>
           <div className={subHeaderClass}>
-            <div className="flex items-baseline gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               <h2 className="text-[13.5px] font-semibold text-ink m-0">
                 {isGuest ? "Session Trace Waterfall" : "Persisted Trace Waterfall"}
               </h2>
@@ -1251,8 +1273,26 @@ export function TelemetryView({
                   {formatDurationMs(activeTrace.total_duration_ms)}
                 </span>
               )}
+              {traceComplianceSummary.total > 0 && (
+                <span
+                  className={`inline-flex items-center gap-1 text-[10.5px] font-mono px-2 py-0.5 rounded-full border ${
+                    traceComplianceSummary.criticalCount > 0
+                      ? "bg-red-500/10 text-red-500 border-red-500/25"
+                      : traceComplianceSummary.warningCount > 0
+                        ? "bg-amber-500/10 text-amber-500 border-amber-500/25"
+                        : "bg-emerald-500/10 text-emerald-500 border-emerald-500/25"
+                  }`}
+                >
+                  <Shield className="w-3 h-3" />
+                  {traceComplianceSummary.criticalCount > 0
+                    ? `${traceComplianceSummary.criticalCount} critical violation${traceComplianceSummary.criticalCount === 1 ? "" : "s"}`
+                    : traceComplianceSummary.warningCount > 0
+                      ? `${traceComplianceSummary.warningCount} warning${traceComplianceSummary.warningCount === 1 ? "" : "s"}`
+                      : `${traceComplianceSummary.passedCount}/${traceComplianceSummary.total} compliant`}
+                </span>
+              )}
             </div>
-            {traces.length > 0 && (
+            {filteredTraces.length > 0 && (
               <select
                 aria-label="Select execution trace"
                 value={activeTrace?.trace_id || ""}
@@ -1260,30 +1300,230 @@ export function TelemetryView({
                   setSelectedTraceId(e.target.value);
                   setExpandedSpanId(null);
                 }}
-                className="h-7 px-2 rounded-md bg-alabaster border border-black/[0.1] dark:border-white/[0.1] font-mono text-[11px] text-ink max-w-full sm:max-w-[220px] min-w-0 truncate outline-none"
+                className="h-7 px-2 rounded-md bg-alabaster border border-black/[0.1] dark:border-white/[0.1] font-mono text-[11px] text-ink max-w-full sm:max-w-[280px] min-w-0 truncate outline-none"
               >
-                {traces.map((t) => (
-                  <option key={t.trace_id} value={t.trace_id}>
-                    {t.trace_id.slice(0, 14)} ({t.total_duration_ms.toFixed(0)} ms)
-                  </option>
-                ))}
+                {filteredTraces.map((t) => {
+                  const tele = extractModeTelemetry(t);
+                  const comp = evaluateTraceCompliance(t);
+                  const modeTag = tele ? formatModeDisplayLabel(tele.selected_mode) : "Trace";
+                  const statusTag =
+                    comp.status === "critical"
+                      ? "CRITICAL"
+                      : comp.status === "warning"
+                        ? "WARN"
+                        : "PASS";
+                  return (
+                    <option key={t.trace_id} value={t.trace_id}>
+                      [{modeTag} · {statusTag}] {t.trace_id.slice(0, 12)} ({t.total_duration_ms.toFixed(0)} ms)
+                    </option>
+                  );
+                })}
               </select>
             )}
           </div>
 
+          {traces.length > 0 && (
+            <div
+              role="region"
+              aria-label="Trace policy filters"
+              className="px-4 py-2 border-b border-black/[0.05] dark:border-white/[0.06] flex flex-wrap items-center gap-1.5"
+            >
+              {(
+                [
+                  { id: "all", label: "All Traces" },
+                  { id: "strict_document", label: "Strict Docs" },
+                  { id: "hybrid_knowledge", label: "Hybrid" },
+                  { id: "general_ai", label: "General AI" },
+                  { id: "passed", label: "Passed" },
+                  { id: "critical", label: "Violations" },
+                  { id: "warning", label: "Warnings" },
+                  { id: "insufficient_evidence", label: "Insufficient Evidence" },
+                  { id: "fallback_executed", label: "Fallback" },
+                ] as Array<{ id: TraceFilterOption; label: string }>
+              ).map((item) => {
+                const count = traceFilterCounts[item.id];
+                const isActive = traceFilter === item.id;
+                const isViolationPill = item.id === "critical" && count > 0;
+                const isWarningPill = item.id === "warning" && count > 0;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-pressed={isActive}
+                    onClick={() => {
+                      setTraceFilter(item.id);
+                      setExpandedSpanId(null);
+                    }}
+                    className={`h-6 px-2 rounded-md text-[10.5px] font-mono inline-flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                      isActive
+                        ? "bg-obsidian text-alabaster border-obsidian dark:border-white/20"
+                        : isViolationPill
+                          ? "bg-red-500/[0.08] text-red-500 border-red-500/25 hover:bg-red-500/[0.14]"
+                          : isWarningPill
+                            ? "bg-amber-500/[0.08] text-amber-500 border-amber-500/25 hover:bg-amber-500/[0.14]"
+                            : "bg-black/[0.02] dark:bg-white/[0.03] text-muted hover:text-ink border-black/[0.07] dark:border-white/[0.08]"
+                    }`}
+                  >
+                    <span>{item.label}</span>
+                    <span className="tabular-nums opacity-75">{count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {!activeTrace ? (
             <div className="px-4 py-6 text-xs text-muted">
-              No execution traces recorded yet. Submit a query in Ask to inspect LangGraph execution stages and latency spans.
+              {traces.length === 0
+                ? "No execution traces recorded yet. Submit a query in Ask to inspect LangGraph execution stages, mode routing telemetry, and compliance checks."
+                : "No traces match the selected mode or compliance filter."}
             </div>
           ) : (
             <div className="min-w-0">
               <div className="px-4 py-2 border-b border-black/[0.05] dark:border-white/[0.06] bg-black/[0.015] dark:bg-white/[0.02] flex flex-wrap items-center justify-between gap-3 font-mono text-[11px] text-muted">
-                <span className="truncate">Trace: {activeTrace.trace_id}</span>
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="truncate">Trace: {activeTrace.trace_id}</span>
+                  {activeTelemetry && (
+                    <span className="px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.07] text-ink text-[10px]">
+                      {formatModeDisplayLabel(activeTelemetry.selected_mode)}
+                    </span>
+                  )}
+                </div>
                 <div className="flex items-center gap-3 shrink-0 tabular-nums">
                   <span className="text-right">Token estimate: ~{activeTrace.token_usage.total_tokens}</span>
                   <span className="w-[68px] text-right">{activeTrace.status || "completed"}</span>
                 </div>
               </div>
+
+              {activeCompliance && (
+                <div className="px-4 py-3 border-b border-black/[0.05] dark:border-white/[0.06] space-y-3">
+                  {/* Compliance Banner & Violation Alerts */}
+                  <div
+                    className={`rounded-lg px-3 py-2.5 border text-xs ${
+                      activeCompliance.status === "critical"
+                        ? "bg-red-500/[0.07] border-red-500/30 text-ink"
+                        : activeCompliance.status === "warning"
+                          ? "bg-amber-500/[0.07] border-amber-500/30 text-ink"
+                          : "bg-emerald-500/[0.06] border-emerald-500/25 text-ink"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-medium">
+                        {activeCompliance.status === "critical" ? (
+                          <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
+                        ) : activeCompliance.status === "warning" ? (
+                          <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+                        ) : (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                        )}
+                        <span>
+                          {activeCompliance.status === "critical"
+                            ? "Critical Mode Policy Violation Detected"
+                            : activeCompliance.status === "warning"
+                              ? "Mode Policy Warning"
+                              : "Mode Policy Verified"}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 font-mono text-[10.5px]">
+                        <span className="text-muted">
+                          Policy: <span className="text-ink">{activeCompliance.policy_id}</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowTraceDetails((prev) => !prev)}
+                          className="px-2 py-0.5 rounded border border-black/[0.1] dark:border-white/[0.12] bg-paper dark:bg-[#1a1a17] text-muted hover:text-ink cursor-pointer"
+                        >
+                          {showTraceDetails ? "Hide telemetry JSON" : "Inspect telemetry JSON"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {activeCompliance.violations.length > 0 ? (
+                      <ul className="mt-2 space-y-1 pl-5 list-disc text-[11px] font-mono">
+                        {activeCompliance.violations.map((v, idx) => (
+                          <li
+                            key={`${v.code}-${idx}`}
+                            className={v.severity === "critical" ? "text-red-500" : "text-amber-500"}
+                          >
+                            [{v.severity.toUpperCase()}] {v.code}: {v.message}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : activeTelemetry ? (
+                      <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-muted">
+                        <span>
+                          Route: <span className="text-ink">{activeTelemetry.generation_route}</span>
+                        </span>
+                        <span>
+                          Sufficiency: <span className="text-ink">{activeTelemetry.evidence_sufficiency}</span>
+                        </span>
+                        <span>
+                          Format: <span className="text-ink">{activeTelemetry.response_format}</span>
+                        </span>
+                        <span>
+                          Fallback:{" "}
+                          <span className="text-ink">
+                            {activeTelemetry.fallback_executed ? activeTelemetry.fallback_type : "none"}
+                          </span>
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {/* Verification Matrix Table */}
+                  {activeCompliance.verification_rows.length > 0 && (
+                    <div className="rounded-lg border border-black/[0.06] dark:border-white/[0.07] overflow-hidden">
+                      <div className="overflow-x-auto ragvion-scrollbar">
+                        <table className="w-full text-left text-[11px] border-collapse min-w-[540px]">
+                          <thead>
+                            <tr className="bg-black/[0.02] dark:bg-white/[0.025] border-b border-black/[0.06] dark:border-white/[0.07] font-mono uppercase tracking-[0.04em] text-[10px] text-muted">
+                              <th className="py-1.5 px-3 font-medium">Mode Invariant</th>
+                              <th className="py-1.5 px-3 font-medium">Expected Policy</th>
+                              <th className="py-1.5 px-3 font-medium">Actual Execution</th>
+                              <th className="py-1.5 px-3 font-medium text-right">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {activeCompliance.verification_rows.map((row) => (
+                              <tr
+                                key={row.key}
+                                className="border-b border-black/[0.04] dark:border-white/[0.05] last:border-b-0 font-mono"
+                              >
+                                <td className="py-1.5 px-3 text-ink font-medium">{row.aspect || row.field || row.key}</td>
+                                <td className="py-1.5 px-3 text-muted">{row.expected}</td>
+                                <td className="py-1.5 px-3 text-ink/90">{row.actual}</td>
+                                <td className="py-1.5 px-3 text-right">
+                                  <span
+                                    className={`inline-block px-1.5 py-0.5 rounded text-[10px] uppercase ${
+                                      row.status === "critical"
+                                        ? "bg-red-500/15 text-red-500"
+                                        : row.status === "warning"
+                                          ? "bg-amber-500/15 text-amber-500"
+                                          : "bg-emerald-500/10 text-emerald-500"
+                                    }`}
+                                  >
+                                    {row.status === "critical"
+                                      ? "CRITICAL"
+                                      : row.status === "warning"
+                                        ? "WARN"
+                                        : "PASS"}
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {showTraceDetails && (
+                    <pre className="p-3 rounded-lg bg-black/[0.03] dark:bg-white/[0.03] border border-black/[0.07] dark:border-white/[0.08] font-mono text-[10.5px] text-ink/90 overflow-x-auto max-h-64 overflow-y-auto ragvion-scrollbar whitespace-pre-wrap break-words">
+                      {JSON.stringify(buildSanitizedTraceMetadataView(activeTrace), null, 2)}
+                    </pre>
+                  )}
+                </div>
+              )}
 
               {activeTrace.spans.length === 0 ? (
                 <div className="px-4 py-4 text-xs text-muted break-words [overflow-wrap:anywhere]">

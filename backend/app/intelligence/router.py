@@ -12,6 +12,7 @@ from typing import List, Literal, Optional
 
 from app.core.logging import get_logger
 from app.core.knowledge_mode import normalize_knowledge_mode
+from app.core.mode_policy import resolve_mode_policy
 from app.schemas.chat import ChatMessage, KnowledgeModeType
 
 logger = get_logger(__name__)
@@ -258,9 +259,10 @@ class QueryRouter:
     ) -> RouteDecision:
         """Route a query deterministically honoring Strict, Hybrid Knowledge, and General AI modes."""
         cleaned = (query or "").strip()
-        effective_mode: KnowledgeModeType = normalize_knowledge_mode(
-            knowledge_mode, default="hybrid_knowledge"
+        policy = resolve_mode_policy(
+            knowledge_mode, omitted_default="hybrid_knowledge"
         )
+        effective_mode: KnowledgeModeType = policy.mode
         cleaned_for_doc_check = _FORMAT_PHRASE_STRIP_RE.sub(" ", cleaned)
         explicit_doc_pattern_match = bool(_EXPLICIT_DOC_PATTERN.search(cleaned_for_doc_check))
         explicit_document_request = selected_document or explicit_doc_pattern_match
@@ -279,7 +281,7 @@ class QueryRouter:
 
         # 1. Explicit General AI Mode: ALWAYS bypass document retrieval & evidence validation,
         #    even when files are uploaded/selected or query mentions document keywords.
-        if effective_mode == "general_ai":
+        if not policy.retrieval_enabled:
             if _GREETING_OR_CASUAL_PATTERN.match(cleaned) or _IDENTITY_PATTERN.search(cleaned):
                 return RouteDecision(
                     mode="general_chat",
@@ -304,22 +306,9 @@ class QueryRouter:
                 is_open_domain_general=True,
             )
 
-        # 2. Greetings, casual small talk & assistant identity NEVER trigger vector search
-        if _GREETING_OR_CASUAL_PATTERN.match(cleaned) or _IDENTITY_PATTERN.search(cleaned):
-            return RouteDecision(
-                mode="general_chat",
-                reason="greeting_casual_or_identity",
-                skip_retrieval=True,
-                explicit_doc_intent=False,
-                allow_general_fallback=False,
-                intent_category="general",
-                confidence=1.0,
-                uses_conversation_context=has_followup_cue,
-            )
-
-        # 3. Strict Document Mode: ALWAYS run retrieval/verification even with 0 documents,
-        #    and NEVER allow general AI fallback.
-        if effective_mode == "strict_document":
+        # 2. Strict Document Mode: ALWAYS run retrieval/reranking/evidence verification even with 0 documents
+        #    or casual queries, and NEVER permit General AI fallback or supplementation.
+        if not policy.general_ai_enabled:
             return RouteDecision(
                 mode="rag",
                 reason="strict_document_mode",
@@ -331,6 +320,19 @@ class QueryRouter:
                 uses_conversation_context=has_followup_cue,
                 explicit_user_doc_reference=has_explicit_user_document_reference,
                 is_policy_or_specific_fact=is_policy_fact,
+            )
+
+        # 3. Hybrid Mode casual/greeting short-circuit (only when General AI is allowed)
+        if _GREETING_OR_CASUAL_PATTERN.match(cleaned) or _IDENTITY_PATTERN.search(cleaned):
+            return RouteDecision(
+                mode="general_chat",
+                reason="greeting_casual_or_identity",
+                skip_retrieval=True,
+                explicit_doc_intent=False,
+                allow_general_fallback=False,
+                intent_category="general",
+                confidence=1.0,
+                uses_conversation_context=has_followup_cue,
             )
 
         # 4. Hybrid Mode with no active workspace documents:

@@ -2376,8 +2376,10 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         navigateConversationRoute(created.id, { replace: true });
       }
 
-      const onlyOneDoc = selectedFiles.length === 1 ? selectedFiles[0].id : undefined;
-      const activeDocIds = selectedFiles.length > 0 ? selectedFiles.map((d) => d.id) : undefined;
+      const isGeneralAiMode = requestKnowledgeMode === "general_ai";
+      const onlyOneDoc = !isGeneralAiMode && selectedFiles.length === 1 ? selectedFiles[0].id : undefined;
+      const activeDocIds = !isGeneralAiMode && selectedFiles.length > 0 ? selectedFiles.map((d) => d.id) : undefined;
+      const scopedSuggestionEvidence = isGeneralAiMode ? undefined : options.suggestionEvidence;
 
       const updateAssistantStage = (stageMsg: string, stageId: string) => {
         updateThreadMessages(targetConvId, (current) =>
@@ -2419,7 +2421,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               topK,
               documentId: onlyOneDoc,
               documentIds: activeDocIds,
-              suggestionEvidence: options.suggestionEvidence,
+              suggestionEvidence: scopedSuggestionEvidence,
               signal: controller.signal,
             },
             {
@@ -2500,6 +2502,14 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 start_time: new Date().toISOString(),
                 total_duration_ms: latencyMs,
                 spans: computedSpans,
+                tags: ["guest", meta.conversation_mode || "rag", `mode:${meta.knowledge_mode_used || requestKnowledgeMode}`],
+                metadata: {
+                  knowledge_mode: meta.knowledge_mode_used || requestKnowledgeMode,
+                  mode_telemetry: meta.mode_telemetry || null,
+                  policy_compliance: meta.policy_compliance || null,
+                },
+                mode_telemetry: meta.mode_telemetry || null,
+                policy_compliance: meta.policy_compliance || null,
                 token_usage: {
                   prompt_tokens: 0,
                   completion_tokens: 0,
@@ -2532,6 +2542,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                         execution_trace: meta.execution_trace || ["mode:ephemeral_guest"],
                         suggested_follow_ups: [],
                         execution_time_ms: meta.latency_ms || 0,
+                        mode_telemetry: meta.mode_telemetry || null,
+                        policy_compliance: meta.policy_compliance || null,
                       },
                     }
                   : m
@@ -2564,7 +2576,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                 topK,
                 documentId: onlyOneDoc,
                 documentIds: activeDocIds,
-                suggestionEvidence: options.suggestionEvidence,
+                suggestionEvidence: scopedSuggestionEvidence,
                 signal: controller.signal,
               },
               {
@@ -2626,12 +2638,16 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                           trace_id: meta.trace_id,
                           experiment_id: meta.experiment_id,
                           variant_name: meta.variant_name,
+                          mode_telemetry: meta.mode_telemetry || null,
+                          policy_compliance: meta.policy_compliance || null,
                         },
                       }
                     : m
                 )
               );
               loadedConversationIdsRef.current.add(targetConvId);
+              evalTabLoadedRef.current = false;
+              void fetchRecentTraces(25).then(setTraces).catch(() => {});
               if (typeof performance !== "undefined") {
                 recordPerfMetric("chat_total", performance.now() - streamStartedAt, {
                   mode: meta.conversation_mode || "rag",
@@ -2653,7 +2669,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               topK,
               documentId: onlyOneDoc,
               documentIds: activeDocIds,
-              suggestionEvidence: options.suggestionEvidence,
+              suggestionEvidence: scopedSuggestionEvidence,
               signal: controller.signal,
             });
             updateThreadMessages(targetConvId, (current) =>
@@ -2662,6 +2678,8 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               )
             );
             loadedConversationIdsRef.current.add(targetConvId);
+            evalTabLoadedRef.current = false;
+            void fetchRecentTraces(25).then(setTraces).catch(() => {});
           }
         }
       } finally {

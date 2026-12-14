@@ -216,9 +216,11 @@ export function PromptCapsule({
             }}
             onKeyDown={handleKeyDown}
             placeholder={placeholder || (
-              selectedFiles.length > 0
-                ? "Ask about your selected documents..."
-                : "Ask anything, or attach files to ground responses in documents..."
+              knowledgeMode === "general_ai"
+                ? "Ask anything using General AI knowledge (document search disabled)..."
+                : selectedFiles.length > 0
+                  ? "Ask about your selected documents..."
+                  : "Ask anything, or attach files to ground responses in documents..."
             )}
             style={{ overflowY: "hidden" }}
             className="w-full bg-transparent border-0 outline-none resize-none text-[15px] leading-[1.55] placeholder:font-sans placeholder:text-[14.5px] placeholder:text-[#8E8E89] text-ink py-1 max-h-[200px]"
@@ -269,6 +271,11 @@ export function PromptCapsule({
                   }
                 )}
               </div>
+              {knowledgeMode === "general_ai" && (
+                <p className="mt-1.5 text-[11px] text-muted">
+                  General AI Mode skips retrieval, citations, and attached document context injection.
+                </p>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -318,6 +325,11 @@ export function PromptCapsule({
                   className="w-full accent-obsidian mt-1.5 cursor-pointer"
                 />
               </div>
+              {knowledgeMode === "general_ai" && (
+                <p className="mt-1.5 text-[11px] text-muted">
+                  General AI Mode skips retrieval, citations, and attached document context injection.
+                </p>
+              )}
             </div>
           </div>
         )}
@@ -379,10 +391,19 @@ export function PromptCapsule({
               title="Configure knowledge mode, retrieval strategy & top-k"
             >
               <span>{KNOWLEDGE_MODE_META[knowledgeMode].short}</span>
-              <span className="hidden sm:inline opacity-50">&middot;</span>
-              <span className="hidden sm:inline">{STRATEGY_SHORT[strategy]}</span>
-              <span className="hidden sm:inline opacity-50">&middot;</span>
-              <span className="hidden sm:inline font-mono text-[11px]">k={topK}</span>
+              {knowledgeMode === "general_ai" ? (
+                <>
+                  <span className="hidden sm:inline opacity-50">&middot;</span>
+                  <span className="hidden sm:inline">Direct LLM (no retrieval)</span>
+                </>
+              ) : (
+                <>
+                  <span className="hidden sm:inline opacity-50">&middot;</span>
+                  <span className="hidden sm:inline">{STRATEGY_SHORT[strategy]}</span>
+                  <span className="hidden sm:inline opacity-50">&middot;</span>
+                  <span className="hidden sm:inline font-mono text-[11px]">k={topK}</span>
+                </>
+              )}
             </button>
 
             {isLoading && onStop ? (

@@ -218,6 +218,8 @@ export interface ChatResponse {
   trace_id?: string | null;
   experiment_id?: string | null;
   variant_name?: string | null;
+  mode_telemetry?: ModeTelemetry | null;
+  policy_compliance?: ModePolicyCompliance | null;
 }
 
 export interface GenerationConfig {
@@ -361,6 +363,64 @@ export interface TraceSpan {
   status_message?: string | null;
 }
 
+export interface ModeTelemetry {
+  selected_mode: KnowledgeMode | "strict_docs" | "hybrid";
+  canonical_mode?: KnowledgeMode;
+  effective_mode?: KnowledgeMode;
+  policy_id?: "strict_docs" | "hybrid" | "general_ai";
+  mode_label?: "STRICT_DOCUMENT" | "HYBRID" | "GENERAL_AI";
+  trace_label?: "STRICT_DOCUMENT" | "HYBRID" | "GENERAL_AI";
+  retrieval_executed: boolean;
+  dense_search_executed: boolean;
+  bm25_executed: boolean;
+  reranking_executed: boolean;
+  general_ai_enabled?: boolean;
+  document_context_injected: boolean;
+  evidence_gate_executed: boolean;
+  evidence_sufficiency: string;
+  generation_route: string;
+  fallback_executed: boolean;
+  fallback_type: string;
+  citations_enabled: boolean;
+  citations_count?: number;
+  response_format: string;
+  response_mode?: string;
+  total_latency?: number;
+  total_latency_ms?: number;
+  has_workspace_documents?: boolean | null;
+  strategy?: string | null;
+  document_warnings_present?: boolean;
+  general_ai_leak_detected?: boolean;
+  blocked_by_input_guard?: boolean;
+}
+
+export interface ModePolicyViolation {
+  code: string;
+  severity: "critical" | "warning";
+  message: string;
+  expected?: unknown;
+  actual?: unknown;
+}
+
+export interface ModePolicyVerificationRow {
+  aspect?: string;
+  field?: string;
+  key: string;
+  expected: string;
+  actual: string;
+  status: "passed" | "pass" | "warning" | "critical";
+}
+
+export interface ModePolicyCompliance {
+  status: "passed" | "warning" | "critical";
+  selected_mode?: string;
+  policy_id?: string;
+  violations: ModePolicyViolation[];
+  critical_count?: number;
+  warning_count?: number;
+  verification_rows: ModePolicyVerificationRow[];
+}
+
 export interface TraceRecord {
   trace_id: string;
   name: string;
@@ -372,6 +432,10 @@ export interface TraceRecord {
   error_details?: string | null;
   total_duration_ms: number;
   spans: TraceSpan[];
+  tags?: string[];
+  metadata?: Record<string, unknown>;
+  mode_telemetry?: ModeTelemetry | null;
+  policy_compliance?: ModePolicyCompliance | null;
   token_usage: {
     prompt_tokens: number;
     completion_tokens: number;
