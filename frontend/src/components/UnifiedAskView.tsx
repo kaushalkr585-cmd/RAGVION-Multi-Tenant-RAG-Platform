@@ -34,6 +34,8 @@ import { TextSelectionAction } from "./TextSelectionAction";
 import {
   DynamicGreeting,
   GREETING_SUBTITLE,
+  GreetingPeriod,
+  getGreetingPeriodForHour,
   getMsUntilNextGreetingTransition,
   selectDynamicGreeting,
 } from "@/lib/greetings";
@@ -201,18 +203,69 @@ export function UnifiedAskView({
 
   const selectedFiles = documents.filter((d) => d.selected && d.status === "completed");
   const isLanding = activeSession.messages.length === 0 && !isConversationLoading;
+  const lastShownHeadlineRef = useRef<string | null>(initialGreeting?.headline ?? null);
+  const resolvedGreetingRef = useRef<{
+    sessionKey: string;
+    period: GreetingPeriod;
+    clientSeed: string;
+    greeting: DynamicGreeting;
+  } | null>(null);
+
+  const createEphemeralGreetingSeed = useCallback((baseKey: string) => {
+    if (typeof window !== "undefined" && window.crypto?.getRandomValues) {
+      const buf = new Uint32Array(2);
+      window.crypto.getRandomValues(buf);
+      return `${baseKey}:${buf[0].toString(36)}-${buf[1].toString(36)}`;
+    }
+    return `${baseKey}:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }, []);
 
   const syncGreeting = useCallback(() => {
+    const now = new Date();
+    const currentPeriod = getGreetingPeriodForHour(now.getHours());
+    const cached = resolvedGreetingRef.current;
+
+    // Keep the chosen headline steady on tab focus / timer wakes within the same sessionKey
+    // and time-of-day period, while recalculating immediately on refresh, New Chat, or boundary crossing.
+    if (
+      cached &&
+      cached.sessionKey === greetingSessionKey &&
+      cached.period === currentPeriod
+    ) {
+      const steady = cached.greeting;
+      setGreeting((prev) =>
+        prev && prev.headline === steady.headline && prev.subtext === steady.subtext
+          ? prev
+          : steady
+      );
+      return;
+    }
+
+    const clientSeed =
+      cached && cached.sessionKey === greetingSessionKey
+        ? cached.clientSeed
+        : createEphemeralGreetingSeed(greetingSessionKey);
+
     const next = selectDynamicGreeting({
-      date: new Date(),
-      sessionKey: greetingSessionKey,
+      date: now,
+      sessionKey: clientSeed,
+      excludeHeadline: lastShownHeadlineRef.current,
     });
+
+    resolvedGreetingRef.current = {
+      sessionKey: greetingSessionKey,
+      period: currentPeriod,
+      clientSeed,
+      greeting: next,
+    };
+    lastShownHeadlineRef.current = next.headline;
+
     setGreeting((prev) =>
       prev && prev.headline === next.headline && prev.subtext === next.subtext
         ? prev
         : next
     );
-  }, [greetingSessionKey]);
+  }, [greetingSessionKey, createEphemeralGreetingSeed]);
 
   // Synchronously resolve the browser-local greeting before paint on homepage mount,
   // New Chat, returning to Ask, and keep it updated across time boundaries without animation.

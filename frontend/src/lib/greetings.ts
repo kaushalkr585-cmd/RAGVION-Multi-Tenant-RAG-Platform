@@ -21,6 +21,71 @@ export const TIME_BASED_GREETINGS: Record<GreetingPeriod, string> = {
   late: "Working late? What are we working on?",
 };
 
+export const TIME_BASED_GREETING_VARIANTS: Record<GreetingPeriod, readonly string[]> = {
+  morning: [
+    TIME_BASED_GREETINGS.morning,
+    "Good morning. What would you like to explore?",
+    "Fresh start today. What are we building?",
+    "Good morning. Which files should we analyze?",
+    "Morning focus. Where shall we begin?",
+    "Good morning. Ask anything across your docs.",
+    "Ready for the day? Let's trace some answers.",
+    "Good morning. What's on your agenda?",
+    "Bright and early. What are we looking into?",
+    "Good morning. Drop a file or ask away.",
+  ],
+  afternoon: [
+    TIME_BASED_GREETINGS.afternoon,
+    "Good afternoon. What would you like to explore?",
+    "Afternoon check-in. Which docs are in play?",
+    "Good afternoon. What are we tackling next?",
+    "Midday momentum. Where should we look next?",
+    "Good afternoon. Ask anything across your files.",
+    "Back at it. Let's uncover grounded answers.",
+    "Good afternoon. What do we need to verify?",
+    "Halfway through the day. What's next?",
+    "Good afternoon. Drop a question below.",
+  ],
+  evening: [
+    TIME_BASED_GREETINGS.evening,
+    "Good evening. What would you like to explore?",
+    "Evening focus. Which files are we checking?",
+    "Good evening. What can we synthesize tonight?",
+    "Winding down or building? Ask away.",
+    "Good evening. Where should we dig in next?",
+    "Evening session. What answers do we need?",
+    "Good evening. Let's trace your sources.",
+    "Stepping into evening. What's on your mind?",
+    "Good evening. Ready when your docs are.",
+  ],
+  late: [
+    TIME_BASED_GREETINGS.late,
+    "Burning the midnight oil? What's next?",
+    "Late-night focus. What are we exploring?",
+    "Quiet hours ahead. Which docs should we check?",
+    "Still building tonight? Let's dive in.",
+    "Late session. Ask your workspace anything.",
+    "Night-owl mode. What should we uncover?",
+    "After hours. Where shall we begin?",
+    "Up late researching? Drop a question.",
+    "Midnight focus. What answers do we need?",
+  ],
+};
+
+function hashGreetingSeed(seed: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  hash ^= hash >>> 16;
+  hash = Math.imul(hash, 0x85ebca6b);
+  hash ^= hash >>> 13;
+  hash = Math.imul(hash, 0xc2b2ae35);
+  hash ^= hash >>> 16;
+  return hash >>> 0;
+}
+
 export const GREETING_SUBTITLE =
   "Ask about your files and follow answers back to their sources.";
 
@@ -138,6 +203,7 @@ export function extractFirstName(fullNameOrEmail?: string | null): string {
 
 /**
  * Compute Ragvion's greeting freshly from current browser local time without persistence.
+ * Varies cleanly per refresh / New Chat sessionKey within the active time period.
  * Never call during server rendering so SSR never leaks backend/UTC timezones.
  */
 export function selectDynamicGreeting(params: {
@@ -145,12 +211,39 @@ export function selectDynamicGreeting(params: {
   isGuest?: boolean;
   hasUploadedDocuments?: boolean;
   sessionKey?: string;
+  excludeHeadline?: string | null;
   date?: Date;
   timeZone?: string;
 } = {}): DynamicGreeting {
-  const { date, timeZone } = params;
+  const { date, timeZone, sessionKey, excludeHeadline } = params;
+  const effectiveDate = date ?? new Date();
+  const hour = timeZone
+    ? getLocalTimeParts(effectiveDate, timeZone).hour
+    : effectiveDate.getHours();
+  const period = getGreetingPeriodForHour(hour);
+  const pool = TIME_BASED_GREETING_VARIANTS[period];
+
+  const normalizedKey = typeof sessionKey === "string" ? sessionKey.trim() : "";
+  if (!normalizedKey) {
+    const fallbackHeadline =
+      excludeHeadline && pool[0] === excludeHeadline && pool.length > 1
+        ? pool[1]
+        : pool[0];
+    return {
+      headline: fallbackHeadline,
+      subtext: GREETING_SUBTITLE,
+    };
+  }
+
+  const hash = hashGreetingSeed(`${period}:${normalizedKey}`);
+  let index = hash % pool.length;
+  if (excludeHeadline && pool[index] === excludeHeadline && pool.length > 1) {
+    const step = 1 + ((hash >>> 8) % (pool.length - 1));
+    index = (index + step) % pool.length;
+  }
+
   return {
-    headline: getDynamicGreeting(date ?? new Date(), timeZone),
+    headline: pool[index],
     subtext: GREETING_SUBTITLE,
   };
 }

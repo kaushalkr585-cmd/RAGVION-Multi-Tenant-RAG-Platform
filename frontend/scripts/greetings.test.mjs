@@ -14,6 +14,7 @@ const mod = await import(
 const {
   GREETING_SUBTITLE,
   TIME_BASED_GREETINGS,
+  TIME_BASED_GREETING_VARIANTS,
   getBrowserTimeZone,
   getDynamicGreeting,
   getLocalTimeParts,
@@ -180,4 +181,52 @@ test("greeting never persists to storage, renders statically and selectable with
     "utf8"
   );
   assert.match(homeClientSrc, /handleNewSession[\s\S]*setGreetingSessionKey\(`draft-\$\{Date\.now\(\)\}/);
+  assert.match(homeClientSrc, /handleClearGuestSession[\s\S]*setGreetingSessionKey\(`draft-\$\{Date\.now\(\)\}/);
+  assert.match(homeClientSrc, /onDeleteSession[\s\S]*setGreetingSessionKey\(`draft-\$\{Date\.now\(\)\}/);
+});
+
+test("rotates varied time-aware greetings across refreshes and New Chat without back-to-back repeats", () => {
+  for (const period of ["morning", "afternoon", "evening", "late"]) {
+    const pool = TIME_BASED_GREETING_VARIANTS[period];
+    assert.ok(Array.isArray(pool) && pool.length >= 8, `Expected >=8 variants for ${period}`);
+    assert.equal(pool[0], TIME_BASED_GREETINGS[period]);
+    assert.equal(new Set(pool).size, pool.length, `Expected unique variants for ${period}`);
+  }
+
+  // Test late-night 01:49 AM IST across 25 New Chat / refresh transitions
+  const ist0149am = new Date("2026-12-14T20:19:00.000Z"); // 01:49 AM IST
+  const seen = new Set();
+  let previous = null;
+  for (let i = 0; i < 25; i += 1) {
+    const picked = selectDynamicGreeting({
+      date: ist0149am,
+      timeZone: "Asia/Kolkata",
+      sessionKey: `draft-${1797279540000 + i * 137}-key${i}`,
+      excludeHeadline: previous,
+    });
+    assert.ok(
+      TIME_BASED_GREETING_VARIANTS.late.includes(picked.headline),
+      `Unexpected non-late headline at 01:49 AM IST: ${picked.headline}`
+    );
+    assert.notEqual(
+      picked.headline,
+      previous,
+      `Greeting repeated back-to-back on transition ${i}: ${picked.headline}`
+    );
+    assert.equal(picked.subtext, GREETING_SUBTITLE);
+    seen.add(picked.headline);
+    previous = picked.headline;
+  }
+  assert.ok(seen.size >= 4, `Expected varied greetings at 01:49 AM IST, saw only ${seen.size}`);
+
+  // Also test morning window when excluding previous headline
+  const morningDt = new Date(2026, 11, 15, 8, 30, 0);
+  const firstMorning = selectDynamicGreeting({ date: morningDt, sessionKey: "initial-a" });
+  const nextMorning = selectDynamicGreeting({
+    date: morningDt,
+    sessionKey: "initial-a",
+    excludeHeadline: firstMorning.headline,
+  });
+  assert.notEqual(nextMorning.headline, firstMorning.headline);
+  assert.ok(TIME_BASED_GREETING_VARIANTS.morning.includes(nextMorning.headline));
 });

@@ -2095,6 +2095,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     messagesByIdRef.current = {};
     setHasOlderById({});
     setActiveSessionId("");
+    setGreetingSessionKey(`draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
     setDocuments([]);
     guestSessionRef.current = "";
   };
@@ -2266,6 +2267,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
       setConversationLoadingId(null);
       setActiveSessionId("");
       if (prevConvId !== null) {
+        setGreetingSessionKey(`draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
         setActiveTab("ask");
       }
       return;
@@ -3106,6 +3108,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     if (!isAuthenticated) return;
     await authLogout();
     clearExpiredAccountState();
+    setGreetingSessionKey(`draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
     if (routeConversationIdRef.current) navigateConversationRoute(null, { replace: true });
     setActiveTab("ask");
   };
@@ -3167,6 +3170,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
           loadedConversationIdsRef.current.delete(id);
           if (activeSessionId === id) {
             setActiveSessionId("");
+            setGreetingSessionKey(`draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
             if (routeConversationIdRef.current === id) navigateConversationRoute(null, { replace: true });
           }
         }}
