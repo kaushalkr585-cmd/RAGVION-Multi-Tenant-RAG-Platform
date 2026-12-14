@@ -33,6 +33,7 @@ import { SelectionContextPreview } from "./SelectionContextPreview";
 import { TextSelectionAction } from "./TextSelectionAction";
 import {
   DynamicGreeting,
+  getMsUntilNextGreetingTransition,
   selectDynamicGreeting,
 } from "@/lib/greetings";
 import {
@@ -54,7 +55,7 @@ interface UnifiedAskViewProps {
   getSavedScrollState?: (conversationId: string) => { scrollTop: number | null; isAtBottom: boolean } | null;
   onSaveScrollState?: (conversationId: string, scrollTop: number | null, isAtBottom: boolean) => void;
   greetingSessionKey: string;
-  initialGreeting: DynamicGreeting;
+  initialGreeting?: DynamicGreeting | null;
   documents: ManagedDocument[];
   onToggleDocument: (id: string) => void;
   query: string;
@@ -106,7 +107,7 @@ export function UnifiedAskView({
   getSavedScrollState,
   onSaveScrollState,
   greetingSessionKey,
-  initialGreeting,
+  initialGreeting = null,
   documents,
   onToggleDocument,
   query,
@@ -147,10 +148,9 @@ export function UnifiedAskView({
   const [previewDoc, setPreviewDoc] = useState<ManagedDocument | null>(null);
   const [showJumpToPresent, setShowJumpToPresent] = useState(false);
 
-  // Hydration-safe mounting & dynamic non-repeating greeting state
+  // Hydration-safe mounting & dynamic browser-local greeting state
   const [emptyRotationIndex, setEmptyRotationIndex] = useState(0);
-  const [greeting, setGreeting] = useState<DynamicGreeting | null>(initialGreeting);
-  const greetedSessionKeyRef = useRef<string | null>(greetingSessionKey);
+  const [greeting, setGreeting] = useState<DynamicGreeting | null>(() => initialGreeting ?? null);
 
   // Derive 4 balanced empty-state suggestions across all 3 categories locally
   // without triggering any LLM API call or creating a conversation.
@@ -197,16 +197,53 @@ export function UnifiedAskView({
   const stableThreadSwitchKey = stableThreadSwitchKeyRef.current.key;
 
   const selectedFiles = documents.filter((d) => d.selected && d.status === "completed");
+  const hasSelectedDocuments = selectedFiles.length > 0;
   const isLanding = activeSession.messages.length === 0 && !isConversationLoading;
 
-  // Select one fresh greeting as soon as the page session key is ready. Do not
-  // wait for account/workspace bootstrap, which can take several seconds.
+  const syncGreeting = useCallback(() => {
+    const next = selectDynamicGreeting({
+      hasUploadedDocuments: hasSelectedDocuments,
+      sessionKey: greetingSessionKey,
+    });
+    setGreeting((prev) =>
+      prev && prev.headline === next.headline && prev.subtext === next.subtext
+        ? prev
+        : next
+    );
+  }, [hasSelectedDocuments, greetingSessionKey]);
+
+  // Calculate greeting immediately in the browser's resolved local timezone on mount/landing,
+  // and keep it updated across day changes and time-of-day greeting boundaries without extra renders.
   useEffect(() => {
     if (!isLanding || !greetingSessionKey) return;
-    if (greetedSessionKeyRef.current === greetingSessionKey) return;
-    greetedSessionKeyRef.current = greetingSessionKey;
-    setGreeting(selectDynamicGreeting({ userName, isGuest, hasUploadedDocuments: selectedFiles.length > 0, sessionKey: greetingSessionKey }));
-  }, [isLanding, userName, isGuest, selectedFiles.length, greetingSessionKey]);
+    let timerId: number | null = null;
+    let cancelled = false;
+
+    const refreshAndSchedule = () => {
+      if (cancelled) return;
+      syncGreeting();
+      const waitMs = getMsUntilNextGreetingTransition(new Date());
+      timerId = window.setTimeout(refreshAndSchedule, waitMs);
+    };
+
+    refreshAndSchedule();
+
+    const handleVisibilityOrFocus = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (timerId !== null) window.clearTimeout(timerId);
+      refreshAndSchedule();
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    window.addEventListener("focus", handleVisibilityOrFocus);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+    };
+  }, [isLanding, greetingSessionKey, syncGreeting]);
 
   useEffect(() => {
     pendingInitialScrollSessionRef.current = activeSession.id || null;
@@ -562,32 +599,36 @@ export function UnifiedAskView({
           /* NEW CHAT LANDING SCREEN — Centered inside available main workspace */
           <main className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-3.5 sm:px-6 pb-8 sm:pb-12 pt-4 sm:pt-6">
             <div className="w-full max-w-[720px] mx-auto text-center mb-5 sm:mb-7 md:mb-9 h-[248px] sm:h-[274px] shrink-0 flex flex-col justify-center">
-              {greeting ? (
-                <div className="w-full flex flex-col items-center gap-2.5 sm:gap-3.5">
+              <div className="w-full flex flex-col items-center gap-2.5 sm:gap-3.5">
+                <div
+                  aria-hidden="true"
+                  className="w-11 h-11 shrink-0 flex items-center justify-center mb-1 sm:mb-2"
+                >
+                  <RagvionLogo showWordmark={false} size="xl" />
+                </div>
+                {greeting ? (
+                  <>
+                    <div className="w-full min-w-0 max-w-[600px] mx-auto text-center">
+                      <h1 className="font-display font-light text-[26px] sm:text-3xl md:text-[42px] leading-[1.3] tracking-[-0.02em] text-ink m-0 [overflow-wrap:break-word] [text-wrap:balance]">
+                        {greeting.headline}
+                      </h1>
+                    </div>
+                    <p className="text-[13.5px] sm:text-[15px] text-secondary font-sans max-w-[520px] mx-auto leading-relaxed m-0">
+                      {greeting.subtext}
+                    </p>
+                  </>
+                ) : (
                   <div
                     aria-hidden="true"
-                    className="w-11 h-11 shrink-0 flex items-center justify-center mb-1 sm:mb-2"
+                    className="opacity-0 select-none w-full flex flex-col items-center gap-2.5 sm:gap-3.5"
                   >
-                    <RagvionLogo showWordmark={false} size="xl" />
+                    <div className="w-full min-w-0 max-w-[600px] mx-auto font-display font-light text-[26px] sm:text-3xl md:text-[42px] leading-[1.3]">
+                      &nbsp;
+                    </div>
+                    <p className="text-[13.5px] sm:text-[15px] leading-relaxed m-0">&nbsp;</p>
                   </div>
-                  <div className="w-full min-w-0 max-w-[600px] mx-auto text-center">
-                    <h1 className="font-display font-light text-[26px] sm:text-3xl md:text-[42px] leading-[1.3] tracking-[-0.02em] text-ink m-0 [overflow-wrap:break-word] [text-wrap:balance]">
-                      {greeting.headline}
-                    </h1>
-                  </div>
-                  <p className="text-[13.5px] sm:text-[15px] text-secondary font-sans max-w-[520px] mx-auto leading-relaxed m-0">
-                    {greeting.subtext}
-                  </p>
-                </div>
-              ) : (
-                <div aria-hidden="true" className="opacity-0 select-none flex flex-col items-center gap-2.5 sm:gap-3.5">
-                  <div className="w-11 h-11 shrink-0 mb-1 sm:mb-2" />
-                  <div className="font-display font-light text-[26px] sm:text-3xl md:text-[42px] leading-[1.15]">
-                    &nbsp;
-                  </div>
-                  <p className="text-[13.5px] sm:text-[15px] m-0">&nbsp;</p>
-                </div>
-              )}
+                )}
+              </div>
             </div>
 
             {selectedContext && (

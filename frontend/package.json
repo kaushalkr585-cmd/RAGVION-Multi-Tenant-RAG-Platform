@@ -14,7 +14,8 @@
     "test:theme": "node --test scripts/theme.test.mjs",
     "test:motion": "node --test scripts/motion.test.mjs",
     "test:upload": "node --test scripts/upload-progress.test.mjs",
-    "test:mode-traces": "node --test scripts/mode-traces.test.mjs"
+    "test:mode-traces": "node --test scripts/mode-traces.test.mjs",
+    "test:greetings": "node --test scripts/greetings.test.mjs"
   },
   "dependencies": {
     "katex": "^0.19.1",

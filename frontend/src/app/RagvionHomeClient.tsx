@@ -203,7 +203,7 @@ function extractConversationIdFromPath(path: string | null): string | null {
 }
 
 interface RagvionHomePageProps {
-  initialGreeting: DynamicGreeting;
+  initialGreeting?: DynamicGreeting | null;
   initialGreetingSessionKey: string;
   initialConversationId?: string | null;
 }
@@ -277,7 +277,7 @@ function mapPersistedMessages(messages: any[]): ChatThreadItem[] {
   }));
 }
 
-export default function RagvionHomePage({ initialGreeting, initialGreetingSessionKey, initialConversationId = null }: RagvionHomePageProps) {
+export default function RagvionHomePage({ initialGreeting = null, initialGreetingSessionKey, initialConversationId = null }: RagvionHomePageProps) {
   const router = useRouter();
   const pathname = usePathname();
   const [routeConversationId, setRouteConversationId] = useState<string | null>(() =>

@@ -1463,124 +1463,154 @@ export function TelemetryView({
                 </div>
               </div>
 
-              {activeCompliance && (
-                <div className="p-4 border-b border-black/[0.05] dark:border-white/[0.06] space-y-3">
-                  {/* Compliance Banner & Violation Alerts */}
-                  <div
-                    className={`rounded-xl p-3.5 sm:p-4 border text-xs ${
-                      activeCompliance.status === "critical"
-                        ? "bg-red-500/[0.07] border-red-500/30 text-ink"
-                        : activeCompliance.status === "warning"
-                          ? "bg-amber-500/[0.07] border-amber-500/30 text-ink"
-                          : "bg-emerald-500/[0.06] border-emerald-500/25 text-ink"
-                    }`}
-                  >
-                    <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-                      <div className="flex items-center gap-2 min-w-0">
-                        {activeCompliance.status === "critical" ? (
-                          <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
-                        ) : activeCompliance.status === "warning" ? (
-                          <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
-                        ) : (
-                          <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                        )}
-                        <span className="text-[13px] font-semibold text-ink truncate">
-                          {activeCompliance.status === "critical"
-                            ? "Critical Mode Policy Violation Detected"
-                            : activeCompliance.status === "warning"
-                              ? "Mode Policy Warning"
-                              : "Mode Policy Verified"}
-                        </span>
+              <div className="p-4 space-y-3">
+                {activeCompliance && (
+                  <>
+                    {/* Compliance Banner & Violation Alerts */}
+                    <div
+                      className={`rounded-xl p-3.5 sm:p-4 border text-xs ${
+                        activeCompliance.status === "critical"
+                          ? "bg-red-500/[0.07] border-red-500/30 text-ink"
+                          : activeCompliance.status === "warning"
+                            ? "bg-amber-500/[0.07] border-amber-500/30 text-ink"
+                            : "bg-emerald-500/[0.06] border-emerald-500/25 text-ink"
+                      }`}
+                    >
+                      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {activeCompliance.status === "critical" ? (
+                            <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
+                          ) : activeCompliance.status === "warning" ? (
+                            <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+                          ) : (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                          )}
+                          <span className="text-[13px] font-semibold text-ink truncate">
+                            {activeCompliance.status === "critical"
+                              ? "Critical Mode Policy Violation Detected"
+                              : activeCompliance.status === "warning"
+                                ? "Mode Policy Warning"
+                                : "Mode Policy Verified"}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0 font-mono text-[11px]">
+                          <span className="px-2 py-0.5 rounded-md bg-black/[0.05] dark:bg-white/[0.07] text-muted">
+                            Policy: <span className="text-ink">{activeCompliance.policy_id}</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShowTraceDetails((prev) => !prev)}
+                            className="h-7 px-2.5 rounded-md border border-black/[0.1] dark:border-white/[0.12] bg-paper dark:bg-[#1a1a17] text-muted hover:text-ink cursor-pointer transition-colors"
+                          >
+                            {showTraceDetails ? "Hide telemetry JSON" : "Inspect telemetry JSON"}
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex flex-wrap items-center gap-2 shrink-0 font-mono text-[11px]">
-                        <span className="px-2 py-0.5 rounded-md bg-black/[0.05] dark:bg-white/[0.07] text-muted">
-                          Policy: <span className="text-ink">{activeCompliance.policy_id}</span>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setShowTraceDetails((prev) => !prev)}
-                          className="h-7 px-2.5 rounded-md border border-black/[0.1] dark:border-white/[0.12] bg-paper dark:bg-[#1a1a17] text-muted hover:text-ink cursor-pointer transition-colors"
-                        >
-                          {showTraceDetails ? "Hide telemetry JSON" : "Inspect telemetry JSON"}
-                        </button>
-                      </div>
+
+                      {activeCompliance.violations.length > 0 ? (
+                        <ul className="mt-3 pt-2.5 border-t border-black/[0.06] dark:border-white/[0.08] space-y-1.5 list-none pl-0 text-[11.5px] font-mono">
+                          {activeCompliance.violations.map((v, idx) => (
+                            <li
+                              key={`${v.code}-${idx}`}
+                              className={`flex items-start gap-2 ${v.severity === "critical" ? "text-red-500" : "text-amber-500"}`}
+                            >
+                              <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] uppercase bg-black/[0.06] dark:bg-white/[0.08]">
+                                {v.severity}
+                              </span>
+                              <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                                {v.code}: {v.message}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : activeTelemetry ? (
+                        <div className="mt-3 pt-2.5 border-t border-black/[0.06] dark:border-white/[0.07] grid grid-cols-2 md:grid-cols-4 gap-x-4 gap-y-2">
+                          <div className="min-w-0">
+                            <div className="text-[10px] uppercase tracking-[0.04em] text-muted">Route</div>
+                            <div className="mt-0.5 font-mono text-[11.5px] text-ink truncate" title={activeTelemetry.generation_route}>
+                              {activeTelemetry.generation_route}
+                            </div>
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-[10px] uppercase tracking-[0.04em] text-muted">Sufficiency</div>
+                            <div className="mt-0.5 font-mono text-[11.5px] text-ink truncate">
+                              {activeTelemetry.evidence_sufficiency}
+                            </div>
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-[10px] uppercase tracking-[0.04em] text-muted">Format</div>
+                            <div className="mt-0.5 font-mono text-[11.5px] text-ink truncate">
+                              {activeTelemetry.response_format}
+                            </div>
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-[10px] uppercase tracking-[0.04em] text-muted">Fallback</div>
+                            <div className="mt-0.5 font-mono text-[11.5px] text-ink truncate">
+                              {activeTelemetry.fallback_executed ? activeTelemetry.fallback_type : "none"}
+                            </div>
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
 
-                    {activeCompliance.violations.length > 0 ? (
-                      <ul className="mt-3 pt-2.5 border-t border-black/[0.06] dark:border-white/[0.08] space-y-1.5 list-none pl-0 text-[11.5px] font-mono">
-                        {activeCompliance.violations.map((v, idx) => (
-                          <li
-                            key={`${v.code}-${idx}`}
-                            className={`flex items-start gap-2 ${v.severity === "critical" ? "text-red-500" : "text-amber-500"}`}
-                          >
-                            <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] uppercase bg-black/[0.06] dark:bg-white/[0.08]">
-                              {v.severity}
-                            </span>
-                            <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
-                              {v.code}: {v.message}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : activeTelemetry ? (
-                      <div className="mt-3 pt-2.5 border-t border-black/[0.06] dark:border-white/[0.07] grid grid-cols-2 md:grid-cols-4 gap-x-4 gap-y-2">
-                        <div className="min-w-0">
-                          <div className="text-[10px] uppercase tracking-[0.04em] text-muted">Route</div>
-                          <div className="mt-0.5 font-mono text-[11.5px] text-ink truncate" title={activeTelemetry.generation_route}>
-                            {activeTelemetry.generation_route}
+                    {/* Verification Matrix Panel: Shared Grid (Desktop) + Stacked Cards (Mobile) */}
+                    {activeCompliance.verification_rows.length > 0 && (
+                      <div className="rounded-xl border border-black/[0.07] dark:border-white/[0.08] overflow-hidden">
+                        {/* Desktop Aligned 4-Column Grid */}
+                        <div className="hidden lg:block min-w-0">
+                          <div className="grid grid-cols-[minmax(0,31fr)_minmax(0,28fr)_minmax(0,28fr)_minmax(0,13fr)] items-center px-4 py-2 bg-black/[0.02] dark:bg-white/[0.025] border-b border-black/[0.06] dark:border-white/[0.07] font-mono uppercase tracking-[0.04em] text-[10.5px] text-muted">
+                            <div className="pr-3">Mode Invariant</div>
+                            <div className="pr-3">Expected Policy</div>
+                            <div className="pr-3">Actual Execution</div>
+                            <div className="text-right">Status</div>
+                          </div>
+                          <div className="divide-y divide-black/[0.04] dark:divide-white/[0.05]">
+                            {activeCompliance.verification_rows.map((row) => (
+                              <div
+                                key={row.key}
+                                className="grid grid-cols-[minmax(0,31fr)_minmax(0,28fr)_minmax(0,28fr)_minmax(0,13fr)] items-center px-4 py-2.5 text-[11.5px] font-mono hover:bg-black/[0.015] dark:hover:bg-white/[0.02]"
+                              >
+                                <div className="pr-3 text-ink font-medium break-words [overflow-wrap:anywhere]">
+                                  {row.aspect || row.field || row.key}
+                                </div>
+                                <div className="pr-3 text-muted break-words [overflow-wrap:anywhere]">
+                                  {row.expected}
+                                </div>
+                                <div className="pr-3 text-ink/90 break-words [overflow-wrap:anywhere]">
+                                  {row.actual}
+                                </div>
+                                <div className="flex justify-end">
+                                  <span
+                                    className={`inline-block px-2 py-0.5 rounded text-[10px] uppercase tracking-[0.03em] ${
+                                      row.status === "critical"
+                                        ? "bg-red-500/15 text-red-500"
+                                        : row.status === "warning"
+                                          ? "bg-amber-500/15 text-amber-500"
+                                          : "bg-emerald-500/10 text-emerald-500"
+                                    }`}
+                                  >
+                                    {row.status === "critical"
+                                      ? "CRITICAL"
+                                      : row.status === "warning"
+                                        ? "WARN"
+                                        : "PASS"}
+                                  </span>
+                                </div>
+                              </div>
+                            ))}
                           </div>
                         </div>
-                        <div className="min-w-0">
-                          <div className="text-[10px] uppercase tracking-[0.04em] text-muted">Sufficiency</div>
-                          <div className="mt-0.5 font-mono text-[11.5px] text-ink truncate">
-                            {activeTelemetry.evidence_sufficiency}
-                          </div>
-                        </div>
-                        <div className="min-w-0">
-                          <div className="text-[10px] uppercase tracking-[0.04em] text-muted">Format</div>
-                          <div className="mt-0.5 font-mono text-[11.5px] text-ink truncate">
-                            {activeTelemetry.response_format}
-                          </div>
-                        </div>
-                        <div className="min-w-0">
-                          <div className="text-[10px] uppercase tracking-[0.04em] text-muted">Fallback</div>
-                          <div className="mt-0.5 font-mono text-[11.5px] text-ink truncate">
-                            {activeTelemetry.fallback_executed ? activeTelemetry.fallback_type : "none"}
-                          </div>
-                        </div>
-                      </div>
-                    ) : null}
-                  </div>
 
-                  {/* Verification Matrix Panel: Shared Grid (Desktop) + Stacked Cards (Mobile) */}
-                  {activeCompliance.verification_rows.length > 0 && (
-                    <div className="rounded-xl border border-black/[0.07] dark:border-white/[0.08] overflow-hidden">
-                      {/* Desktop Aligned 4-Column Grid */}
-                      <div className="hidden lg:block min-w-0">
-                        <div className="grid grid-cols-[minmax(0,31fr)_minmax(0,28fr)_minmax(0,28fr)_minmax(0,13fr)] items-center px-4 py-2 bg-black/[0.02] dark:bg-white/[0.025] border-b border-black/[0.06] dark:border-white/[0.07] font-mono uppercase tracking-[0.04em] text-[10.5px] text-muted">
-                          <div className="pr-3">Mode Invariant</div>
-                          <div className="pr-3">Expected Policy</div>
-                          <div className="pr-3">Actual Execution</div>
-                          <div className="text-right">Status</div>
-                        </div>
-                        <div className="divide-y divide-black/[0.04] dark:divide-white/[0.05]">
+                        {/* Mobile/Tablet Stacked Policy Rows (zero horizontal scrolling) */}
+                        <div className="lg:hidden divide-y divide-black/[0.05] dark:divide-white/[0.06]">
                           {activeCompliance.verification_rows.map((row) => (
-                            <div
-                              key={row.key}
-                              className="grid grid-cols-[minmax(0,31fr)_minmax(0,28fr)_minmax(0,28fr)_minmax(0,13fr)] items-center px-4 py-2.5 text-[11.5px] font-mono hover:bg-black/[0.015] dark:hover:bg-white/[0.02]"
-                            >
-                              <div className="pr-3 text-ink font-medium break-words [overflow-wrap:anywhere]">
-                                {row.aspect || row.field || row.key}
-                              </div>
-                              <div className="pr-3 text-muted break-words [overflow-wrap:anywhere]">
-                                {row.expected}
-                              </div>
-                              <div className="pr-3 text-ink/90 break-words [overflow-wrap:anywhere]">
-                                {row.actual}
-                              </div>
-                              <div className="flex justify-end">
+                            <div key={row.key} className="p-3.5 space-y-2">
+                              <div className="flex items-center justify-between gap-2 min-w-0">
+                                <span className="text-[12.5px] font-medium text-ink break-words [overflow-wrap:anywhere]">
+                                  {row.aspect || row.field || row.key}
+                                </span>
                                 <span
-                                  className={`inline-block px-2 py-0.5 rounded text-[10px] uppercase tracking-[0.03em] ${
+                                  className={`shrink-0 px-2 py-0.5 rounded font-mono text-[10px] uppercase tracking-[0.03em] ${
                                     row.status === "critical"
                                       ? "bg-red-500/15 text-red-500"
                                       : row.status === "warning"
@@ -1595,234 +1625,218 @@ export function TelemetryView({
                                       : "PASS"}
                                 </span>
                               </div>
+                              <div className="grid grid-cols-2 gap-3 font-mono text-[11.5px]">
+                                <div className="min-w-0">
+                                  <div className="text-[10px] uppercase text-muted">Expected</div>
+                                  <div className="mt-0.5 text-ink/80 break-words [overflow-wrap:anywhere]">
+                                    {row.expected}
+                                  </div>
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="text-[10px] uppercase text-muted">Actual</div>
+                                  <div className="mt-0.5 text-ink break-words [overflow-wrap:anywhere]">
+                                    {row.actual}
+                                  </div>
+                                </div>
+                              </div>
                             </div>
                           ))}
                         </div>
                       </div>
+                    )}
 
-                      {/* Mobile/Tablet Stacked Policy Rows (zero horizontal scrolling) */}
-                      <div className="lg:hidden divide-y divide-black/[0.05] dark:divide-white/[0.06]">
-                        {activeCompliance.verification_rows.map((row) => (
-                          <div key={row.key} className="p-3.5 space-y-2">
-                            <div className="flex items-center justify-between gap-2 min-w-0">
-                              <span className="text-[12.5px] font-medium text-ink break-words [overflow-wrap:anywhere]">
-                                {row.aspect || row.field || row.key}
-                              </span>
-                              <span
-                                className={`shrink-0 px-2 py-0.5 rounded font-mono text-[10px] uppercase tracking-[0.03em] ${
-                                  row.status === "critical"
-                                    ? "bg-red-500/15 text-red-500"
-                                    : row.status === "warning"
-                                      ? "bg-amber-500/15 text-amber-500"
-                                      : "bg-emerald-500/10 text-emerald-500"
-                                }`}
-                              >
-                                {row.status === "critical"
-                                  ? "CRITICAL"
-                                  : row.status === "warning"
-                                    ? "WARN"
-                                    : "PASS"}
-                              </span>
-                            </div>
-                            <div className="grid grid-cols-2 gap-3 font-mono text-[11.5px]">
-                              <div className="min-w-0">
-                                <div className="text-[10px] uppercase text-muted">Expected</div>
-                                <div className="mt-0.5 text-ink/80 break-words [overflow-wrap:anywhere]">
-                                  {row.expected}
-                                </div>
-                              </div>
-                              <div className="min-w-0">
-                                <div className="text-[10px] uppercase text-muted">Actual</div>
-                                <div className="mt-0.5 text-ink break-words [overflow-wrap:anywhere]">
-                                  {row.actual}
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
+                    {showTraceDetails && (
+                      <pre className="p-3.5 rounded-xl bg-black/[0.03] dark:bg-white/[0.03] border border-black/[0.07] dark:border-white/[0.08] font-mono text-[11px] text-ink/90 overflow-x-auto max-h-64 overflow-y-auto ragvion-scrollbar whitespace-pre-wrap break-words">
+                        {JSON.stringify(buildSanitizedTraceMetadataView(activeTrace), null, 2)}
+                      </pre>
+                    )}
+                  </>
+                )}
+
+                {activeTrace.spans.length === 0 ? (
+                  <div className="rounded-xl border border-black/[0.07] dark:border-white/[0.08] p-4 text-[12px] text-muted break-words [overflow-wrap:anywhere]">
+                    Completed in {formatDurationMs(activeTrace.total_duration_ms)} ({activeTrace.name}).
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-black/[0.07] dark:border-white/[0.08] overflow-hidden">
+                    <div className="hidden sm:grid sm:grid-cols-[40px_minmax(0,1fr)_128px_76px] sm:items-center sm:gap-3 px-4 py-2 bg-black/[0.02] dark:bg-white/[0.025] border-b border-black/[0.06] dark:border-white/[0.07] font-mono uppercase tracking-[0.04em] text-[10.5px] text-muted">
+                      <span aria-hidden="true" className="w-10 shrink-0" />
+                      <div>Execution Stage ({activeTrace.spans.length})</div>
+                      <div>Share</div>
+                      <div className="text-right">Latency</div>
                     </div>
-                  )}
+                    <div className="sm:hidden flex items-center justify-between px-4 py-2 bg-black/[0.02] dark:bg-white/[0.025] border-b border-black/[0.06] dark:border-white/[0.07] font-mono uppercase tracking-[0.04em] text-[10px] text-muted">
+                      <span>Execution Stages ({activeTrace.spans.length})</span>
+                      <span>Latency</span>
+                    </div>
+                    <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+                      {[...activeTrace.spans]
+                        .sort((a, b) => (Date.parse(a.start_time || "") || 0) - (Date.parse(b.start_time || "") || 0))
+                        .map((sp) => {
+                        const parsed = parseTraceSpan(sp);
+                        const total = activeTrace.total_duration_ms || 1;
+                        const sharePct = Math.min(100, Math.max(0, (sp.duration_ms / total) * 100));
+                        const durationRatio = Math.min(1, Math.max(0, sp.duration_ms / maxTraceSpanDuration));
+                        // Compress the wide duration range so short spans remain visible
+                        // beside long generation spans, while preserving their ordering.
+                        const barWidth = durationRatio > 0
+                          ? Math.min(100, Math.max(4, Math.pow(durationRatio, 0.4) * 100))
+                          : 0;
+                        const isExpanded = expandedSpanId === sp.span_id;
 
-                  {showTraceDetails && (
-                    <pre className="p-3.5 rounded-xl bg-black/[0.03] dark:bg-white/[0.03] border border-black/[0.07] dark:border-white/[0.08] font-mono text-[11px] text-ink/90 overflow-x-auto max-h-64 overflow-y-auto ragvion-scrollbar whitespace-pre-wrap break-words">
-                      {JSON.stringify(buildSanitizedTraceMetadataView(activeTrace), null, 2)}
-                    </pre>
-                  )}
-                </div>
-              )}
+                        return (
+                          <div key={sp.span_id} className="min-w-0">
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
+                              onClick={() =>
+                                setExpandedSpanId((prev) => (prev === sp.span_id ? null : sp.span_id))
+                              }
+                              className="w-full px-4 py-3 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer min-w-0 block focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ink/40"
+                            >
+                              {/* Desktop Aligned 4-Track Waterfall Row */}
+                              <div className="hidden sm:grid sm:grid-cols-[40px_minmax(0,1fr)_128px_76px] sm:items-center sm:gap-3">
+                                <span className="w-10 text-muted flex items-center gap-1.5 shrink-0">
+                                  {isExpanded ? (
+                                    <ChevronDown className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <ChevronRight className="w-3.5 h-3.5" />
+                                  )}
+                                  {parsed.status === "failed" ? (
+                                    <XCircle className="w-3.5 h-3.5 text-red-500/80" />
+                                  ) : parsed.status === "warning" ? (
+                                    <AlertTriangle className="w-3.5 h-3.5 text-amber-500/80" />
+                                  ) : parsed.status === "running" ? (
+                                    <Loader2 className="w-3.5 h-3.5 text-blue-500/80 animate-spin" />
+                                  ) : parsed.status === "cancelled" || parsed.status === "skipped" ? (
+                                    <span className="w-3.5 h-3.5 rounded-full border border-muted/60" />
+                                  ) : (
+                                    <Check className="w-3.5 h-3.5 text-muted" />
+                                  )}
+                                </span>
 
-              {activeTrace.spans.length === 0 ? (
-                <div className="p-4 text-[12px] text-muted break-words [overflow-wrap:anywhere]">
-                  Completed in {formatDurationMs(activeTrace.total_duration_ms)} ({activeTrace.name}).
-                </div>
-              ) : (
-                <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06] max-h-[460px] overflow-y-auto ragvion-scrollbar">
-                  {[...activeTrace.spans]
-                    .sort((a, b) => (Date.parse(a.start_time || "") || 0) - (Date.parse(b.start_time || "") || 0))
-                    .map((sp) => {
-                    const parsed = parseTraceSpan(sp);
-                    const total = activeTrace.total_duration_ms || 1;
-                    const sharePct = Math.min(100, Math.max(0, (sp.duration_ms / total) * 100));
-                    const durationRatio = Math.min(1, Math.max(0, sp.duration_ms / maxTraceSpanDuration));
-                    // Compress the wide duration range so short spans remain visible
-                    // beside long generation spans, while preserving their ordering.
-                    const barWidth = durationRatio > 0
-                      ? Math.min(100, Math.max(4, Math.pow(durationRatio, 0.4) * 100))
-                      : 0;
-                    const isExpanded = expandedSpanId === sp.span_id;
-
-                    return (
-                      <div key={sp.span_id} className="min-w-0">
-                        <button
-                          type="button"
-                          aria-expanded={isExpanded}
-                          onClick={() =>
-                            setExpandedSpanId((prev) => (prev === sp.span_id ? null : sp.span_id))
-                          }
-                          className="w-full px-4 py-3 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer min-w-0 block focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ink/40"
-                        >
-                          {/* Desktop Aligned 4-Track Waterfall Row */}
-                          <div className="hidden sm:grid sm:grid-cols-[40px_minmax(0,1fr)_128px_76px] sm:items-center sm:gap-3">
-                            <span className="w-10 text-muted flex items-center gap-1.5 shrink-0">
-                              {isExpanded ? (
-                                <ChevronDown className="w-3.5 h-3.5" />
-                              ) : (
-                                <ChevronRight className="w-3.5 h-3.5" />
-                              )}
-                              {parsed.status === "failed" ? (
-                                <XCircle className="w-3.5 h-3.5 text-red-500/80" />
-                              ) : parsed.status === "warning" ? (
-                                <AlertTriangle className="w-3.5 h-3.5 text-amber-500/80" />
-                              ) : parsed.status === "running" ? (
-                                <Loader2 className="w-3.5 h-3.5 text-blue-500/80 animate-spin" />
-                              ) : parsed.status === "cancelled" || parsed.status === "skipped" ? (
-                                <span className="w-3.5 h-3.5 rounded-full border border-muted/60" />
-                              ) : (
-                                <Check className="w-3.5 h-3.5 text-muted" />
-                              )}
-                            </span>
-
-                            <div className="min-w-0">
-                              <div className="text-[12.5px] font-medium text-ink leading-snug break-words [overflow-wrap:anywhere]">
-                                {parsed.title}
-                              </div>
-                              {parsed.description && (
-                                <div className="text-[11px] font-mono text-muted mt-0.5 leading-snug break-words [overflow-wrap:anywhere]">
-                                  {parsed.description}
+                                <div className="min-w-0">
+                                  <div className="text-[12.5px] font-medium text-ink leading-snug break-words [overflow-wrap:anywhere]">
+                                    {parsed.title}
+                                  </div>
+                                  {parsed.description && (
+                                    <div className="text-[11px] font-mono text-muted mt-0.5 leading-snug break-words [overflow-wrap:anywhere]">
+                                      {parsed.description}
+                                    </div>
+                                  )}
                                 </div>
-                              )}
-                            </div>
 
-                            <div className="w-32 shrink-0">
-                              <div className="relative h-1.5 rounded-sm bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
+                                <div className="w-32 shrink-0">
+                                  <div className="relative h-1.5 rounded-sm bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
+                                    {barWidth > 0 && (
+                                      <div
+                                        className={`h-full rounded-sm ${
+                                          parsed.status === "failed"
+                                            ? "bg-red-500/70"
+                                            : parsed.status === "completed"
+                                              ? "bg-obsidian dark:bg-white"
+                                              : "bg-obsidian/55 dark:bg-white/50"
+                                        }`}
+                                        style={{ width: `${barWidth}%` }}
+                                      />
+                                    )}
+                                  </div>
+                                </div>
+
+                                <span className="font-mono text-[11.5px] text-muted w-[76px] text-right tabular-nums whitespace-nowrap">
+                                  {formatDurationMs(sp.duration_ms)}
+                                </span>
+                              </div>
+
+                              {/* Mobile Stacked Waterfall Stage Row */}
+                              <div className="sm:hidden">
+                                <div className="grid grid-cols-[36px_minmax(0,1fr)_auto] items-start gap-2.5">
+                                  <span className="mt-0.5 text-muted flex items-center gap-1 shrink-0">
+                                    {isExpanded ? (
+                                      <ChevronDown className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <ChevronRight className="w-3.5 h-3.5" />
+                                    )}
+                                    {parsed.status === "failed" ? (
+                                      <XCircle className="w-3.5 h-3.5 text-red-500/80" />
+                                    ) : parsed.status === "warning" ? (
+                                      <AlertTriangle className="w-3.5 h-3.5 text-amber-500/80" />
+                                    ) : parsed.status === "running" ? (
+                                      <Loader2 className="w-3.5 h-3.5 text-blue-500/80 animate-spin" />
+                                    ) : parsed.status === "cancelled" || parsed.status === "skipped" ? (
+                                      <span className="w-3.5 h-3.5 rounded-full border border-muted/60" />
+                                    ) : (
+                                      <Check className="w-3.5 h-3.5 text-muted" />
+                                    )}
+                                  </span>
+                                  <div className="min-w-0">
+                                    <div className="text-[12.5px] font-medium text-ink leading-snug break-words [overflow-wrap:anywhere]">
+                                      {parsed.title}
+                                    </div>
+                                    {parsed.description && (
+                                      <div className="text-[11px] font-mono text-muted mt-0.5 leading-snug break-words [overflow-wrap:anywhere]">
+                                        {parsed.description}
+                                      </div>
+                                    )}
+                                  </div>
+                                  <span className="font-mono text-[11.5px] text-muted text-right tabular-nums whitespace-nowrap shrink-0 mt-0.5">
+                                    {formatDurationMs(sp.duration_ms)}
+                                  </span>
+                                </div>
                                 {barWidth > 0 && (
-                                  <div
-                                    className={`h-full rounded-sm ${
-                                      parsed.status === "failed"
-                                        ? "bg-red-500/70"
-                                        : parsed.status === "completed"
-                                          ? "bg-obsidian dark:bg-white"
-                                          : "bg-obsidian/55 dark:bg-white/50"
-                                    }`}
-                                    style={{ width: `${barWidth}%` }}
-                                  />
-                                )}
-                              </div>
-                            </div>
-
-                            <span className="font-mono text-[11.5px] text-muted w-[76px] text-right tabular-nums whitespace-nowrap">
-                              {formatDurationMs(sp.duration_ms)}
-                            </span>
-                          </div>
-
-                          {/* Mobile Stacked Waterfall Stage Row */}
-                          <div className="sm:hidden">
-                            <div className="grid grid-cols-[36px_minmax(0,1fr)_auto] items-start gap-2.5">
-                              <span className="mt-0.5 text-muted flex items-center gap-1 shrink-0">
-                                {isExpanded ? (
-                                  <ChevronDown className="w-3.5 h-3.5" />
-                                ) : (
-                                  <ChevronRight className="w-3.5 h-3.5" />
-                                )}
-                                {parsed.status === "failed" ? (
-                                  <XCircle className="w-3.5 h-3.5 text-red-500/80" />
-                                ) : parsed.status === "warning" ? (
-                                  <AlertTriangle className="w-3.5 h-3.5 text-amber-500/80" />
-                                ) : parsed.status === "running" ? (
-                                  <Loader2 className="w-3.5 h-3.5 text-blue-500/80 animate-spin" />
-                                ) : parsed.status === "cancelled" || parsed.status === "skipped" ? (
-                                  <span className="w-3.5 h-3.5 rounded-full border border-muted/60" />
-                                ) : (
-                                  <Check className="w-3.5 h-3.5 text-muted" />
-                                )}
-                              </span>
-                              <div className="min-w-0">
-                                <div className="text-[12.5px] font-medium text-ink leading-snug break-words [overflow-wrap:anywhere]">
-                                  {parsed.title}
-                                </div>
-                                {parsed.description && (
-                                  <div className="text-[11px] font-mono text-muted mt-0.5 leading-snug break-words [overflow-wrap:anywhere]">
-                                    {parsed.description}
+                                  <div className="pl-[46px] mt-2">
+                                    <div className="relative h-1.5 rounded-sm bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
+                                      <div
+                                        className={`h-full rounded-sm ${
+                                          parsed.status === "failed"
+                                            ? "bg-red-500/70"
+                                            : parsed.status === "completed"
+                                              ? "bg-obsidian dark:bg-white"
+                                              : "bg-obsidian/55 dark:bg-white/50"
+                                        }`}
+                                        style={{ width: `${barWidth}%` }}
+                                      />
+                                    </div>
                                   </div>
                                 )}
                               </div>
-                              <span className="font-mono text-[11.5px] text-muted text-right tabular-nums whitespace-nowrap shrink-0 mt-0.5">
-                                {formatDurationMs(sp.duration_ms)}
-                              </span>
-                            </div>
-                            {barWidth > 0 && (
-                              <div className="pl-[46px] mt-2">
-                                <div className="relative h-1.5 rounded-sm bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
-                                  <div
-                                    className={`h-full rounded-sm ${
-                                      parsed.status === "failed"
-                                        ? "bg-red-500/70"
-                                        : parsed.status === "completed"
-                                          ? "bg-obsidian dark:bg-white"
-                                          : "bg-obsidian/55 dark:bg-white/50"
-                                    }`}
-                                    style={{ width: `${barWidth}%` }}
-                                  />
+                            </button>
+
+                            {isExpanded && (
+                              <div className="px-4 pb-3.5 pt-2.5 sm:pl-[68px] sm:pr-4 bg-black/[0.015] dark:bg-white/[0.02] border-t border-black/[0.04] dark:border-white/[0.05] text-[11px] font-mono space-y-1.5 min-w-0">
+                                <div className="flex flex-wrap gap-x-5 gap-y-1 text-muted">
+                                  <span>
+                                    Type: <span className="text-ink">{sp.span_type}</span>
+                                  </span>
+                                  <span>
+                                    Status: <span className="text-ink">{parsed.status}</span>
+                                  </span>
+                                  <span>
+                                    Share:{" "}
+                                    <span className="text-ink tabular-nums">
+                                      {sp.duration_ms > 0 ? `${sharePct.toFixed(1)}%` : "0%"}
+                                    </span>
+                                  </span>
                                 </div>
+                                <div className="text-muted break-words [overflow-wrap:anywhere]">
+                                  Event: <span className="text-ink">{sp.name}</span>
+                                </div>
+                                {sp.parent_span_id && <div className="text-muted break-words [overflow-wrap:anywhere]">Parent span: <span className="text-ink">{sp.parent_span_id}</span></div>}
+                                {sp.start_time && <div className="text-muted">Started: <span className="text-ink">{new Date(sp.start_time).toLocaleString()}</span></div>}
+                                {sp.end_time && <div className="text-muted">Ended: <span className="text-ink">{new Date(sp.end_time).toLocaleString()}</span></div>}
+                                {sp.status_message && <div className="text-red-500 break-words [overflow-wrap:anywhere]">Error: {sp.status_message}</div>}
+                                {sp.metadata && Object.keys(sp.metadata).length > 0 && <div className="text-muted break-words [overflow-wrap:anywhere]">Metadata: <span className="text-ink">{JSON.stringify(sp.metadata)}</span></div>}
+                                {sp.input_data && Object.keys(sp.input_data).length > 0 && <div className="text-muted break-words [overflow-wrap:anywhere]">Input: <span className="text-ink">{JSON.stringify(sp.input_data)}</span></div>}
+                                {sp.output_data && Object.keys(sp.output_data).length > 0 && <div className="text-muted break-words [overflow-wrap:anywhere]">Output: <span className="text-ink">{JSON.stringify(sp.output_data)}</span></div>}
                               </div>
                             )}
                           </div>
-                        </button>
-
-                        {isExpanded && (
-                          <div className="px-4 pb-3.5 pt-2.5 sm:pl-[68px] sm:pr-4 bg-black/[0.015] dark:bg-white/[0.02] border-t border-black/[0.04] dark:border-white/[0.05] text-[11px] font-mono space-y-1.5 min-w-0">
-                            <div className="flex flex-wrap gap-x-5 gap-y-1 text-muted">
-                              <span>
-                                Type: <span className="text-ink">{sp.span_type}</span>
-                              </span>
-                              <span>
-                                Status: <span className="text-ink">{parsed.status}</span>
-                              </span>
-                              <span>
-                                Share:{" "}
-                                <span className="text-ink tabular-nums">
-                                  {sp.duration_ms > 0 ? `${sharePct.toFixed(1)}%` : "0%"}
-                                </span>
-                              </span>
-                            </div>
-                            <div className="text-muted break-words [overflow-wrap:anywhere]">
-                              Event: <span className="text-ink">{sp.name}</span>
-                            </div>
-                            {sp.parent_span_id && <div className="text-muted break-words [overflow-wrap:anywhere]">Parent span: <span className="text-ink">{sp.parent_span_id}</span></div>}
-                            {sp.start_time && <div className="text-muted">Started: <span className="text-ink">{new Date(sp.start_time).toLocaleString()}</span></div>}
-                            {sp.end_time && <div className="text-muted">Ended: <span className="text-ink">{new Date(sp.end_time).toLocaleString()}</span></div>}
-                            {sp.status_message && <div className="text-red-500 break-words [overflow-wrap:anywhere]">Error: {sp.status_message}</div>}
-                            {sp.metadata && Object.keys(sp.metadata).length > 0 && <div className="text-muted break-words [overflow-wrap:anywhere]">Metadata: <span className="text-ink">{JSON.stringify(sp.metadata)}</span></div>}
-                            {sp.input_data && Object.keys(sp.input_data).length > 0 && <div className="text-muted break-words [overflow-wrap:anywhere]">Input: <span className="text-ink">{JSON.stringify(sp.input_data)}</span></div>}
-                            {sp.output_data && Object.keys(sp.output_data).length > 0 && <div className="text-muted break-words [overflow-wrap:anywhere]">Output: <span className="text-ink">{JSON.stringify(sp.output_data)}</span></div>}
-                          </div>
-                        )}
-                      </div>
-                    );
-                    })}
-                </div>
-              )}
+                        );
+                        })}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </section>

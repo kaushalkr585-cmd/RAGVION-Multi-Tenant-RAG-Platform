@@ -176,6 +176,8 @@ test("responsive SaaS layout contracts use shared CSS grids and clean mobile car
     /grid-cols-\[minmax\(0,31fr\)_minmax\(0,28fr\)_minmax\(0,28fr\)_minmax\(0,13fr\)\]/
   );
 
-  // Unified 4-track CSS grid for desktop execution stages
+  // Unified 4-track CSS grid for desktop execution stages inside aligned bordered card (no nested scrollbar)
   assert.match(telemetrySrc, /sm:grid-cols-\[40px_minmax\(0,1fr\)_128px_76px\]/);
+  assert.match(telemetrySrc, /Execution Stage \(\{activeTrace\.spans\.length\}\)/);
+  assert.doesNotMatch(telemetrySrc, /max-h-\[460px\]\s+overflow-y-auto/);
 });
