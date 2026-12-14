@@ -1,4 +1,5 @@
 import { reconcileEvaluationSnapshot } from "./evaluationSync";
+import { normalizeKnowledgeMode } from "./knowledgeMode";
 import {
   AuthUser,
   BenchmarkRunResponse,
@@ -597,7 +598,7 @@ export async function sendChatCompletion(params: {
       history: params.history || null,
       strategy: params.strategy,
       query_mode: params.queryMode,
-      knowledge_mode: params.knowledgeMode || null,
+      knowledge_mode: normalizeKnowledgeMode(params.knowledgeMode),
       top_k: params.topK,
       document_id: params.documentId || null,
       document_ids: params.documentIds?.length ? params.documentIds : null,
@@ -769,7 +770,7 @@ export async function streamChatCompletion(
         history: params.history || null,
         strategy: params.strategy,
         query_mode: params.queryMode,
-        knowledge_mode: params.knowledgeMode || null,
+        knowledge_mode: normalizeKnowledgeMode(params.knowledgeMode),
         top_k: params.topK,
         document_id: params.documentId || null,
         document_ids: params.documentIds?.length ? params.documentIds : null,
@@ -1553,7 +1554,7 @@ export async function guestStreamChatCompletion(
         history: params.history || [],
         strategy: params.strategy,
         query_mode: params.queryMode,
-        knowledge_mode: params.knowledgeMode || "hybrid_knowledge",
+        knowledge_mode: normalizeKnowledgeMode(params.knowledgeMode),
         top_k: params.topK,
         document_id: params.documentId || null,
         document_ids: params.documentIds?.length ? params.documentIds : null,

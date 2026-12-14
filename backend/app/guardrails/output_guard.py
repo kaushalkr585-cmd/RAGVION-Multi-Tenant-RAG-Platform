@@ -14,6 +14,7 @@ from app.guardrails.citations import (
     _extract_refs_from_block,
 )
 from app.guardrails.relevance import UNSUPPORTED_REFUSAL_MESSAGE
+from app.core.knowledge_mode import is_pure_insufficient_evidence_answer
 from app.schemas.chat import RetrievedChunk
 from app.schemas.guardrails import CitationItem, OutputValidationResult
 
@@ -183,32 +184,11 @@ class OutputGuardrail:
 
         # Handle explicit safe refusals and honest insufficient-evidence acknowledgements gracefully
         low_ans = answer.lower()
-        is_honest_gap = (
-            UNSUPPORTED_REFUSAL_MESSAGE.lower() in low_ans
+        is_honest_gap = is_pure_insufficient_evidence_answer(answer) and (
+            not valid_indices
+            or UNSUPPORTED_REFUSAL_MESSAGE.lower() in low_ans
             or "do not have enough" in low_ans
-            or (
-                not valid_indices
-                and any(
-                    phrase in low_ans
-                    for phrase in (
-                        "couldn't find",
-                        "could not find",
-                        "don't contain",
-                        "do not contain",
-                        "doesn't contain",
-                        "does not contain",
-                        "do not specify",
-                        "does not specify",
-                        "not mentioned in the uploaded",
-                        "not discussed in the uploaded",
-                        "no discussion of",
-                        "do not appear to cover",
-                        "doesn't appear to cover",
-                        "not enough evidence",
-                        "insufficient evidence",
-                    )
-                )
-            )
+            or "insufficient_evidence" in low_ans
         )
         if is_honest_gap:
             return (

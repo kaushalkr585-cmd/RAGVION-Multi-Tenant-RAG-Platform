@@ -121,6 +121,23 @@ class _ComparisonEvidenceLLM(GroqLLMClient):
     ) -> str:
         return f"Insufficient verified evidence in available documents for: {query[:120]}"
 
+    async def generate_general(
+        self,
+        query: str,
+        history=None,
+        system_prompt_override: Optional[str] = None,
+    ) -> str:
+        return f"General AI knowledge: {query[:120]}"
+
+    async def generate_general_fallback(
+        self,
+        query: str,
+        history=None,
+        available_filenames=None,
+        fallback_reason: Optional[str] = None,
+    ) -> str:
+        return f"General AI knowledge: {query[:120]}"
+
 
 def _upload_text_doc(client: TestClient, ws_id: str, filename: str, text: str) -> str:
     res = client.post(

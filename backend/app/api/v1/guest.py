@@ -31,7 +31,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -78,8 +78,16 @@ from app.guardrails.relevance import (
 )
 from app.ingestion.parsers import validate_file_content
 from app.ingestion.pipeline import IngestionPipeline
+from app.core.knowledge_mode import (
+    append_knowledge_mode_trace,
+    filter_history_for_general_ai,
+    is_pure_insufficient_evidence_answer,
+    log_knowledge_mode_decision,
+    normalize_knowledge_mode,
+)
 from app.intelligence.multi_retrieval import MultiQueryRetriever
 from app.intelligence.provenance import (
+    has_general_knowledge_marker,
     resolve_response_mode,
     resolve_response_provenance,
     resolve_source_types,
@@ -259,6 +267,11 @@ class GuestChatRequest(BaseModel):
     document_ids: Optional[List[str]] = None
     suggestion_evidence: Optional[SuggestionProvenanceInput] = None
     include_demo_knowledge: bool = Field(default=True)
+
+    @field_validator("knowledge_mode", mode="before")
+    @classmethod
+    def _normalize_knowledge_mode(cls, value: Optional[str]) -> KnowledgeModeType:
+        return normalize_knowledge_mode(value, default="hybrid_knowledge")
 
 
 class GuestFeedbackRequest(BaseModel):
@@ -662,6 +675,9 @@ async def guest_chat_stream(
         request.document_id or request.document_ids
     )
     last_mode = _GUEST_LAST_MODE.get(gid)
+    effective_knowledge_mode = normalize_knowledge_mode(
+        request.knowledge_mode, default="hybrid_knowledge"
+    )
     route_preview = query_router.classify(
         query=request.message,
         history=request.history,
@@ -669,6 +685,7 @@ async def guest_chat_stream(
         selected_document=bool(request.document_id) or (request.suggestion_evidence is not None),
         cached_last_mode=last_mode,
         is_llm_live=llm.is_live,
+        knowledge_mode=effective_knowledge_mode,
     )
     if request.include_demo_knowledge and not route_preview.skip_retrieval:
         await anyio.to_thread.run_sync(
@@ -715,10 +732,8 @@ async def guest_chat_stream(
                     return
                 sanitized_query = in_res.sanitized_query
 
-            effective_knowledge_mode: KnowledgeModeType = (
-                request.knowledge_mode
-                if request.knowledge_mode in ("strict_document", "hybrid_knowledge", "general_ai")
-                else "hybrid_knowledge"
+            effective_knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
+                request.knowledge_mode, default="hybrid_knowledge"
             )
             stage = "query_routing"
             route_decision = query_router.classify(
@@ -757,6 +772,8 @@ async def guest_chat_stream(
                 guest_history = (
                     request.history if route_decision.uses_conversation_context else []
                 )
+                if is_fallback or effective_knowledge_mode == "general_ai":
+                    guest_history = filter_history_for_general_ai(guest_history)
                 checked_filenames = (
                     [ref.filename for ref in checked_doc_refs if ref.filename]
                     if checked_doc_refs
@@ -813,6 +830,18 @@ async def guest_chat_stream(
                 _GUEST_LAST_MODE[gid] = "general_chat"
 
                 dur = (time.perf_counter() - start_time) * 1000.0
+                exec_path = (
+                    "hybrid_fallback"
+                    if is_fallback
+                    else ("general_ai_direct" if effective_knowledge_mode == "general_ai" else "hybrid_no_docs_general")
+                )
+                append_knowledge_mode_trace(
+                    trace_steps,
+                    knowledge_mode=effective_knowledge_mode,
+                    execution_path=exec_path,
+                    validation_executed=is_fallback,
+                    response_classification="GENERAL_KNOWLEDGE",
+                )
                 trace_steps.append(f"10.response_delivered:{dur:.1f}ms")
                 provenance_obj = resolve_response_provenance(
                     answer_source="GENERAL_KNOWLEDGE",
@@ -836,6 +865,18 @@ async def guest_chat_stream(
                     ],
                     tenant_user_id="guest",
                     provenance=provenance_obj,
+                )
+                log_knowledge_mode_decision(
+                    request_id=request_id,
+                    endpoint="/api/v1/guest/chat/stream",
+                    knowledge_mode=effective_knowledge_mode,
+                    execution_path=exec_path,
+                    retrieval_executed=not route_decision.skip_retrieval,
+                    retrieved_chunks_count=len(checked_chunks or []),
+                    evidence_sufficiency=(evidence_assessment.evidence_level if evidence_assessment is not None else "not_applicable"),
+                    hybrid_fallback_triggered=is_fallback,
+                    validation_executed=is_fallback,
+                    response_classification="GENERAL_KNOWLEDGE",
                 )
                 logger.info(
                     f"[llm-route request_id={request_id}] mode=general_chat retrieval_triggered={not route_decision.skip_retrieval} "
@@ -1035,6 +1076,25 @@ async def guest_chat_stream(
                         for fn in (avail_files or [])
                     ]
                 )
+                append_knowledge_mode_trace(
+                    trace_steps,
+                    knowledge_mode=effective_knowledge_mode,
+                    execution_path="strict_insufficient_evidence" if effective_knowledge_mode == "strict_document" else "rag_insufficient_evidence",
+                    validation_executed=True,
+                    response_classification="INSUFFICIENT_EVIDENCE",
+                )
+                log_knowledge_mode_decision(
+                    request_id=request_id,
+                    endpoint="/api/v1/guest/chat/stream",
+                    knowledge_mode=effective_knowledge_mode,
+                    execution_path="strict_insufficient_evidence" if effective_knowledge_mode == "strict_document" else "rag_insufficient_evidence",
+                    retrieval_executed=True,
+                    retrieved_chunks_count=len(checked_chunks_for_gap or []),
+                    evidence_sufficiency=(evidence_assessment.evidence_level if evidence_assessment is not None else "insufficient"),
+                    hybrid_fallback_triggered=False,
+                    validation_executed=True,
+                    response_classification="INSUFFICIENT_EVIDENCE",
+                )
                 provenance_gap = resolve_response_provenance(
                     answer_source="INSUFFICIENT_EVIDENCE",
                     knowledge_mode=effective_knowledge_mode,
@@ -1121,12 +1181,36 @@ async def guest_chat_stream(
                         yield sse_evt
                     return
                 else:
-                    base_hint = "No indexed documents or matching passages were found in this guest session. Upload a document or enable demo knowledge."
+                    if effective_knowledge_mode == "strict_document":
+                        base_hint = (
+                            f"{UNSUPPORTED_REFUSAL_MESSAGE} "
+                            "No indexed documents were found in this session for Strict Document Mode. "
+                            "Upload or select relevant files, or switch to Hybrid or General AI Mode."
+                        )
+                        is_unsupported = True
+                    else:
+                        base_hint = "No indexed documents or matching passages were found in this guest session. Upload a document or enable demo knowledge."
+                        is_unsupported = bool(stale_note)
                     doc_hint = f"{stale_note} {base_hint}" if stale_note else base_hint
-                    is_unsupported = bool(stale_note)
 
                 trace_steps.append("retrieval_empty:no_matching_vectors")
+                append_knowledge_mode_trace(
+                    trace_steps,
+                    knowledge_mode=effective_knowledge_mode,
+                    execution_path="strict_empty_retrieval" if effective_knowledge_mode == "strict_document" else "rag_empty_retrieval",
+                    validation_executed=True,
+                    response_classification="INSUFFICIENT_EVIDENCE",
+                )
                 yield f"event: token\ndata: {json.dumps({'delta': doc_hint})}\n\n"
+                provenance_empty = resolve_response_provenance(
+                    answer_source="INSUFFICIENT_EVIDENCE",
+                    knowledge_mode=effective_knowledge_mode,
+                    checked_chunks=[],
+                    document_references=guest_checked_refs,
+                    evidence_available=False,
+                    general_knowledge_used=False,
+                    fallback_reason="no_matching_vectors",
+                )
                 report = GuardrailReport(
                     input_safe=True,
                     unsupported_question=is_unsupported,
@@ -1135,10 +1219,23 @@ async def guest_chat_stream(
                     hallucination_risk="low",
                     warnings=["retrieved_chunks=0"],
                     tenant_user_id="guest",
+                    provenance=provenance_empty,
                 )
                 dur = (time.perf_counter() - start_time) * 1000.0
+                log_knowledge_mode_decision(
+                    request_id=request_id,
+                    endpoint="/api/v1/guest/chat/stream",
+                    knowledge_mode=effective_knowledge_mode,
+                    execution_path="strict_empty_retrieval" if effective_knowledge_mode == "strict_document" else "rag_empty_retrieval",
+                    retrieval_executed=True,
+                    retrieved_chunks_count=0,
+                    evidence_sufficiency="insufficient",
+                    hybrid_fallback_triggered=False,
+                    validation_executed=True,
+                    response_classification="INSUFFICIENT_EVIDENCE",
+                )
                 yield f"event: sources\ndata: {json.dumps({'strategy': request.strategy, 'sources': [], 'citations': []})}\n\n"
-                yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'guardrails': report.model_dump(), 'execution_trace': trace_steps})}\n\n"
+                yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'guardrails': report.model_dump(), 'knowledge_mode_used': effective_knowledge_mode, 'provenance': provenance_empty.model_dump(), 'execution_trace': trace_steps})}\n\n"
                 yield "event: done\ndata: {}\n\n"
                 return
 
@@ -1246,13 +1343,16 @@ async def guest_chat_stream(
                 components=comp_sub_queries,
                 stale_note=stale_note,
             )
-            use_hybrid_prompt = bool(
+            allow_hybrid_fallback = bool(
                 effective_knowledge_mode == "hybrid_knowledge"
                 and route_decision.allow_general_fallback
-                and evidence_assessment is not None
-                and evidence_assessment.evidence_level == "partial"
                 and not stale_note
                 and llm.is_live
+            )
+            use_hybrid_prompt = bool(
+                allow_hybrid_fallback
+                and evidence_assessment is not None
+                and evidence_assessment.evidence_level == "partial"
             )
             if use_hybrid_prompt:
                 trace_steps.append("generation:hybrid_synthesis")
@@ -1262,11 +1362,11 @@ async def guest_chat_stream(
                 "context_chunks": retrieved_chunks,
                 "history": guest_history,
             }
-            if (
-                use_hybrid_prompt
-                and "hybrid_mode" in inspect.signature(llm.generate_stream).parameters
-            ):
+            guest_sig_params = inspect.signature(llm.generate_stream).parameters
+            if use_hybrid_prompt and "hybrid_mode" in guest_sig_params:
                 guest_stream_kwargs["hybrid_mode"] = True
+            if allow_hybrid_fallback and "allow_hybrid_fallback" in guest_sig_params:
+                guest_stream_kwargs["allow_hybrid_fallback"] = True
 
             async for token in llm.generate_stream(**guest_stream_kwargs):
                 if await http_request.is_disconnected():
@@ -1293,20 +1393,61 @@ async def guest_chat_stream(
                 conversation_context_used=route_decision.uses_conversation_context,
                 execution_trace=trace_steps,
             )
+            has_gen_marker = has_general_knowledge_marker(complete)
             is_honest_insufficiency = (
-                (not out_val.is_grounded and out_val.hallucination_risk == "low")
-                or "do not have enough relevant information" in complete.lower()
-                or UNSUPPORTED_REFUSAL_MESSAGE.lower() in complete.lower()
+                is_pure_insufficient_evidence_answer(complete)
+                or (
+                    (not out_val.is_grounded and out_val.hallucination_risk == "low")
+                    and not has_gen_marker
+                )
             )
+            hybrid_recovery_used = False
+            if is_honest_insufficiency and allow_hybrid_fallback:
+                hybrid_recovery_used = True
+                trace_steps.append("route_fallback:post_generation_hybrid_recovery")
+                trace_steps.append("generation:general_fallback")
+                yield f"event: status\ndata: {json.dumps({'stage': 'generating', 'message': 'Using general AI knowledge (documents lacked sufficient evidence)...', 'request_id': request_id})}\n\n"
+                sep = "\n\nGeneral AI knowledge:\n"
+                parts.append(sep)
+                yield f"event: token\ndata: {json.dumps({'delta': sep})}\n\n"
+                checked_filenames_fb = [
+                    ref.filename
+                    for ref in (evidence_assessment.checked_document_references if evidence_assessment else [])
+                    if getattr(ref, "filename", None)
+                ] or list(dict.fromkeys(c.filename for c in checked_chunks if getattr(c, "filename", None)))
+                fb_iter = llm.generate_general_fallback_stream(
+                    query=build_selected_context_query(sanitized_query, request.selected_context),
+                    history=filter_history_for_general_ai(guest_history),
+                    available_filenames=checked_filenames_fb or None,
+                    fallback_reason="post_generation_insufficient_evidence",
+                )
+                async for tok in strip_citations_from_stream(fb_iter):
+                    if await http_request.is_disconnected():
+                        return
+                    parts.append(tok)
+                    yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
+                complete = sanitize_non_document_citations("".join(parts))
+                citations = []
+                source_types = resolve_source_types(
+                    conversation_mode="general_chat",
+                    answer=complete,
+                    verified_document_citations=[],
+                    conversation_context_used=route_decision.uses_conversation_context,
+                    execution_trace=trace_steps,
+                )
+                is_honest_insufficiency = False
+
             response_mode = resolve_response_mode(
-                conversation_mode="rag",
+                conversation_mode="general_chat" if hybrid_recovery_used else "rag",
                 unsupported_question=is_honest_insufficiency,
                 source_types=source_types,
                 verified_document_citations=citations,
                 answer=complete,
-                evidence_available=not is_honest_insufficiency,
+                evidence_available=not is_honest_insufficiency and not hybrid_recovery_used,
                 execution_trace=trace_steps,
             )
+            effective_guest_conv_mode = "general_chat" if response_mode == "GENERAL_KNOWLEDGE" else "rag"
+            _GUEST_LAST_MODE[gid] = effective_guest_conv_mode
             provenance_obj = resolve_response_provenance(
                 answer_source=response_mode,
                 knowledge_mode=effective_knowledge_mode,
@@ -1315,8 +1456,8 @@ async def guest_chat_stream(
                 general_knowledge_used=response_mode in ("HYBRID", "GENERAL_KNOWLEDGE"),
                 fallback_reason=(
                     evidence_assessment.reason
-                    if (evidence_assessment is not None and response_mode in ("HYBRID", "INSUFFICIENT_EVIDENCE"))
-                    else None
+                    if (evidence_assessment is not None and response_mode in ("HYBRID", "INSUFFICIENT_EVIDENCE", "GENERAL_KNOWLEDGE"))
+                    else ("post_generation_insufficient_evidence" if hybrid_recovery_used else None)
                 ),
                 evidence_assessment=evidence_assessment,
             )
@@ -1324,26 +1465,53 @@ async def guest_chat_stream(
             guard_report = GuardrailReport(
                 input_safe=True,
                 unsupported_question=is_honest_insufficiency,
-                is_grounded=out_val.is_grounded and not is_honest_insufficiency,
+                is_grounded=(out_val.is_grounded and not is_honest_insufficiency) if not hybrid_recovery_used else False,
                 response_mode=response_mode,
-                hallucination_risk=out_val.hallucination_risk,
-                grounding_score=out_val.grounding_score if not is_honest_insufficiency else 1.0,
-                warnings=out_val.warnings,
+                hallucination_risk="low" if hybrid_recovery_used else out_val.hallucination_risk,
+                grounding_score=1.0 if (is_honest_insufficiency or hybrid_recovery_used) else out_val.grounding_score,
+                warnings=(["fallback:post_generation_insufficient_evidence"] if hybrid_recovery_used else out_val.warnings),
                 tenant_user_id="guest",
                 provenance=provenance_obj,
             )
             dur = (time.perf_counter() - start_time) * 1000.0
+            append_knowledge_mode_trace(
+                trace_steps,
+                knowledge_mode=effective_knowledge_mode,
+                execution_path=(
+                    "hybrid_post_generation_fallback"
+                    if hybrid_recovery_used
+                    else ("strict_rag" if effective_knowledge_mode == "strict_document" else "hybrid_rag")
+                ),
+                validation_executed=True,
+                response_classification=response_mode,
+            )
             trace_steps.append(f"10.response_delivered:{dur:.1f}ms")
-            sources_dicts = [c.model_dump() for c in retrieved_chunks]
+            sources_dicts = [] if hybrid_recovery_used else [c.model_dump() for c in retrieved_chunks]
             citations_dicts = [cit.model_dump() for cit in citations]
 
+            log_knowledge_mode_decision(
+                request_id=request_id,
+                endpoint="/api/v1/guest/chat/stream",
+                knowledge_mode=effective_knowledge_mode,
+                execution_path=(
+                    "hybrid_post_generation_fallback"
+                    if hybrid_recovery_used
+                    else ("strict_rag" if effective_knowledge_mode == "strict_document" else "hybrid_rag")
+                ),
+                retrieval_executed=True,
+                retrieved_chunks_count=len(retrieved_chunks),
+                evidence_sufficiency=(evidence_assessment.evidence_level if evidence_assessment is not None else None),
+                hybrid_fallback_triggered=hybrid_recovery_used or response_mode in ("HYBRID", "GENERAL_KNOWLEDGE"),
+                validation_executed=True,
+                response_classification=response_mode,
+            )
             logger.info(
-                f"[llm-route request_id={request_id}] mode=rag retrieval_triggered=True retrieved_chunks={len(sources_dicts)} "
+                f"[llm-route request_id={request_id}] mode={effective_guest_conv_mode} retrieval_triggered=True retrieved_chunks={len(sources_dicts)} "
                 f"llm_provider=groq llm_model={llm.model} llm_ms={llm_ms:.1f} total_ms={dur:.1f} strategy={request.strategy}"
             )
 
             yield f"event: sources\ndata: {json.dumps({'strategy': request.strategy, 'sources': sources_dicts, 'citations': citations_dicts})}\n\n"
-            yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': 'rag', 'source_types': source_types, 'knowledge_mode_used': effective_knowledge_mode, 'provenance': provenance_obj.model_dump(), 'strategy': request.strategy, 'query_mode': request.query_mode, 'citations': citations_dicts, 'guardrails': guard_report.model_dump(), 'execution_trace': trace_steps})}\n\n"
+            yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': effective_guest_conv_mode, 'source_types': source_types, 'knowledge_mode_used': effective_knowledge_mode, 'provenance': provenance_obj.model_dump(), 'strategy': request.strategy, 'query_mode': request.query_mode, 'citations': citations_dicts, 'guardrails': guard_report.model_dump(), 'execution_trace': trace_steps})}\n\n"
             yield "event: done\ndata: {}\n\n"
         except asyncio.CancelledError:
             logger.info(

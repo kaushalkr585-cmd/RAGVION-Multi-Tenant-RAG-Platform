@@ -5,7 +5,9 @@ Defines Pydantic schemas for queries, retrieved context chunks, and LLM response
 
 from typing import List, Literal, Optional
 from uuid import uuid4
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.core.knowledge_mode import normalize_optional_knowledge_mode
 
 from app.schemas.guardrails import (
     CitationItem,
@@ -40,6 +42,11 @@ class GenerationConfig(BaseModel):
     strategy: Optional[RetrievalStrategyType] = None
     query_mode: Optional[QueryModeType] = None
     knowledge_mode: Optional[KnowledgeModeType] = None
+
+    @field_validator("knowledge_mode", mode="before")
+    @classmethod
+    def _normalize_knowledge_mode(cls, value: Optional[str]) -> Optional[KnowledgeModeType]:
+        return normalize_optional_knowledge_mode(value)
 
 
 class SuggestionProvenanceInput(BaseModel):
@@ -105,6 +112,11 @@ class ChatRequest(BaseModel):
         default=None,
         description="Response knowledge policy: 'strict_document', 'hybrid_knowledge', or 'general_ai'",
     )
+
+    @field_validator("knowledge_mode", mode="before")
+    @classmethod
+    def _normalize_knowledge_mode(cls, value: Optional[str]) -> Optional[KnowledgeModeType]:
+        return normalize_optional_knowledge_mode(value)
     history: Optional[List[ChatMessage]] = Field(
         default=None,
         description="Optional client-provided conversation history for multi-turn sessions",

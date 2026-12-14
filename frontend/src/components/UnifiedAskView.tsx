@@ -24,6 +24,7 @@ import {
   SuggestionProvenanceInput,
 } from "@/lib/types";
 import { PromptCapsule } from "./PromptCapsule";
+import { knowledgeModeTraceLabel } from "@/lib/knowledgeMode";
 import { DocumentPreviewModal } from "./DocumentPreviewModal";
 import { UserMessage } from "./UserMessage";
 import { AssistantMessage } from "./AssistantMessage";
@@ -491,7 +492,16 @@ export function UnifiedAskView({
                     Strategy: <span className="text-ink">{activeMeta.strategy_used}</span>
                   </div>
                   <div className="min-w-0 break-words [overflow-wrap:anywhere] text-right">
-                    Mode: <span className="text-ink">{activeMeta.query_mode_used}</span>
+                    Query Mode: <span className="text-ink">{activeMeta.query_mode_used}</span>
+                  </div>
+                  <div className="min-w-0 break-words [overflow-wrap:anywhere]">
+                    Knowledge:{" "}
+                    <span className="text-ink font-semibold" data-knowledge-mode-trace={knowledgeModeTraceLabel(activeMeta.knowledge_mode_used || activeMeta.provenance?.knowledge_mode)}>
+                      {knowledgeModeTraceLabel(activeMeta.knowledge_mode_used || activeMeta.provenance?.knowledge_mode)}
+                    </span>
+                  </div>
+                  <div className="min-w-0 break-words [overflow-wrap:anywhere] text-right">
+                    Route: <span className="text-ink">{activeMeta.conversation_mode || "rag"}</span>
                   </div>
                   {activeMeta.guardrails && (
                     <>

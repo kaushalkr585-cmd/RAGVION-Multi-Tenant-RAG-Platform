@@ -7,8 +7,9 @@ Defines schemas for:
 """
 
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from app.core.knowledge_mode import normalize_optional_knowledge_mode
 from app.schemas.guardrails import KnowledgeModeType
 
 
@@ -141,6 +142,11 @@ class BenchmarkRunRequest(BaseModel):
         default=None,
         description="Optional evaluation knowledge mode override ('strict_document', 'hybrid_knowledge', or 'general_ai')",
     )
+
+    @field_validator("knowledge_mode", mode="before")
+    @classmethod
+    def _normalize_knowledge_mode(cls, value: Optional[str]) -> Optional[KnowledgeModeType]:
+        return normalize_optional_knowledge_mode(value)
 
 
 class ResumeEvaluationRequest(BaseModel):

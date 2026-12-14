@@ -27,8 +27,16 @@ from app.guardrails.relevance import (
     is_document_overview_query,
 )
 from app.intelligence.memory import ConversationMemoryManager
+from app.core.knowledge_mode import (
+    append_knowledge_mode_trace,
+    filter_history_for_general_ai,
+    is_pure_insufficient_evidence_answer,
+    log_knowledge_mode_decision,
+    normalize_knowledge_mode,
+)
 from app.intelligence.multi_retrieval import MultiQueryRetriever
 from app.intelligence.provenance import (
+    has_general_knowledge_marker,
     resolve_response_mode,
     resolve_response_provenance,
     resolve_source_types,
@@ -207,7 +215,14 @@ class RAGWorkflowOrchestrator:
         builder.add_edge("general_fallback", END)
 
         builder.add_edge("generation", "output_guard")
-        builder.add_edge("output_guard", END)
+        builder.add_conditional_edges(
+            "output_guard",
+            self._route_after_output_guard,
+            {
+                "general_fallback": "general_fallback",
+                "done": END,
+            },
+        )
 
         return builder.compile()
 
@@ -229,6 +244,18 @@ class RAGWorkflowOrchestrator:
                 return "general_fallback"
             return "unsupported"
         return "supported"
+
+    @staticmethod
+    def _route_after_output_guard(state: RAGGraphState) -> str:
+        if (
+            state.get("unsupported_question", False)
+            and normalize_knowledge_mode(state.get("knowledge_mode")) == "hybrid_knowledge"
+            and state.get("allow_general_fallback", False)
+            and not state.get("force_rag", False)
+            and not state.get("evidence_stale_note")
+        ):
+            return "general_fallback"
+        return "done"
 
     async def _node_input_guard(self, state: RAGGraphState) -> Dict[str, Any]:
         """Validate input length, prompt injection signatures, and restricted topics."""
@@ -293,10 +320,8 @@ class RAGWorkflowOrchestrator:
         last_mode = state.get("cached_last_mode") or self.memory.get_last_mode(conv_id)
         tid = state.get("trace_id")
 
-        knowledge_mode: KnowledgeModeType = (
-            state.get("knowledge_mode")
-            if state.get("knowledge_mode") in ("strict_document", "hybrid_knowledge", "general_ai")
-            else "hybrid_knowledge"
+        knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
+            state.get("knowledge_mode"), default="hybrid_knowledge"
         )
         effective_llm = state.get("generation_llm") or self.llm
 
@@ -368,11 +393,21 @@ class RAGWorkflowOrchestrator:
         trace = list(state.get("execution_trace", []))
         trace.append("generation:general_chat")
         generation_llm = state.get("generation_llm") or self.llm
-        response_history = history if state.get("uses_conversation_context", False) else []
+        knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
+            state.get("knowledge_mode"), default="hybrid_knowledge"
+        )
+        response_history = (
+            (
+                filter_history_for_general_ai(history)
+                if knowledge_mode == "general_ai"
+                else history
+            )
+            if state.get("uses_conversation_context", False)
+            else []
+        )
         generation_query = build_selected_context_query(
             query, state.get("selected_context")
         )
-        knowledge_mode: KnowledgeModeType = state.get("knowledge_mode", "hybrid_knowledge")
         sys_override = (
             GENERAL_AI_MODE_SYSTEM_PROMPT if knowledge_mode == "general_ai" else None
         )
@@ -407,6 +442,13 @@ class RAGWorkflowOrchestrator:
         self.memory.set_last_mode(conv_id, "general_chat")
 
         fallback_reason = state.get("route_reason") or "general_chat"
+        append_knowledge_mode_trace(
+            trace,
+            knowledge_mode=knowledge_mode,
+            execution_path="general_ai_direct" if knowledge_mode == "general_ai" else "hybrid_no_docs_general",
+            validation_executed=False,
+            response_classification="GENERAL_KNOWLEDGE",
+        )
         provenance = resolve_response_provenance(
             answer_source="GENERAL_KNOWLEDGE",
             knowledge_mode=knowledge_mode,
@@ -451,14 +493,20 @@ class RAGWorkflowOrchestrator:
         trace.append(f"route_fallback:general_fallback:{fallback_reason}")
         trace.append("generation:general_fallback")
         generation_llm = state.get("generation_llm") or self.llm
-        response_history = history if state.get("uses_conversation_context", False) else []
+        knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
+            state.get("knowledge_mode"), default="hybrid_knowledge"
+        )
+        response_history = (
+            filter_history_for_general_ai(history)
+            if state.get("uses_conversation_context", False)
+            else []
+        )
         generation_query = build_selected_context_query(
             query, state.get("selected_context")
         )
         candidate_filenames = state.get("candidate_filenames") or []
         checked_chunks = state.get("checked_chunks") or []
         assessment = state.get("evidence_assessment")
-        knowledge_mode: KnowledgeModeType = state.get("knowledge_mode", "hybrid_knowledge")
 
         if tid:
             with self.observability.span(tid, "general_fallback"):
@@ -490,6 +538,13 @@ class RAGWorkflowOrchestrator:
             conversation_id=conv_id, user_message=query, assistant_message=answer
         )
         self.memory.set_last_mode(conv_id, "general_chat")
+        append_knowledge_mode_trace(
+            trace,
+            knowledge_mode=knowledge_mode,
+            execution_path="hybrid_fallback",
+            validation_executed=True,
+            response_classification="GENERAL_KNOWLEDGE",
+        )
 
         provenance = resolve_response_provenance(
             answer_source="GENERAL_KNOWLEDGE",
@@ -802,6 +857,9 @@ class RAGWorkflowOrchestrator:
         )
         candidate_filenames = state.get("candidate_filenames") or []
         stale_note = state.get("evidence_stale_note")
+        knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
+            state.get("knowledge_mode"), default="hybrid_knowledge"
+        )
         if stale_note and not generation_llm.is_live:
             answer = f"{stale_note} {UNSUPPORTED_REFUSAL_MESSAGE}"
         elif generation_llm.is_live:
@@ -826,17 +884,31 @@ class RAGWorkflowOrchestrator:
                 # Preserve RAG mode so subsequent document follow-ups continue querying documents
                 self.memory.set_last_mode(conv_id, "rag")
             else:
-                base_empty = (
-                    "It looks like there aren't any documents uploaded in this workspace yet. "
-                    "You can upload or select a file in the Documents tab, or let me know if you'd like to explore this topic from general knowledge."
-                )
+                if knowledge_mode == "strict_document":
+                    base_empty = (
+                        f"{UNSUPPORTED_REFUSAL_MESSAGE} "
+                        "No uploaded documents are indexed in this workspace for Strict Document Mode. "
+                        "Upload or select relevant files, or switch to Hybrid or General AI Mode."
+                    )
+                else:
+                    base_empty = (
+                        "It looks like there aren't any documents uploaded in this workspace yet. "
+                        "You can upload or select a file in the Documents tab, or let me know if you'd like to explore this topic from general knowledge."
+                    )
                 answer = f"{stale_note} {base_empty}" if stale_note else base_empty
         else:
             answer = UNSUPPORTED_REFUSAL_MESSAGE
 
+        append_knowledge_mode_trace(
+            trace,
+            knowledge_mode=knowledge_mode,
+            execution_path="strict_insufficient_evidence" if knowledge_mode == "strict_document" else "rag_insufficient_evidence",
+            validation_executed=True,
+            response_classification="INSUFFICIENT_EVIDENCE",
+        )
         provenance_obj = resolve_response_provenance(
             answer_source="INSUFFICIENT_EVIDENCE",
-            knowledge_mode=state.get("knowledge_mode", "hybrid_knowledge"),
+            knowledge_mode=knowledge_mode,
             checked_chunks=state.get("checked_chunks") or [],
             evidence_available=False,
             general_knowledge_used=False,
@@ -895,15 +967,21 @@ class RAGWorkflowOrchestrator:
             stale_note=state.get("evidence_stale_note"),
         )
 
-        knowledge_mode: KnowledgeModeType = state.get("knowledge_mode", "hybrid_knowledge")
+        knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
+            state.get("knowledge_mode"), default="hybrid_knowledge"
+        )
         assessment = state.get("evidence_assessment")
-        use_hybrid_prompt = bool(
+        allow_hybrid_fallback = bool(
             knowledge_mode == "hybrid_knowledge"
             and not state.get("force_rag", False)
             and state.get("allow_general_fallback", False)
+            and not state.get("evidence_stale_note")
+            and generation_llm.is_live
+        )
+        use_hybrid_prompt = bool(
+            allow_hybrid_fallback
             and assessment is not None
             and assessment.evidence_level == "partial"
-            and not state.get("evidence_stale_note")
         )
         if use_hybrid_prompt:
             trace.append("generation:hybrid_synthesis")
@@ -913,8 +991,11 @@ class RAGWorkflowOrchestrator:
             "context_chunks": chunks,
             "history": response_history,
         }
-        if use_hybrid_prompt and "hybrid_mode" in inspect.signature(generation_llm.generate).parameters:
+        sig_params = inspect.signature(generation_llm.generate).parameters
+        if use_hybrid_prompt and "hybrid_mode" in sig_params:
             gen_kwargs["hybrid_mode"] = True
+        if allow_hybrid_fallback and "allow_hybrid_fallback" in sig_params:
+            gen_kwargs["allow_hybrid_fallback"] = True
 
         if tid:
             with self.observability.span(tid, "grounded_generation"):
@@ -965,8 +1046,13 @@ class RAGWorkflowOrchestrator:
 
         trace.append(f"output_guard:risk={output_val.hallucination_risk}")
 
+        has_gen_marker = has_general_knowledge_marker(answer)
         is_insufficient = (
-            not output_val.is_grounded and output_val.hallucination_risk == "low"
+            is_pure_insufficient_evidence_answer(answer)
+            or (
+                (not output_val.is_grounded and output_val.hallucination_risk == "low")
+                and not has_gen_marker
+            )
         )
         source_types = resolve_source_types(
             conversation_mode="rag",
@@ -984,13 +1070,30 @@ class RAGWorkflowOrchestrator:
             evidence_available=not is_insufficient,
             execution_trace=trace,
         )
-        knowledge_mode: KnowledgeModeType = state.get("knowledge_mode", "hybrid_knowledge")
+        knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
+            state.get("knowledge_mode"), default="hybrid_knowledge"
+        )
         assessment = state.get("evidence_assessment")
+        will_post_fallback = bool(
+            is_insufficient
+            and knowledge_mode == "hybrid_knowledge"
+            and state.get("allow_general_fallback", False)
+            and not state.get("force_rag", False)
+            and not state.get("evidence_stale_note")
+        )
         fb_reason = (
             assessment.reason
-            if (assessment is not None and response_mode in ("HYBRID", "INSUFFICIENT_EVIDENCE"))
+            if (assessment is not None and (response_mode in ("HYBRID", "INSUFFICIENT_EVIDENCE") or will_post_fallback))
             else state.get("unsupported_reason")
         )
+        if not will_post_fallback:
+            append_knowledge_mode_trace(
+                trace,
+                knowledge_mode=knowledge_mode,
+                execution_path="strict_rag" if knowledge_mode == "strict_document" else "hybrid_rag",
+                validation_executed=True,
+                response_classification=response_mode,
+            )
         provenance_obj = resolve_response_provenance(
             answer_source=response_mode,
             knowledge_mode=knowledge_mode,
@@ -1017,6 +1120,8 @@ class RAGWorkflowOrchestrator:
             "citations": citations,
             "guardrail_report": report,
             "response_provenance": provenance_obj,
+            "unsupported_question": is_insufficient,
+            "unsupported_reason": fb_reason or ("insufficient_document_evidence" if is_insufficient else None),
             "fallback_reason": fb_reason if response_mode != "DOCUMENT_GROUNDED" else None,
             "execution_trace": trace,
         }

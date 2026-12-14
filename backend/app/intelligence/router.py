@@ -11,6 +11,7 @@ import re
 from typing import List, Literal, Optional
 
 from app.core.logging import get_logger
+from app.core.knowledge_mode import normalize_knowledge_mode
 from app.schemas.chat import ChatMessage, KnowledgeModeType
 
 logger = get_logger(__name__)
@@ -107,8 +108,8 @@ _IDENTITY_PATTERN = re.compile(
 )
 
 _ANAPHORIC_FOLLOWUP_PATTERN = re.compile(
-    r"\b(it|its|they|them|their|above|previous|earlier|elaborate|another|example|examples|more|further)\b|"
-    r"^\s*(?:and|also|what about|how so|why is that|can you expand)\b",
+    r"\b(he|him|his|she|her|hers|it|its|they|them|their|theirs|above|previous|earlier|elaborate|another|example|examples|more|further)\b|"
+    r"^\s*(?:and|also|what about|how so|why is that|can you expand|did\s+(?:he|she|they|it))\b",
     flags=re.IGNORECASE,
 )
 
@@ -220,14 +221,11 @@ class QueryRouter:
     ) -> RouteDecision:
         """Route a query deterministically honoring Strict, Hybrid Knowledge, and General AI modes."""
         cleaned = (query or "").strip()
-        effective_mode: KnowledgeModeType = (
-            knowledge_mode
-            if knowledge_mode in ("strict_document", "hybrid_knowledge", "general_ai")
-            else "hybrid_knowledge"
+        effective_mode: KnowledgeModeType = normalize_knowledge_mode(
+            knowledge_mode, default="hybrid_knowledge"
         )
-        explicit_document_request = selected_document or bool(
-            _EXPLICIT_DOC_PATTERN.search(cleaned)
-        )
+        explicit_doc_pattern_match = bool(_EXPLICIT_DOC_PATTERN.search(cleaned))
+        explicit_document_request = selected_document or explicit_doc_pattern_match
         has_corpus_cue = bool(_RAGVION_CORPUS_PATTERN.search(cleaned))
         has_followup_cue = self.needs_conversation_context(cleaned)
         has_general_knowledge_cue = bool(_GENERAL_KNOWLEDGE_PATTERN.search(cleaned))
@@ -241,21 +239,21 @@ class QueryRouter:
         )
         is_open_general = bool(has_corpus_cue or has_general_knowledge_cue)
 
-        # 1. Greetings, casual small talk & assistant identity NEVER trigger vector search
-        if _GREETING_OR_CASUAL_PATTERN.match(cleaned) or _IDENTITY_PATTERN.search(cleaned):
-            return RouteDecision(
-                mode="general_chat",
-                reason="greeting_casual_or_identity",
-                skip_retrieval=True,
-                explicit_doc_intent=False,
-                allow_general_fallback=False,
-                intent_category="general",
-                confidence=1.0,
-                uses_conversation_context=has_followup_cue,
-            )
-
-        # 2. Explicit General AI Mode: bypass retrieval cleanly and answer via general knowledge
+        # 1. Explicit General AI Mode: ALWAYS bypass document retrieval & evidence validation,
+        #    even when files are uploaded/selected or query mentions document keywords.
         if effective_mode == "general_ai":
+            if _GREETING_OR_CASUAL_PATTERN.match(cleaned) or _IDENTITY_PATTERN.search(cleaned):
+                return RouteDecision(
+                    mode="general_chat",
+                    reason="greeting_casual_or_identity",
+                    skip_retrieval=True,
+                    explicit_doc_intent=False,
+                    allow_general_fallback=True,
+                    intent_category="general",
+                    confidence=1.0,
+                    uses_conversation_context=has_followup_cue,
+                    is_open_domain_general=True,
+                )
             return RouteDecision(
                 mode="general_chat",
                 reason="user_selected_general_ai_mode",
@@ -268,10 +266,38 @@ class QueryRouter:
                 is_open_domain_general=True,
             )
 
-        # 3. With no active workspace documents:
-        #    Explicit document analysis prompts cannot skip retrieval/verification;
-        #    general capability/conceptual prompts (e.g. "How does document-grounded question answering work?")
-        #    answer directly via general chat without pointless retrieval.
+        # 2. Greetings, casual small talk & assistant identity NEVER trigger vector search
+        if _GREETING_OR_CASUAL_PATTERN.match(cleaned) or _IDENTITY_PATTERN.search(cleaned):
+            return RouteDecision(
+                mode="general_chat",
+                reason="greeting_casual_or_identity",
+                skip_retrieval=True,
+                explicit_doc_intent=False,
+                allow_general_fallback=False,
+                intent_category="general",
+                confidence=1.0,
+                uses_conversation_context=has_followup_cue,
+            )
+
+        # 3. Strict Document Mode: ALWAYS run retrieval/verification even with 0 documents,
+        #    and NEVER allow general AI fallback.
+        if effective_mode == "strict_document":
+            return RouteDecision(
+                mode="rag",
+                reason="strict_document_mode",
+                skip_retrieval=False,
+                explicit_doc_intent=True,
+                allow_general_fallback=False,
+                intent_category="document",
+                confidence=1.0,
+                uses_conversation_context=has_followup_cue,
+                explicit_user_doc_reference=has_explicit_user_document_reference,
+                is_policy_or_specific_fact=is_policy_fact,
+            )
+
+        # 4. Hybrid Mode with no active workspace documents:
+        #    Explicit document analysis prompts still verify/refuse on missing files;
+        #    general questions answer directly via general chat without pointless retrieval.
         if not has_user_documents:
             requires_missing_doc_check = bool(
                 selected_document
@@ -301,29 +327,13 @@ class QueryRouter:
                 is_open_domain_general=is_open_general,
             )
 
-        # 4. Strict Document Mode with active documents:
-        #    Always run retrieval first and NEVER fall back to general knowledge.
-        if effective_mode == "strict_document":
-            return RouteDecision(
-                mode="rag",
-                reason="strict_document_mode",
-                skip_retrieval=False,
-                explicit_doc_intent=True,
-                allow_general_fallback=False,
-                intent_category="document",
-                confidence=1.0,
-                uses_conversation_context=has_followup_cue,
-                explicit_user_doc_reference=has_explicit_user_document_reference,
-                is_policy_or_specific_fact=is_policy_fact,
-            )
-
         # 5. Hybrid Knowledge Mode with active documents:
         #    Follow-ups continuing an active general-chat exchange (anaphora or accepting a gap prompt)
         #    keep conversational continuity without breaking multi-turn pronouns.
         last_mode = self.infer_last_mode(history=history, cached_last_mode=cached_last_mode)
         if (
             last_mode == "general_chat"
-            and not explicit_document_request
+            and not explicit_doc_pattern_match
             and not has_explicit_user_document_reference
             and (has_followup_cue or bool(_GENERAL_FOLLOWUP_CONTINUATION_CUE.search(cleaned)))
         ):
@@ -332,10 +342,11 @@ class QueryRouter:
                 reason="general_chat_followup_continuity",
                 skip_retrieval=True,
                 explicit_doc_intent=False,
-                allow_general_fallback=False,
+                allow_general_fallback=True,
                 intent_category="followup" if has_followup_cue else "general",
                 confidence=0.95,
                 uses_conversation_context=True,
+                is_open_domain_general=True,
             )
 
         # Mixed queries comparing active files with external/industry context always run retrieval
@@ -354,23 +365,17 @@ class QueryRouter:
                 is_open_domain_general=is_open_general,
             )
 
-        # Explicit requests asking strictly what a user's uploaded file says/contains/summarizes
-        # cannot be answered by general AI if missing from those files. However, policy/quota/SLA
-        # questions in Hybrid Knowledge Mode (e.g. "attachment storage quota") fall back cleanly
-        # when live LLM is enabled so the assistant states org policy cannot be verified.
-        if has_explicit_user_document_reference or (explicit_document_request and not is_policy_fact):
-            allow_fb = bool(
-                is_llm_live
-                and selected_document
-                and not has_explicit_user_document_reference
-                and not _EXPLICIT_DOC_PATTERN.search(cleaned)
-            )
+        # Explicit requests asking strictly what an uploaded file says/contains/summarizes
+        # refuse honestly if missing from those files. However, when UI merely has 1 file active
+        # (selected_document=True) and user asks an ordinary non-doc question in Hybrid Mode,
+        # keep retrieval-first AND allow General AI fallback when docs lack evidence.
+        if has_explicit_user_document_reference or (explicit_doc_pattern_match and not is_policy_fact):
             return RouteDecision(
                 mode="rag",
                 reason="explicit_document_intent",
                 skip_retrieval=False,
                 explicit_doc_intent=True,
-                allow_general_fallback=allow_fb,
+                allow_general_fallback=False,
                 intent_category="document",
                 confidence=1.0,
                 uses_conversation_context=has_followup_cue,
@@ -378,17 +383,40 @@ class QueryRouter:
                 is_policy_or_specific_fact=is_policy_fact,
             )
 
-        # Document-context follow-ups keep multi-turn continuity through retrieval.
+        if selected_document and not is_policy_fact:
+            return RouteDecision(
+                mode="rag",
+                reason="selected_document_hybrid",
+                skip_retrieval=False,
+                explicit_doc_intent=True,
+                allow_general_fallback=bool(is_llm_live or is_open_general),
+                intent_category="document",
+                confidence=0.95,
+                uses_conversation_context=has_followup_cue,
+                is_policy_or_specific_fact=is_policy_fact,
+                is_open_domain_general=is_open_general,
+            )
+
+        # Document-context follow-ups in Hybrid Mode still run retrieval first, but allow
+        # General AI fallback when retrieved chunks lack evidence and no explicit doc-only cue exists.
         if last_mode == "rag" and has_followup_cue:
+            allow_followup_fb = bool(
+                (is_llm_live or is_open_general)
+                and not has_explicit_user_document_reference
+                and not explicit_doc_pattern_match
+                and (not is_policy_fact or is_llm_live)
+            )
             return RouteDecision(
                 mode="rag",
                 reason="rag_followup_continuity",
                 skip_retrieval=False,
-                explicit_doc_intent=True,
-                allow_general_fallback=False,
+                explicit_doc_intent=False,
+                allow_general_fallback=allow_followup_fb,
                 intent_category="followup",
                 confidence=0.95,
                 uses_conversation_context=True,
+                is_policy_or_specific_fact=is_policy_fact,
+                is_open_domain_general=is_open_general,
             )
 
         # RETRIEVAL-FIRST ARCHITECTURE for Hybrid Knowledge Mode:

@@ -31,6 +31,7 @@ from app.generation.prompt_templates import (
     build_rag_user_prompt,
     format_context_passages,
 )
+from app.core.knowledge_mode import resolve_rag_system_prompt
 from app.schemas.chat import ChatMessage, RetrievedChunk
 
 logger = get_logger(__name__)
@@ -643,6 +644,7 @@ class GroqLLMClient:
         context_chunks: List[RetrievedChunk],
         history: Optional[List[ChatMessage]] = None,
         hybrid_mode: bool = False,
+        allow_hybrid_fallback: bool = False,
     ) -> str:
         """Generate a grounded RAG text answer for the user query using retrieved context."""
         if not self._ensure_live_or_testing():
@@ -656,13 +658,18 @@ class GroqLLMClient:
 
         context_str = format_context_passages(context_chunks)
         user_content = build_rag_user_prompt(query=query, context=context_str)
-        sys_prompt = HYBRID_GROUNDING_PROMPT if hybrid_mode else SYSTEM_GROUNDING_PROMPT
+        sys_prompt = resolve_rag_system_prompt(
+            base_grounding_prompt=SYSTEM_GROUNDING_PROMPT,
+            hybrid_grounding_prompt=HYBRID_GROUNDING_PROMPT,
+            hybrid_mode=hybrid_mode,
+            allow_hybrid_fallback=allow_hybrid_fallback,
+        )
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": sys_prompt},
             *self._build_history_messages(history, limit=8),
             {"role": "user", "content": user_content},
         ]
-        return await self._complete_messages(messages, mode_label="rag_hybrid" if hybrid_mode else "rag")
+        return await self._complete_messages(messages, mode_label="rag_hybrid" if (hybrid_mode or allow_hybrid_fallback) else "rag")
 
     async def generate_prompt(
         self,
@@ -740,10 +747,17 @@ class GroqLLMClient:
         history: Optional[List[ChatMessage]] = None,
         timing_callback: TimingCallback = None,
         hybrid_mode: bool = False,
+        allow_hybrid_fallback: bool = False,
     ) -> AsyncIterator[str]:
         """Stream grounded RAG tokens in real time from Groq LPU."""
         if not self._ensure_live_or_testing():
-            full_mock = await self.generate(query, context_chunks, history=history, hybrid_mode=hybrid_mode)
+            full_mock = await self.generate(
+                query,
+                context_chunks,
+                history=history,
+                hybrid_mode=hybrid_mode,
+                allow_hybrid_fallback=allow_hybrid_fallback,
+            )
             for word in full_mock.split(" "):
                 yield word + " "
             return
@@ -751,7 +765,12 @@ class GroqLLMClient:
         prompt_started = time.perf_counter()
         context_str = format_context_passages(context_chunks)
         user_content = build_rag_user_prompt(query=query, context=context_str)
-        sys_prompt = HYBRID_GROUNDING_PROMPT if hybrid_mode else SYSTEM_GROUNDING_PROMPT
+        sys_prompt = resolve_rag_system_prompt(
+            base_grounding_prompt=SYSTEM_GROUNDING_PROMPT,
+            hybrid_grounding_prompt=HYBRID_GROUNDING_PROMPT,
+            hybrid_mode=hybrid_mode,
+            allow_hybrid_fallback=allow_hybrid_fallback,
+        )
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": sys_prompt},
             *self._build_history_messages(history, limit=8),
@@ -761,7 +780,7 @@ class GroqLLMClient:
             timing_callback("prompt_construction_ms", (time.perf_counter() - prompt_started) * 1000.0)
         async for delta in self._stream_messages(
             messages,
-            mode_label="rag_hybrid" if hybrid_mode else "rag",
+            mode_label="rag_hybrid" if (hybrid_mode or allow_hybrid_fallback) else "rag",
             timing_callback=timing_callback,
         ):
             yield delta

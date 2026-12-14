@@ -2,9 +2,10 @@
 
 from datetime import datetime, timezone
 from typing import List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.chunking.factory import ChunkingStrategy
+from app.core.knowledge_mode import normalize_knowledge_mode
 from app.schemas.chat import KnowledgeModeType, QueryModeType, RetrievalStrategyType
 
 
@@ -19,6 +20,11 @@ class RagvionPreferences(BaseModel):
     default_top_k: int = Field(default=4, ge=1, le=10)
     knowledge_mode: KnowledgeModeType = Field(default="hybrid_knowledge")
     enable_guardrails: bool = Field(default=True)
+
+    @field_validator("knowledge_mode", mode="before")
+    @classmethod
+    def _normalize_knowledge_mode(cls, value: Optional[str]) -> KnowledgeModeType:
+        return normalize_knowledge_mode(value, default="hybrid_knowledge")
     mask_pii_in_traces: bool = Field(default=True)
     enable_streaming: bool = Field(default=True)
     participate_ab_tests: bool = Field(default=True)

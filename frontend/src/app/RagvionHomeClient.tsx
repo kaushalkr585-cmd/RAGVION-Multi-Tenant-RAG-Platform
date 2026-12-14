@@ -15,6 +15,12 @@ import { reconcileEvaluationSnapshot, normalizeLifecycleStatus } from "@/lib/eva
 import { evaluationWatcher } from "@/lib/evaluationWatcher";
 import { useTheme } from "@/components/ThemeProvider";
 import {
+  normalizeKnowledgeMode,
+  persistKnowledgeMode,
+  readStoredKnowledgeMode,
+  resolveBootstrappedKnowledgeMode,
+} from "@/lib/knowledgeMode";
+import {
   createPreferenceSaveQueue,
   mergeSavedPreferences,
   readStoredManualTheme,
@@ -372,6 +378,9 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const [strategy, setStrategy] = useState<RetrievalStrategy>("hybrid_rerank");
   const [queryMode, setQueryMode] = useState<QueryMode>("rewrite");
   const [knowledgeMode, setKnowledgeMode] = useState<KnowledgeMode>("hybrid_knowledge");
+  const knowledgeModeRef = useRef<KnowledgeMode>("hybrid_knowledge");
+  const knowledgeModeChangeSeqRef = useRef<number>(0);
+  const knowledgeModeSavedSeqRef = useRef<number>(0);
   const [topK, setTopK] = useState(4);
   const [isLoading, setIsLoading] = useState(false);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
@@ -758,14 +767,34 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         (prefs) => saveUserPreferences(prefs),
         (updated) => {
           const { account: reconciledUpdated } = reconcileAccountTheme(updated);
-          accountRef.current = reconciledUpdated;
-          setAccount(reconciledUpdated);
-          setStrategy(reconciledUpdated.preferences.default_retrieval_strategy);
-          setQueryMode(reconciledUpdated.preferences.default_query_mode);
-          if (reconciledUpdated.preferences.knowledge_mode) {
-            setKnowledgeMode(reconciledUpdated.preferences.knowledge_mode);
+          const hasUnflushedLocalModeChange =
+            knowledgeModeChangeSeqRef.current > knowledgeModeSavedSeqRef.current;
+          const resolvedMode = hasUnflushedLocalModeChange
+            ? knowledgeModeRef.current
+            : normalizeKnowledgeMode(
+                reconciledUpdated.preferences.knowledge_mode,
+                knowledgeModeRef.current
+              );
+          const mergedUpdated: UserAccountState =
+            reconciledUpdated.preferences.knowledge_mode === resolvedMode
+              ? reconciledUpdated
+              : {
+                  ...reconciledUpdated,
+                  preferences: {
+                    ...reconciledUpdated.preferences,
+                    knowledge_mode: resolvedMode,
+                  },
+                };
+          accountRef.current = mergedUpdated;
+          setAccount(mergedUpdated);
+          setStrategy(mergedUpdated.preferences.default_retrieval_strategy);
+          setQueryMode(mergedUpdated.preferences.default_query_mode);
+          if (!hasUnflushedLocalModeChange && mergedUpdated.preferences.knowledge_mode) {
+            knowledgeModeRef.current = resolvedMode;
+            setKnowledgeMode(resolvedMode);
+            persistKnowledgeMode(resolvedMode);
           }
-          setTopK(reconciledUpdated.preferences.default_top_k);
+          setTopK(mergedUpdated.preferences.default_top_k);
         }
       );
     }
@@ -779,10 +808,22 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     ) => {
       const canSave = options?.authenticatedOverride ?? isAuthenticatedRef.current;
       if (!canSave) return;
-      const safePrefs = mergeSavedPreferences(newPrefs, {
-        explicitThemeUpdate: options?.allowThemeUpdate,
-      });
+      const safePrefs = mergeSavedPreferences(
+        {
+          ...newPrefs,
+          knowledge_mode: normalizeKnowledgeMode(
+            newPrefs.knowledge_mode ?? knowledgeModeRef.current
+          ),
+        },
+        {
+          explicitThemeUpdate: options?.allowThemeUpdate,
+        }
+      );
+      const sentSeq = knowledgeModeChangeSeqRef.current;
       await getPreferencesSaveQueue().enqueue(safePrefs);
+      if (sentSeq > knowledgeModeSavedSeqRef.current) {
+        knowledgeModeSavedSeqRef.current = sentSeq;
+      }
     },
     [getPreferencesSaveQueue]
   );
@@ -927,6 +968,12 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   useEffect(() => {
     let mounted = true;
 
+    const storedMode = readStoredKnowledgeMode();
+    if (storedMode && knowledgeModeChangeSeqRef.current === 0) {
+      knowledgeModeRef.current = storedMode;
+      setKnowledgeMode(storedMode);
+    }
+
     // Hydrate persisted sidebar collapsed preference safely client-side (default collapsed on tablet)
     try {
       const savedCollapse = window.localStorage.getItem("ragvion_sidebar_collapsed");
@@ -1001,8 +1048,40 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
         }
         setStrategy(reconciledProfile.preferences.default_retrieval_strategy);
         setQueryMode(reconciledProfile.preferences.default_query_mode);
-        if (reconciledProfile.preferences.knowledge_mode) {
-          setKnowledgeMode(reconciledProfile.preferences.knowledge_mode);
+        const resolvedProfileMode = resolveBootstrappedKnowledgeMode({
+          profileMode: reconciledProfile.preferences.knowledge_mode,
+          storedMode: readStoredKnowledgeMode(),
+          currentMode: knowledgeModeRef.current,
+          hasLocalUserOverride: knowledgeModeChangeSeqRef.current > 0,
+          isSignedIn: reconciledProfile.signed_in,
+        });
+        knowledgeModeRef.current = resolvedProfileMode;
+        setKnowledgeMode(resolvedProfileMode);
+        persistKnowledgeMode(resolvedProfileMode);
+        if (
+          reconciledProfile.signed_in &&
+          reconciledProfile.preferences.knowledge_mode !== resolvedProfileMode
+        ) {
+          const syncedProfileAccount: UserAccountState = {
+            ...reconciledProfile,
+            preferences: {
+              ...reconciledProfile.preferences,
+              knowledge_mode: resolvedProfileMode,
+            },
+          };
+          accountRef.current = syncedProfileAccount;
+          setAccount(syncedProfileAccount);
+          void enqueuePreferencesSave(
+            {
+              ...reconciledProfile.preferences,
+              theme: shouldSyncBackendTheme || reconciledProfile.preferences.theme,
+              knowledge_mode: resolvedProfileMode,
+            },
+            {
+              allowThemeUpdate: Boolean(shouldSyncBackendTheme),
+              authenticatedOverride: true,
+            }
+          ).catch(() => {});
         }
         setTopK(reconciledProfile.preferences.default_top_k);
         setDriveFolderId(reconciledProfile.google_drive.folder_id || "root");
@@ -1877,6 +1956,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       historyOverride?: { role: "user" | "assistant"; content: string }[];
       selectedContext?: string;
       suggestionEvidence?: import("@/lib/types").SuggestionProvenanceInput;
+      knowledgeModeOverride?: KnowledgeMode;
     } = {}
   ) => {
     if (!isAuthenticated && !isGuest) {
@@ -1886,6 +1966,9 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     const promptText = (overridePrompt ?? query).trim();
     const contextText = options.selectedContext;
     if (!promptText || isLoading || (submittingRef.current && !options.replaceMessageId)) return;
+    const requestKnowledgeMode = normalizeKnowledgeMode(
+      options.knowledgeModeOverride ?? knowledgeModeRef.current
+    );
     submittingRef.current = true;
     setGlobalError(null);
     setIsLoading(true);
@@ -2047,7 +2130,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               history: existingHistory,
               strategy,
               queryMode,
-              knowledgeMode,
+              knowledgeMode: requestKnowledgeMode,
               topK,
               documentId: onlyOneDoc,
               documentIds: activeDocIds,
@@ -2155,7 +2238,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                         model: meta.model || "groq",
                         conversation_mode: meta.conversation_mode || "rag",
                         source_types: meta.source_types || [],
-                        knowledge_mode_used: meta.knowledge_mode_used || knowledgeMode,
+                        knowledge_mode_used: meta.knowledge_mode_used || requestKnowledgeMode,
                         provenance: meta.provenance || meta.guardrails?.provenance || null,
                         retrieval_count: latestSources.length,
                         strategy_used: meta.strategy || strategy,
@@ -2192,7 +2275,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               replaceMessageId: options.replaceMessageId,
                 strategy,
                 queryMode,
-                knowledgeMode,
+                knowledgeMode: requestKnowledgeMode,
                 topK,
                 documentId: onlyOneDoc,
                 documentIds: activeDocIds,
@@ -2245,7 +2328,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                           model: meta.model || "groq",
                           conversation_mode: meta.conversation_mode || "rag",
                           source_types: meta.source_types || [],
-                          knowledge_mode_used: meta.knowledge_mode_used || knowledgeMode,
+                          knowledge_mode_used: meta.knowledge_mode_used || requestKnowledgeMode,
                           provenance: meta.provenance || meta.guardrails?.provenance || null,
                           retrieval_count: latestSources.length,
                           strategy_used: meta.strategy || strategy,
@@ -2281,7 +2364,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
               replaceMessageId: options.replaceMessageId,
               strategy,
               queryMode,
-              knowledgeMode,
+              knowledgeMode: requestKnowledgeMode,
               topK,
               documentId: onlyOneDoc,
               documentIds: activeDocIds,
@@ -2394,17 +2477,51 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     newPrefs: RagvionPreferences,
     options?: { allowThemeUpdate?: boolean }
   ) => {
-    await enqueuePreferencesSave(newPrefs, options);
+    const normalizedMode = normalizeKnowledgeMode(
+      newPrefs.knowledge_mode ?? knowledgeModeRef.current
+    );
+    const updatedPrefs: RagvionPreferences = {
+      ...newPrefs,
+      knowledge_mode: normalizedMode,
+    };
+    if (normalizedMode !== knowledgeModeRef.current) {
+      knowledgeModeChangeSeqRef.current += 1;
+      knowledgeModeRef.current = normalizedMode;
+      setKnowledgeMode(normalizedMode);
+      persistKnowledgeMode(normalizedMode);
+    }
+    if (accountRef.current) {
+      const nextAccount: UserAccountState = {
+        ...accountRef.current,
+        preferences: updatedPrefs,
+      };
+      accountRef.current = nextAccount;
+      setAccount(nextAccount);
+    }
+    await enqueuePreferencesSave(updatedPrefs, options);
   };
 
   const handleChangeKnowledgeMode = (nextMode: KnowledgeMode) => {
-    setKnowledgeMode(nextMode);
+    const normalizedMode = normalizeKnowledgeMode(nextMode);
+    knowledgeModeChangeSeqRef.current += 1;
+    knowledgeModeRef.current = normalizedMode;
+    setKnowledgeMode(normalizedMode);
+    persistKnowledgeMode(normalizedMode);
     const currentAccount = accountRef.current;
-    if (currentAccount && isAuthenticated) {
-      void enqueuePreferencesSave({
+    if (currentAccount) {
+      const nextPrefs: RagvionPreferences = {
         ...currentAccount.preferences,
-        knowledge_mode: nextMode,
-      }).catch(() => {});
+        knowledge_mode: normalizedMode,
+      };
+      const nextAccount: UserAccountState = {
+        ...currentAccount,
+        preferences: nextPrefs,
+      };
+      accountRef.current = nextAccount;
+      setAccount(nextAccount);
+      if (isAuthenticated) {
+        void enqueuePreferencesSave(nextPrefs).catch(() => {});
+      }
     }
   };
 
@@ -2412,7 +2529,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     setTheme(nextTheme);
     const currentAccount = accountRef.current;
     const nextPrefs = currentAccount
-      ? { ...currentAccount.preferences, theme: nextTheme }
+      ? {
+          ...currentAccount.preferences,
+          theme: nextTheme,
+          knowledge_mode: knowledgeModeRef.current,
+        }
       : null;
     if (currentAccount && nextPrefs) {
       const nextAccount = { ...currentAccount, preferences: nextPrefs };

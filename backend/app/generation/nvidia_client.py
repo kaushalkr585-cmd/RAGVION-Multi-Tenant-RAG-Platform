@@ -19,6 +19,7 @@ from app.generation.prompt_templates import (
     build_rag_user_prompt,
     format_context_passages,
 )
+from app.core.knowledge_mode import resolve_rag_system_prompt
 from app.schemas.chat import ChatMessage, RetrievedChunk
 
 
@@ -127,6 +128,7 @@ class NvidiaNemotronClient:
         context_chunks: list[RetrievedChunk],
         history: Optional[list[ChatMessage]] = None,
         hybrid_mode: bool = False,
+        allow_hybrid_fallback: bool = False,
         **_: Any,
     ) -> str:
         """Generate a grounded answer for a RAG benchmark case."""
@@ -134,7 +136,12 @@ class NvidiaNemotronClient:
             query=query,
             context=format_context_passages(context_chunks),
         )
-        sys_prompt = HYBRID_GROUNDING_PROMPT if hybrid_mode else SYSTEM_GROUNDING_PROMPT
+        sys_prompt = resolve_rag_system_prompt(
+            base_grounding_prompt=SYSTEM_GROUNDING_PROMPT,
+            hybrid_grounding_prompt=HYBRID_GROUNDING_PROMPT,
+            hybrid_mode=hybrid_mode,
+            allow_hybrid_fallback=allow_hybrid_fallback,
+        )
         messages: list[Dict[str, str]] = [
             {"role": "system", "content": sys_prompt},
             *self._history_messages(history),
