@@ -96,36 +96,48 @@ class QueryTransformer:
         self.llm = llm_client or GroqLLMClient()
 
     async def rewrite_query(self, query: str, history: Optional[List[ChatMessage]] = None) -> str:
-        """Resolve pronouns and contextual references into a self-contained standalone search query.
-        
+        """Resolve pronouns/follow-ups and strip formatting directives into a focused retrieval query.
+
         Args:
             query: The latest user input message.
             history: Preceding conversation turns.
-            
+
         Returns:
             Standalone rewritten search query.
         """
+        from app.intelligence.response_intelligence import analyze_response_intent
+
+        raw_query = (query or "").strip()
+        spec = analyze_response_intent(raw_query)
+        subject_query = spec.retrieval_query or raw_query
+
         if not history:
-            return query.strip()
+            return subject_query if subject_query and subject_query != raw_query else raw_query
 
         # Format history turns for context
         formatted_history = "\n".join(
-            f"{msg.role.upper()}: {msg.content}" for msg in history[-6:]
+            f"{msg.role.upper()}: {msg.content[:500]}" for msg in history[-6:]
         )
 
         prompt = (
-            "You are an AI search query optimizer. Given the dialogue history and the latest user query, "
-            "reformulate the latest query into an independent, standalone search question that resolves all "
-            "pronouns ('it', 'they', 'this', 'that', 'its') and implicit references. "
-            "Do NOT answer the question. Return ONLY the rewritten question string with no commentary or quotes.\n\n"
+            "You are an AI search query optimizer for a Retrieval-Augmented Generation system. "
+            "Given the dialogue history and the latest user follow-up message, produce a concise, standalone "
+            "document search query containing the core topic, entities, and factual question.\n"
+            "Rules:\n"
+            "- Resolve pronouns ('it', 'they', 'this', 'that', 'its') AND implicit follow-ups "
+            "(e.g., 'Give me a detailed explanation', 'Why do we need it?', 'Give an example in Python', 'Return as JSON') "
+            "using the main topic discussed in the previous conversation turns.\n"
+            "- Strip output formatting instructions (such as 'in JSON format', 'in detail', 'with Python code', "
+            "'in simple words', 'in a markdown table') so the search query matches document content cleanly.\n"
+            "- Do NOT answer the question. Return ONLY the rewritten search query with no commentary or quotes.\n\n"
             f"Conversation History:\n{formatted_history}\n\n"
-            f"Latest Query: {query}\n\n"
-            "Standalone Query:"
+            f"Latest User Message: {raw_query}\n\n"
+            "Standalone Search Query:"
         )
 
         try:
             if not self.llm.is_live or self.llm.client is None:
-                return self._heuristic_rewrite(query, history)
+                return self._heuristic_rewrite(raw_query, history)
 
             raw = await self.llm.generate_prompt(
                 prompt=prompt,
@@ -136,23 +148,53 @@ class QueryTransformer:
             )
             rewritten = raw.strip()
             rewritten = re.sub(r'^["\']|["\']$', '', rewritten).strip()
+            # Production safety net: if the LLM echoed an unresolved follow-up without domain nouns,
+            # recover the topic deterministically from conversation history.
+            rewritten_spec = analyze_response_intent(rewritten)
+            if rewritten and history:
+                from app.guardrails.relevance import STOPWORDS
+                domain_tokens = [
+                    t for t in re.findall(r"\b\w+\b", rewritten.lower())
+                    if len(t) >= 3 and t not in STOPWORDS and t not in {"it", "its", "this", "that", "they", "them", "their"}
+                ]
+                if not domain_tokens or rewritten_spec.is_follow_up_instruction and rewritten.lower() == raw_query.lower():
+                    rewritten = self._heuristic_rewrite(raw_query, history)
             logger.info(f"Query rewritten: '{query}' -> '{rewritten}'")
-            return rewritten or query
+            return rewritten or subject_query or raw_query
         except Exception as e:
             logger.warning(f"Query rewrite LLM call failed ({e}). Using heuristic rewrite.")
-            return self._heuristic_rewrite(query, history)
+            return self._heuristic_rewrite(raw_query, history)
 
     def _heuristic_rewrite(self, query: str, history: List[ChatMessage]) -> str:
-        """Heuristic coreference resolution for test and offline environments."""
-        pronouns = {"it", "its", "they", "them", "their", "this", "that", "these", "those"}
+        """Heuristic coreference and implicit follow-up resolution for test and offline environments."""
+        from app.intelligence.response_intelligence import analyze_response_intent
+
+        hist_dicts = [{"role": m.role, "content": m.content} for m in history]
+        spec = analyze_response_intent(query, hist_dicts)
+        pronouns = {"it", "its", "they", "them", "their", "theirs", "this", "that", "these", "those"}
         words = set(re.findall(r"\b\w+\b", query.lower()))
-        if words.intersection(pronouns) and history:
-            # Find the most recent user question or significant nouns from last turn
-            last_user_msgs = [m.content for m in history if m.role == "user"]
-            if last_user_msgs:
-                last_topic = last_user_msgs[-1].strip().rstrip("?")
-                return f"{last_topic} - {query}"
-        return query
+        needs_topic_carryover = bool(words.intersection(pronouns)) or spec.is_follow_up_instruction
+
+        if needs_topic_carryover and history:
+            # Find most recent substantive user topic (skipping pure follow-up directives like "Elaborate")
+            user_msgs = [m.content.strip() for m in history if m.role == "user" and m.content.strip()]
+            chosen_topic = ""
+            for prev in reversed(user_msgs):
+                prev_spec = analyze_response_intent(prev)
+                if not prev_spec.is_follow_up_instruction or len(prev_spec.retrieval_query.split()) >= 2:
+                    chosen_topic = prev_spec.retrieval_query.strip().rstrip("?")
+                    if chosen_topic:
+                        break
+            if not chosen_topic and user_msgs:
+                chosen_topic = user_msgs[-1].strip().rstrip("?")
+            if chosen_topic:
+                subj = (spec.retrieval_query or "").strip().rstrip("?")
+                if not subj or subj.lower() == query.lower() and spec.is_follow_up_instruction:
+                    # Pure meta instruction like "Give me a detailed explanation"
+                    if len(subj.split()) <= 5 and not set(re.findall(r"\b[a-z]{4,}\b", subj.lower())) - {"give", "detailed", "explanation", "explain", "detail", "more", "example", "examples", "python", "json", "simple", "words", "summary", "summarize", "why", "need"}:
+                        return chosen_topic
+                return f"{chosen_topic} - {subj or query}".strip()
+        return spec.retrieval_query or query
 
     async def decompose_query(self, query: str) -> List[str]:
         """Decompose a complex or multi-aspect query into 2 to 3 atomic sub-queries.

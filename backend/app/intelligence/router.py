@@ -19,16 +19,27 @@ logger = get_logger(__name__)
 ConversationModeType = Literal["general_chat", "rag"]
 IntentCategoryType = Literal["document", "general", "followup", "mixed"]
 
+_FORMAT_PHRASE_STRIP_RE = re.compile(
+    r"\b("
+    r"(?:in|as)\s+(?:a\s+)?(?:markdown\s+|comparison\s+)?tables?|"
+    r"markdown\s+table|tabular\s+format|"
+    r"in\s+markdown|in\s+json(?:\s+format)?|as\s+(?:a\s+)?json(?:\s+(?:object|array))?"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
 _EXPLICIT_DOC_PATTERN = re.compile(
     r"\b("
-    r"document|documents|doc|docs|pdf|docx|csv|xlsx|txt|markdown|"
+    r"document|documents|doc|docs|pdf|docx|csv|xlsx|txt|"
+    r"markdown\s+(?:file|doc|document)|"
     r"file|files|uploaded|upload|attachments?|attached|"
-    r"chapters?|sections?|pages?|paragraphs?|appendices|appendix|tables?|figures?|"
-    r"summarize|summary|summarise|recap|"
+    r"chapters?|pages?|paragraphs?|appendices|appendix|"
     r"according\s+to|based\s+on\s+the|"
     r"in\s+this\s+(?:text|paper|article|report|guide|notes)|"
     r"from\s+(?:this|the)\s+(?:document|doc|pdf|file|text|paper|report)|"
+    r"(?:summarize|summary|summarise|recap)\s+(?:the|this|that|my|it|uploaded|attached|document|doc|pdf|file|paper|report)|"
     r"main\s+subject|main\s+concepts?|important\s+(?:facts|topics)|"
+    r"who\s+(?:published|wrote|authored)\s+(?:this|the)|"
     r"cite|citations?|cited|sources?|passage|passages|excerpt|excerpts"
     r")\b",
     flags=re.IGNORECASE,
@@ -108,8 +119,17 @@ _IDENTITY_PATTERN = re.compile(
 )
 
 _ANAPHORIC_FOLLOWUP_PATTERN = re.compile(
-    r"\b(he|him|his|she|her|hers|it|its|they|them|their|theirs|above|previous|earlier|elaborate|another|example|examples|more|further)\b|"
-    r"^\s*(?:and|also|what about|how so|why is that|can you expand|did\s+(?:he|she|they|it))\b",
+    r"\b("
+    r"he|him|his|she|her|hers|it|its|they|them|their|theirs|"
+    r"above|previous|earlier|elaborate|another|more|further"
+    r")\b|"
+    r"^\s*(?:and|also|what\s+about|how\s+about|how\s+so|why\s+is\s+(?:that|it|this)|why\s+do\s+we\s+need|"
+    r"what\s+are\s+(?:its|their|the)\s+(?:limitations|benefits|advantages|disadvantages|pros|cons)|"
+    r"can\s+you\s+(?:expand|elaborate|explain\s+(?:it|this|that|in\s+detail|more)|summarize\s+(?:it|this|that)|convert\s+(?:it|this|that))|"
+    r"give\s+(?:me\s+)?(?:a\s+)?(?:detailed\s+explanation|an?\s+(?:practical\s+)?example|more\s+details?|json|summary)|"
+    r"explain\s+(?:it|this|that|in\s+detail|more|further|in\s+simple)|"
+    r"(?:return|output|convert|format|show)\s+(?:it|this|that|the\s+above)\b|"
+    r"did\s+(?:he|she|they|it))\b",
     flags=re.IGNORECASE,
 )
 
@@ -198,16 +218,33 @@ class QueryRouter:
             for gap in ("couldn't find", "could not find", "not mentioned in the uploaded", "general knowledge")
         ):
             return "general_chat"
-        if last_user and _EXPLICIT_DOC_PATTERN.search(last_user):
+        if last_assistant and re.search(r"\[Source\s+\d+", last_assistant, flags=re.IGNORECASE):
+            return "rag"
+        if last_user and _EXPLICIT_DOC_PATTERN.search(_FORMAT_PHRASE_STRIP_RE.sub(" ", last_user)):
             return "rag"
         if last_assistant:
             return "general_chat"
         return None
 
     @staticmethod
-    def needs_conversation_context(query: str) -> bool:
-        """Return True for explicit anaphora or follow-up discourse cues."""
-        return bool(_ANAPHORIC_FOLLOWUP_PATTERN.search((query or "").strip()))
+    def needs_conversation_context(
+        query: str,
+        history: Optional[List[ChatMessage]] = None,
+    ) -> bool:
+        """Return True for explicit anaphora or implicit instructional follow-up cues."""
+        cleaned = (query or "").strip()
+        if _ANAPHORIC_FOLLOWUP_PATTERN.search(cleaned):
+            return True
+        if history:
+            from app.intelligence.response_intelligence import analyze_response_intent
+
+            spec = analyze_response_intent(
+                cleaned,
+                [{"role": getattr(m, "role", ""), "content": getattr(m, "content", "")} for m in history],
+            )
+            if spec.is_follow_up_instruction:
+                return True
+        return False
 
     def classify(
         self,
@@ -224,10 +261,11 @@ class QueryRouter:
         effective_mode: KnowledgeModeType = normalize_knowledge_mode(
             knowledge_mode, default="hybrid_knowledge"
         )
-        explicit_doc_pattern_match = bool(_EXPLICIT_DOC_PATTERN.search(cleaned))
+        cleaned_for_doc_check = _FORMAT_PHRASE_STRIP_RE.sub(" ", cleaned)
+        explicit_doc_pattern_match = bool(_EXPLICIT_DOC_PATTERN.search(cleaned_for_doc_check))
         explicit_document_request = selected_document or explicit_doc_pattern_match
         has_corpus_cue = bool(_RAGVION_CORPUS_PATTERN.search(cleaned))
-        has_followup_cue = self.needs_conversation_context(cleaned)
+        has_followup_cue = self.needs_conversation_context(cleaned, history=history)
         has_general_knowledge_cue = bool(_GENERAL_KNOWLEDGE_PATTERN.search(cleaned))
         has_explicit_user_document_reference = bool(
             _EXPLICIT_USER_DOCUMENT_REFERENCE_PATTERN.search(cleaned)

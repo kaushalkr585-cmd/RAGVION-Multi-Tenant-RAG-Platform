@@ -60,6 +60,23 @@ class CitationExtractor:
     """Extracts and validates inline citations against retrieved context passages."""
 
     @staticmethod
+    def _strip_code_and_json_for_scan(text: str) -> str:
+        """Ignore fenced/inline code blocks and raw JSON arrays so array literals like [1, 2] aren't misread as citations."""
+        import json as _json
+
+        stripped = (text or "").strip()
+        if (stripped.startswith("{") and stripped.endswith("}")) or (
+            stripped.startswith("[") and stripped.endswith("]")
+        ):
+            try:
+                _json.loads(stripped)
+                return ""
+            except Exception:
+                pass
+        no_fences = re.sub(r"```[\s\S]*?```", " ", text or "")
+        return re.sub(r"`[^`\n]+`", " ", no_fences)
+
+    @staticmethod
     def extract_citations_detailed(
         answer: str,
         chunks: List[RetrievedChunk],
@@ -69,11 +86,15 @@ class CitationExtractor:
         if not answer or not chunks:
             return [], [], [], []
 
+        scan_text = CitationExtractor._strip_code_and_json_for_scan(answer)
+        if not scan_text:
+            return [], [], [], []
+
         seen_valid: Dict[int, CitationItem] = {}
         invalid_indices: List[int] = []
         page_mismatches: List[int] = []
 
-        for block in SOURCE_BLOCK_PATTERN.findall(answer):
+        for block in SOURCE_BLOCK_PATTERN.findall(scan_text):
             refs = _extract_refs_from_block(block, max_chunks=len(chunks))
             for idx, cited_page in refs:
                 if 1 <= idx <= len(chunks):

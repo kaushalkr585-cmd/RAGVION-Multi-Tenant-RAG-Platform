@@ -451,6 +451,9 @@ class GroqLLMClient:
         query: str,
         history: Optional[List[ChatMessage]] = None,
         system_prompt_override: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        format_directive: Optional[str] = None,
     ) -> str:
         """Generate a general conversational response using Groq with multi-turn history."""
         if re.fullmatch(r"\s*(?:hi+|hello+|hey+|yo|hola|howdy)[!.,?\s]*", query, re.IGNORECASE):
@@ -458,13 +461,21 @@ class GroqLLMClient:
         if not self._ensure_live_or_testing():
             return self._offline_general_reply(query, history)
 
+        sys_prompt = system_prompt_override or CONVERSATIONAL_SYSTEM_PROMPT
+        if format_directive:
+            sys_prompt = f"{sys_prompt}\n\n{format_directive}"
         messages: List[Dict[str, str]] = [
-            {"role": "system", "content": system_prompt_override or CONVERSATIONAL_SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             *self._build_history_messages(history),
             {"role": "user", "content": query},
         ]
-        temp = max(self.temperature, 0.35)
-        return await self._complete_messages(messages, mode_label="general_chat", temperature=temp)
+        temp = max(self.temperature, 0.35) if temperature is None else temperature
+        return await self._complete_messages(
+            messages,
+            mode_label="general_chat",
+            temperature=temp,
+            max_tokens=max_tokens,
+        )
 
     async def generate_general_stream(
         self,
@@ -472,6 +483,9 @@ class GroqLLMClient:
         history: Optional[List[ChatMessage]] = None,
         timing_callback: TimingCallback = None,
         system_prompt_override: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        format_directive: Optional[str] = None,
     ) -> AsyncIterator[str]:
         """Stream a general conversational response from Groq with multi-turn history."""
         if re.fullmatch(r"\s*(?:hi+|hello+|hey+|yo|hola|howdy)[!.,?\s]*", query, re.IGNORECASE):
@@ -484,8 +498,11 @@ class GroqLLMClient:
             return
 
         prompt_started = time.perf_counter()
+        sys_prompt = system_prompt_override or CONVERSATIONAL_SYSTEM_PROMPT
+        if format_directive:
+            sys_prompt = f"{sys_prompt}\n\n{format_directive}"
         messages: List[Dict[str, str]] = [
-            {"role": "system", "content": system_prompt_override or CONVERSATIONAL_SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             *self._build_history_messages(history),
             {"role": "user", "content": query},
         ]
@@ -493,11 +510,12 @@ class GroqLLMClient:
             timing_callback(
                 "prompt_construction_ms", (time.perf_counter() - prompt_started) * 1000.0
             )
-        temp = max(self.temperature, 0.35)
+        temp = max(self.temperature, 0.35) if temperature is None else temperature
         async for delta in self._stream_messages(
             messages,
             mode_label="general_chat",
             temperature=temp,
+            max_tokens=max_tokens,
             timing_callback=timing_callback,
         ):
             yield delta
@@ -522,6 +540,9 @@ class GroqLLMClient:
         history: Optional[List[ChatMessage]] = None,
         available_filenames: Optional[List[str]] = None,
         fallback_reason: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        format_directive: Optional[str] = None,
     ) -> str:
         """Generate a clearly labeled general AI knowledge answer after insufficient doc retrieval."""
         if not self._ensure_live_or_testing():
@@ -536,13 +557,21 @@ class GroqLLMClient:
             available_filenames=available_filenames,
             fallback_reason=fallback_reason,
         )
+        sys_prompt = GENERAL_FALLBACK_SYSTEM_PROMPT
+        if format_directive:
+            sys_prompt = f"{sys_prompt}\n\n{format_directive}"
         messages: List[Dict[str, str]] = [
-            {"role": "system", "content": GENERAL_FALLBACK_SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             *self._build_history_messages(history, limit=8),
             {"role": "user", "content": user_msg},
         ]
-        temp = max(self.temperature, 0.3)
-        return await self._complete_messages(messages, mode_label="general_fallback", temperature=temp)
+        temp = max(self.temperature, 0.3) if temperature is None else temperature
+        return await self._complete_messages(
+            messages,
+            mode_label="general_fallback",
+            temperature=temp,
+            max_tokens=max_tokens,
+        )
 
     async def generate_general_fallback_stream(
         self,
@@ -551,6 +580,9 @@ class GroqLLMClient:
         available_filenames: Optional[List[str]] = None,
         fallback_reason: Optional[str] = None,
         timing_callback: TimingCallback = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        format_directive: Optional[str] = None,
     ) -> AsyncIterator[str]:
         """Stream a source-aware general AI knowledge fallback answer after insufficient retrieval."""
         if not self._ensure_live_or_testing():
@@ -570,8 +602,11 @@ class GroqLLMClient:
             available_filenames=available_filenames,
             fallback_reason=fallback_reason,
         )
+        sys_prompt = GENERAL_FALLBACK_SYSTEM_PROMPT
+        if format_directive:
+            sys_prompt = f"{sys_prompt}\n\n{format_directive}"
         messages: List[Dict[str, str]] = [
-            {"role": "system", "content": GENERAL_FALLBACK_SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             *self._build_history_messages(history, limit=8),
             {"role": "user", "content": user_msg},
         ]
@@ -579,11 +614,12 @@ class GroqLLMClient:
             timing_callback(
                 "prompt_construction_ms", (time.perf_counter() - prompt_started) * 1000.0
             )
-        temp = max(self.temperature, 0.3)
+        temp = max(self.temperature, 0.3) if temperature is None else temperature
         async for delta in self._stream_messages(
             messages,
             mode_label="general_fallback",
             temperature=temp,
+            max_tokens=max_tokens,
             timing_callback=timing_callback,
         ):
             yield delta
@@ -645,6 +681,9 @@ class GroqLLMClient:
         history: Optional[List[ChatMessage]] = None,
         hybrid_mode: bool = False,
         allow_hybrid_fallback: bool = False,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        format_directive: Optional[str] = None,
     ) -> str:
         """Generate a grounded RAG text answer for the user query using retrieved context."""
         if not self._ensure_live_or_testing():
@@ -664,12 +703,19 @@ class GroqLLMClient:
             hybrid_mode=hybrid_mode,
             allow_hybrid_fallback=allow_hybrid_fallback,
         )
+        if format_directive:
+            sys_prompt = f"{sys_prompt}\n\n{format_directive}"
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": sys_prompt},
             *self._build_history_messages(history, limit=8),
             {"role": "user", "content": user_content},
         ]
-        return await self._complete_messages(messages, mode_label="rag_hybrid" if (hybrid_mode or allow_hybrid_fallback) else "rag")
+        return await self._complete_messages(
+            messages,
+            mode_label="rag_hybrid" if (hybrid_mode or allow_hybrid_fallback) else "rag",
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
 
     async def generate_prompt(
         self,
@@ -748,6 +794,9 @@ class GroqLLMClient:
         timing_callback: TimingCallback = None,
         hybrid_mode: bool = False,
         allow_hybrid_fallback: bool = False,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        format_directive: Optional[str] = None,
     ) -> AsyncIterator[str]:
         """Stream grounded RAG tokens in real time from Groq LPU."""
         if not self._ensure_live_or_testing():
@@ -771,6 +820,8 @@ class GroqLLMClient:
             hybrid_mode=hybrid_mode,
             allow_hybrid_fallback=allow_hybrid_fallback,
         )
+        if format_directive:
+            sys_prompt = f"{sys_prompt}\n\n{format_directive}"
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": sys_prompt},
             *self._build_history_messages(history, limit=8),
@@ -781,6 +832,8 @@ class GroqLLMClient:
         async for delta in self._stream_messages(
             messages,
             mode_label="rag_hybrid" if (hybrid_mode or allow_hybrid_fallback) else "rag",
+            temperature=temperature,
+            max_tokens=max_tokens,
             timing_callback=timing_callback,
         ):
             yield delta

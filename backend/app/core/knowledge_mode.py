@@ -93,17 +93,32 @@ def knowledge_mode_trace_label(mode: Optional[str]) -> KnowledgeModeTraceLabel:
 
 
 def is_insufficient_evidence_answer(answer: str) -> bool:
-    """Return True if an assistant message is an insufficient-evidence refusal."""
+    """Return True if an assistant message is an overall insufficient-evidence refusal."""
+    import json as _json
+
     text = (answer or "").strip()
     if not text:
         return False
+    # Structured JSON responses represent missing metadata fields via null rather than refusal prose
+    if (text.startswith("{") and text.endswith("}")) or (text.startswith("[") and text.endswith("]")):
+        try:
+            _json.loads(text)
+            return False
+        except Exception:
+            pass
+
     low = text.lower()
     if _INSUFFICIENT_PREFIX_RE.match(text):
         return True
     if any(phrase in low for phrase in _INSUFFICIENT_PHRASES):
         return True
+
+    has_citations = bool(re.search(r"\[Source\s+\d+", text, flags=re.IGNORECASE))
+    first_para = text.split("\n\n", 1)[0][:220].lower()
+    check_text = first_para if (has_citations or len(text) > 280) else low
+
     if not _GENERAL_MARKER_RE.search(text) and any(
-        phrase in low
+        phrase in check_text
         for phrase in (
             "couldn't find",
             "could not find",

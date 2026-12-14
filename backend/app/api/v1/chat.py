@@ -66,6 +66,11 @@ from app.intelligence.provenance import (
     resolve_source_types,
 )
 from app.intelligence.query_transform import detect_comparison_or_compound_query
+from app.intelligence.response_intelligence import (
+    analyze_response_intent,
+    build_format_directive,
+    validate_or_repair_json,
+)
 from app.services.evidence_verification import (
     build_comparison_generation_query,
     merge_verified_and_retrieved_chunks,
@@ -914,7 +919,8 @@ async def chat_completions(
                 query=request.message,
                 exclude_conversation_id=conv.id,
             )
-            if workflow.router.needs_conversation_context(request.message)
+            if workflow.router.needs_conversation_context(request.message, history=history)
+            and not analyze_response_intent(request.message).is_metadata_or_structure_query
             else None
         )
         if recalled_memory:
@@ -1261,7 +1267,8 @@ async def chat_stream(
                     query=sanitized_query,
                     exclude_conversation_id=conv_id,
                 )
-                if workflow.router.needs_conversation_context(sanitized_query)
+                if workflow.router.needs_conversation_context(sanitized_query, history=history)
+                and not analyze_response_intent(sanitized_query).is_metadata_or_structure_query
                 else None
             )
             if recalled_memory:
@@ -1282,7 +1289,7 @@ async def chat_stream(
                     query=sanitized_query,
                     history=history,
                     has_user_documents=has_user_docs,
-                    selected_document=bool(request.document_id) or (request.suggestion_evidence is not None),
+                    selected_document=bool(request.document_id or request.document_ids) or (request.suggestion_evidence is not None),
                     cached_last_mode=last_mode,
                     is_llm_live=llm.is_live,
                     knowledge_mode=effective_knowledge_mode,
@@ -1296,6 +1303,11 @@ async def chat_stream(
             history_for_generation = (
                 history if route_decision.uses_conversation_context else []
             )
+            intent_spec = analyze_response_intent(
+                sanitized_query,
+                [{"role": getattr(m, "role", ""), "content": getattr(m, "content", "")} for m in history_for_generation],
+            )
+            fmt_directive = build_format_directive(intent_spec, knowledge_mode=effective_knowledge_mode)
             trace.append(
                 "conversation_context:used"
                 if route_decision.uses_conversation_context
@@ -1354,52 +1366,113 @@ async def chat_stream(
                         if (is_fallback or effective_knowledge_mode == "general_ai")
                         else history_for_generation
                     )
-                    token_iter = (
-                        llm.generate_general_fallback_stream(
-                            query=build_selected_context_query(
-                                sanitized_query, request.selected_context
-                            ),
-                            history=gen_history,
-                            available_filenames=checked_filenames or None,
-                            fallback_reason=fallback_reason,
-                            timing_callback=lambda name, value: generation_timings.__setitem__(name, value),
-                        )
-                        if is_fallback
-                        else llm.generate_general_stream(
-                            query=build_selected_context_query(
-                                sanitized_query, request.selected_context
-                            ),
-                            history=gen_history,
-                            timing_callback=lambda name, value: generation_timings.__setitem__(name, value),
-                            system_prompt_override=(
-                                GENERAL_AI_MODE_SYSTEM_PROMPT
-                                if effective_knowledge_mode == "general_ai"
-                                else None
-                            ),
-                        )
-                    )
-                    async for tok in strip_citations_from_stream(token_iter):
-                        if await http_request.is_disconnected():
-                            generation_span.status = "cancelled"
-                            if followup_task and not followup_task.done():
-                                followup_task.cancel()
-                            return
-                        gen_parts.append(tok)
-                        gen_chars += len(tok)
-                        yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
-                        if (
-                            followup_task is None
-                            and gen_chars >= 260
-                            and llm.is_live
-                        ):
-                            followup_task = asyncio.create_task(
-                                workflow.memory.suggest_follow_ups(
-                                    query=sanitized_query,
-                                    answer="".join(gen_parts)[:300],
-                                    context_chunks=[],
-                                    llm_client=llm,
+                    gen_q = build_selected_context_query(sanitized_query, request.selected_context)
+                    if intent_spec.strict_json_only:
+                        if is_fallback:
+                            fb_kw: Dict[str, Any] = {
+                                "query": gen_q,
+                                "history": gen_history,
+                                "available_filenames": checked_filenames or None,
+                                "fallback_reason": fallback_reason,
+                            }
+                            fb_sig = inspect.signature(llm.generate_general_fallback).parameters
+                            if fmt_directive and "format_directive" in fb_sig:
+                                fb_kw["format_directive"] = fmt_directive
+                            if "temperature" in fb_sig:
+                                fb_kw["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
+                            if "max_tokens" in fb_sig:
+                                fb_kw["max_tokens"] = intent_spec.recommended_max_tokens
+                            raw_json = await llm.generate_general_fallback(**fb_kw)
+                        else:
+                            gg_kw: Dict[str, Any] = {
+                                "query": gen_q,
+                                "history": gen_history,
+                            }
+                            gg_sig = inspect.signature(llm.generate_general).parameters
+                            if "system_prompt_override" in gg_sig:
+                                gg_kw["system_prompt_override"] = (
+                                    GENERAL_AI_MODE_SYSTEM_PROMPT
+                                    if effective_knowledge_mode == "general_ai"
+                                    else None
                                 )
-                            )
+                            if fmt_directive and "format_directive" in gg_sig:
+                                gg_kw["format_directive"] = fmt_directive
+                            if "temperature" in gg_sig:
+                                gg_kw["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
+                            if "max_tokens" in gg_sig:
+                                gg_kw["max_tokens"] = intent_spec.recommended_max_tokens
+                            raw_json = await llm.generate_general(**gg_kw)
+                        json_res = await validate_or_repair_json(
+                            raw_text=raw_json,
+                            query=sanitized_query,
+                            spec=intent_spec,
+                            llm_client=llm,
+                            context_chunks=checked_chunks,
+                        )
+                        validated_text = json_res.normalized_text if json_res.is_valid else raw_json
+                        if json_res.is_valid:
+                            trace.append("json_validated:valid")
+                        gen_parts.append(validated_text)
+                        gen_chars = len(validated_text)
+                        yield f"event: token\ndata: {json.dumps({'delta': validated_text})}\n\n"
+                    else:
+                        if is_fallback:
+                            fbs_kw: Dict[str, Any] = {
+                                "query": gen_q,
+                                "history": gen_history,
+                                "available_filenames": checked_filenames or None,
+                                "fallback_reason": fallback_reason,
+                                "timing_callback": lambda name, value: generation_timings.__setitem__(name, value),
+                            }
+                            fbs_sig = inspect.signature(llm.generate_general_fallback_stream).parameters
+                            if fmt_directive and "format_directive" in fbs_sig:
+                                fbs_kw["format_directive"] = fmt_directive
+                            if "temperature" in fbs_sig:
+                                fbs_kw["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
+                            if "max_tokens" in fbs_sig:
+                                fbs_kw["max_tokens"] = intent_spec.recommended_max_tokens
+                            token_iter = llm.generate_general_fallback_stream(**fbs_kw)
+                        else:
+                            ggs_kw: Dict[str, Any] = {
+                                "query": gen_q,
+                                "history": gen_history,
+                                "timing_callback": lambda name, value: generation_timings.__setitem__(name, value),
+                                "system_prompt_override": (
+                                    GENERAL_AI_MODE_SYSTEM_PROMPT
+                                    if effective_knowledge_mode == "general_ai"
+                                    else None
+                                ),
+                            }
+                            ggs_sig = inspect.signature(llm.generate_general_stream).parameters
+                            if fmt_directive and "format_directive" in ggs_sig:
+                                ggs_kw["format_directive"] = fmt_directive
+                            if "temperature" in ggs_sig:
+                                ggs_kw["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
+                            if "max_tokens" in ggs_sig:
+                                ggs_kw["max_tokens"] = intent_spec.recommended_max_tokens
+                            token_iter = llm.generate_general_stream(**ggs_kw)
+                        async for tok in strip_citations_from_stream(token_iter):
+                            if await http_request.is_disconnected():
+                                generation_span.status = "cancelled"
+                                if followup_task and not followup_task.done():
+                                    followup_task.cancel()
+                                return
+                            gen_parts.append(tok)
+                            gen_chars += len(tok)
+                            yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
+                            if (
+                                followup_task is None
+                                and gen_chars >= 260
+                                and llm.is_live
+                            ):
+                                followup_task = asyncio.create_task(
+                                    workflow.memory.suggest_follow_ups(
+                                        query=sanitized_query,
+                                        answer="".join(gen_parts)[:300],
+                                        context_chunks=[],
+                                        llm_client=llm,
+                                    )
+                                )
                     generation_span.output_data = {
                         "completion_characters": gen_chars
                     }
@@ -1409,7 +1482,7 @@ async def chat_stream(
                     f"prompt={generation_timings.get('prompt_construction_ms', 0.0):.1f}ms:"
                     f"ttft={generation_timings.get('llm_ttft_ms', 0.0):.1f}ms:llm_total={llm_ms:.1f}ms"
                 )
-                complete = sanitize_non_document_citations("".join(gen_parts))
+                complete = "".join(gen_parts) if intent_spec.strict_json_only else sanitize_non_document_citations("".join(gen_parts))
                 source_types = resolve_source_types(
                     conversation_mode="general_chat",
                     answer=complete,
@@ -1588,11 +1661,10 @@ async def chat_stream(
                 metadata={"query_mode": effective_query_mode},
             ) as query_span:
                 if effective_query_mode == "rewrite":
-                    if route_decision.uses_conversation_context:
-                        transformed_query = await workflow.transformer.rewrite_query(
-                            sanitized_query, history_for_generation
-                        )
-                    else:
+                    transformed_query = await workflow.transformer.rewrite_query(
+                        sanitized_query, history_for_generation
+                    )
+                    if not route_decision.uses_conversation_context and transformed_query == sanitized_query:
                         trace.append("query_rewrite_skipped:self_contained_query")
                     if detect_comparison_or_compound_query(transformed_query):
                         sub_queries = await workflow.transformer.decompose_query(
@@ -2198,42 +2270,80 @@ async def chat_stream(
                     components=comp_sub_queries,
                     stale_note=stale_note,
                 )
-                stream_kwargs: Dict[str, Any] = {
-                    "query": generation_prompt_query,
-                    "context_chunks": retrieved_chunks,
-                    "history": history_for_generation,
-                    "timing_callback": lambda name, value: generation_timings.__setitem__(name, value),
-                }
-                sig_params = inspect.signature(llm.generate_stream).parameters
-                if use_hybrid_prompt and "hybrid_mode" in sig_params:
-                    stream_kwargs["hybrid_mode"] = True
-                if allow_hybrid_fallback and "allow_hybrid_fallback" in sig_params:
-                    stream_kwargs["allow_hybrid_fallback"] = True
-                async for token in llm.generate_stream(**stream_kwargs):
-                    if await http_request.is_disconnected():
-                        generation_span.status = "cancelled"
-                        if rag_followup_task and not rag_followup_task.done():
-                            rag_followup_task.cancel()
-                        logger.info(
-                            f"[rag request_id={request_id}] Client disconnected mid-stream"
-                        )
-                        return
-                    full_answer_parts.append(token)
-                    rag_chars += len(token)
-                    yield f"event: token\ndata: {json.dumps({'delta': token})}\n\n"
-                    if (
-                        rag_followup_task is None
-                        and rag_chars >= 260
-                        and llm.is_live
-                    ):
-                        rag_followup_task = asyncio.create_task(
-                            workflow.memory.suggest_follow_ups(
-                                query=sanitized_query,
-                                answer="".join(full_answer_parts)[:300],
-                                context_chunks=retrieved_chunks,
-                                llm_client=llm,
+                if intent_spec.strict_json_only:
+                    gen_kw: Dict[str, Any] = {
+                        "query": generation_prompt_query,
+                        "context_chunks": retrieved_chunks,
+                        "history": history_for_generation,
+                    }
+                    g_sig = inspect.signature(llm.generate).parameters
+                    if use_hybrid_prompt and "hybrid_mode" in g_sig:
+                        gen_kw["hybrid_mode"] = True
+                    if allow_hybrid_fallback and "allow_hybrid_fallback" in g_sig:
+                        gen_kw["allow_hybrid_fallback"] = True
+                    if fmt_directive and "format_directive" in g_sig:
+                        gen_kw["format_directive"] = fmt_directive
+                    if "temperature" in g_sig:
+                        gen_kw["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
+                    if "max_tokens" in g_sig:
+                        gen_kw["max_tokens"] = intent_spec.recommended_max_tokens
+                    raw_json = await llm.generate(**gen_kw)
+                    json_res = await validate_or_repair_json(
+                        raw_text=raw_json,
+                        query=sanitized_query,
+                        spec=intent_spec,
+                        llm_client=llm,
+                        context_chunks=retrieved_chunks,
+                    )
+                    validated_json = json_res.normalized_text if json_res.is_valid else raw_json
+                    if json_res.is_valid:
+                        trace.append("json_validated:valid")
+                    full_answer_parts.append(validated_json)
+                    rag_chars = len(validated_json)
+                    yield f"event: token\ndata: {json.dumps({'delta': validated_json})}\n\n"
+                else:
+                    stream_kwargs: Dict[str, Any] = {
+                        "query": generation_prompt_query,
+                        "context_chunks": retrieved_chunks,
+                        "history": history_for_generation,
+                        "timing_callback": lambda name, value: generation_timings.__setitem__(name, value),
+                    }
+                    sig_params = inspect.signature(llm.generate_stream).parameters
+                    if use_hybrid_prompt and "hybrid_mode" in sig_params:
+                        stream_kwargs["hybrid_mode"] = True
+                    if allow_hybrid_fallback and "allow_hybrid_fallback" in sig_params:
+                        stream_kwargs["allow_hybrid_fallback"] = True
+                    if fmt_directive and "format_directive" in sig_params:
+                        stream_kwargs["format_directive"] = fmt_directive
+                    if "temperature" in sig_params:
+                        stream_kwargs["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
+                    if "max_tokens" in sig_params:
+                        stream_kwargs["max_tokens"] = intent_spec.recommended_max_tokens
+                    async for token in llm.generate_stream(**stream_kwargs):
+                        if await http_request.is_disconnected():
+                            generation_span.status = "cancelled"
+                            if rag_followup_task and not rag_followup_task.done():
+                                rag_followup_task.cancel()
+                            logger.info(
+                                f"[rag request_id={request_id}] Client disconnected mid-stream"
                             )
-                        )
+                            return
+                        full_answer_parts.append(token)
+                        rag_chars += len(token)
+                        yield f"event: token\ndata: {json.dumps({'delta': token})}\n\n"
+                        if (
+                            rag_followup_task is None
+                            and rag_chars >= 260
+                            and llm.is_live
+                        ):
+                            rag_followup_task = asyncio.create_task(
+                                workflow.memory.suggest_follow_ups(
+                                    query=sanitized_query,
+                                    answer="".join(full_answer_parts)[:300],
+                                    context_chunks=retrieved_chunks,
+                                    llm_client=llm,
+                                )
+                            )
                 generation_span.output_data = {
                     "completion_characters": rag_chars
                 }
@@ -2256,9 +2366,22 @@ async def chat_stream(
                 "Grounding Validation and Citation Extraction",
                 span_type="guardrail",
             ) as validation_span:
-                output_val, citations = workflow.output_guard.validate(
-                    answer=complete_answer, chunks=retrieved_chunks
+                allow_elab = bool(
+                    intent_spec.wants_detailed
+                    or intent_spec.wants_examples
+                    or intent_spec.wants_code
+                    or intent_spec.format_kind in ("table", "bullets", "steps", "summary")
                 )
+                og_kwargs: Dict[str, Any] = {
+                    "answer": complete_answer,
+                    "chunks": retrieved_chunks,
+                }
+                og_sig = inspect.signature(workflow.output_guard.validate).parameters
+                if "allow_elaboration" in og_sig:
+                    og_kwargs["allow_elaboration"] = allow_elab
+                if "strict_json_only" in og_sig:
+                    og_kwargs["strict_json_only"] = intent_spec.strict_json_only
+                output_val, citations = workflow.output_guard.validate(**og_kwargs)
                 validation_span.output_data = {
                     "is_grounded": output_val.is_grounded,
                     "grounding_score": output_val.grounding_score,

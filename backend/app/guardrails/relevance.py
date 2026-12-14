@@ -30,7 +30,19 @@ STOPWORDS = {
     "will", "would", "should", "about", "into", "explain", "describe", "tell",
     "give", "list", "between", "compare", "compared", "comparing", "comparison",
     "difference", "differences", "versus", "its", "their", "your",
-    "detail", "details", "please", "value", "values",
+    "detail", "details", "detailed", "explanation", "please", "value", "values",
+    # Instructional / formatting / rewrite-generated conceptual wrappers (avoid removing domain nouns like "output")
+    "simple", "words", "terms", "plain", "english", "example", "examples",
+    "practical", "sample", "demonstration", "illustrate", "json", "format",
+    "formatted", "return", "convert", "generate", "provide", "show",
+    "write", "table", "markdown", "tabular", "bullets", "bullet", "points",
+    "steps", "step", "python", "snippet", "script",
+    "main", "key", "topics", "topic", "sections", "section", "all",
+    "short", "brief", "concise", "extract", "using", "based", "according",
+    "need", "meaning", "understand", "elaborate", "expand",
+    "definition", "definitions", "concept", "concepts", "purpose",
+    "benefit", "benefits", "advantage", "advantages", "disadvantage", "disadvantages",
+    "importance", "overview", "reason", "reasons",
 }
 
 OVERVIEW_INTENT_PATTERN = re.compile(
@@ -43,6 +55,8 @@ OVERVIEW_INTENT_PATTERN = re.compile(
     r"key\s+(?:topic|topics|concept|concepts|fact|facts|point|points|takeaway|takeaways|limitations?|findings?|recommendations?)|"
     r"(?:future\s+(?:work|recommendations?|directions?)|limitations?|drawbacks?|weaknesses?|conclusions?)\s+(?:described|mentioned|discussed|in|of)\s+(?:this|the|these)|"
     r"page\s+numbers?|"
+    r"document\s+(?:title|metadata|topics?|sections?|overview|structure)|"
+    r"(?:extract|list|return|identify|get)\s+(?:all\s+|the\s+)?(?:document\s+)?(?:title|metadata|main\s+topics?|key\s+topics?|topics?|headings?|sections?|key\s+(?:points|findings|concepts))|"
     r"what\s+(?:is|are)\s+(?:this|the|it)\s+(?:document|pdf|file|paper|article|report)?\s*(?:mainly\s+)?about|"
     r"what\s+(?:does|is)\s+(?:this|the)\s+(?:document|pdf|file|paper|article|report)\s+(?:cover|discuss|contain|say\s+about\s+its\s+main\s+(?:subject|topic|topics))"
     r")\b",
@@ -180,9 +194,12 @@ class RelevanceGate:
                 if compound_query
                 else self.settings.MIN_DENSE_RELEVANCE_SCORE
             )
+            # When BOTH dense and BM25 place the chunk near top-1 (2-way RRF >= 0.029),
+            # let downstream lexical/numeric evidence checks verify topic specificity.
+            dual_signal_agree = chunk.score >= 0.029 and chunk.dense_score >= 0.18
             return (
                 chunk.score >= self._threshold_for_method(method, None)
-                and chunk.dense_score >= dense_floor
+                and (chunk.dense_score >= dense_floor or dual_signal_agree)
             )
 
         return chunk.score >= self._threshold_for_method(method, None)

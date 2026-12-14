@@ -45,6 +45,12 @@ from app.intelligence.query_transform import (
     QueryTransformer,
     detect_comparison_or_compound_query,
 )
+from app.intelligence.response_intelligence import (
+    ResponseIntentSpec,
+    analyze_response_intent,
+    build_format_directive,
+    validate_or_repair_json,
+)
 from app.intelligence.router import QueryRouter, RouteDecision
 from app.observability.langfuse import LangfuseObservabilityService
 from app.retrieval.hybrid import HybridRetriever
@@ -355,7 +361,7 @@ class RAGWorkflowOrchestrator:
                     query=query,
                     history=history,
                     has_user_documents=bool(state.get("has_user_documents", False)),
-                    selected_document=bool(state.get("document_id")) or (state.get("suggestion_evidence") is not None),
+                    selected_document=bool(state.get("document_id") or state.get("document_ids")) or (state.get("suggestion_evidence") is not None),
                     cached_last_mode=last_mode,  # type: ignore[arg-type]
                     is_llm_live=effective_llm.is_live,
                     knowledge_mode=knowledge_mode,
@@ -365,7 +371,7 @@ class RAGWorkflowOrchestrator:
                 query=query,
                 history=history,
                 has_user_documents=bool(state.get("has_user_documents", False)),
-                selected_document=bool(state.get("document_id")) or (state.get("suggestion_evidence") is not None),
+                selected_document=bool(state.get("document_id") or state.get("document_ids")) or (state.get("suggestion_evidence") is not None),
                 cached_last_mode=last_mode,  # type: ignore[arg-type]
                 is_llm_live=effective_llm.is_live,
                 knowledge_mode=knowledge_mode,
@@ -411,21 +417,43 @@ class RAGWorkflowOrchestrator:
         sys_override = (
             GENERAL_AI_MODE_SYSTEM_PROMPT if knowledge_mode == "general_ai" else None
         )
+        intent_spec = analyze_response_intent(
+            query,
+            [{"role": getattr(m, "role", ""), "content": getattr(m, "content", "")} for m in response_history],
+        )
+        fmt_directive = build_format_directive(intent_spec, knowledge_mode=knowledge_mode)
+        gen_kwargs: Dict[str, Any] = {
+            "query": generation_query,
+            "history": response_history,
+        }
+        sig_params = inspect.signature(generation_llm.generate_general).parameters
+        if "system_prompt_override" in sig_params:
+            gen_kwargs["system_prompt_override"] = sys_override
+        if fmt_directive and "format_directive" in sig_params:
+            gen_kwargs["format_directive"] = fmt_directive
+        if "temperature" in sig_params:
+            gen_kwargs["temperature"] = intent_spec.recommended_temperature(knowledge_mode)
+        if "max_tokens" in sig_params:
+            gen_kwargs["max_tokens"] = intent_spec.recommended_max_tokens
 
         if tid:
             with self.observability.span(tid, "general_generation"):
-                answer = await generation_llm.generate_general(
-                    query=generation_query,
-                    history=response_history,
-                    system_prompt_override=sys_override,
-                )
+                answer = await generation_llm.generate_general(**gen_kwargs)
         else:
-            answer = await generation_llm.generate_general(
-                query=generation_query,
-                history=response_history,
-                system_prompt_override=sys_override,
+            answer = await generation_llm.generate_general(**gen_kwargs)
+
+        if intent_spec.strict_json_only:
+            json_res = await validate_or_repair_json(
+                raw_text=answer,
+                query=query,
+                spec=intent_spec,
+                llm_client=generation_llm,
             )
-        answer = sanitize_non_document_citations(answer)
+            if json_res.is_valid:
+                answer = json_res.normalized_text
+                trace.append("json_validated:valid")
+        else:
+            answer = sanitize_non_document_citations(answer)
 
         follow_ups: List[str] = []
         if not state.get("skip_follow_up_generation", False):
@@ -507,23 +535,44 @@ class RAGWorkflowOrchestrator:
         candidate_filenames = state.get("candidate_filenames") or []
         checked_chunks = state.get("checked_chunks") or []
         assessment = state.get("evidence_assessment")
+        intent_spec = analyze_response_intent(
+            query,
+            [{"role": getattr(m, "role", ""), "content": getattr(m, "content", "")} for m in response_history],
+        )
+        fmt_directive = build_format_directive(intent_spec, knowledge_mode=knowledge_mode)
+        fb_kwargs: Dict[str, Any] = {
+            "query": generation_query,
+            "history": response_history,
+            "available_filenames": candidate_filenames or None,
+            "fallback_reason": fallback_reason,
+        }
+        fb_sig = inspect.signature(generation_llm.generate_general_fallback).parameters
+        if fmt_directive and "format_directive" in fb_sig:
+            fb_kwargs["format_directive"] = fmt_directive
+        if "temperature" in fb_sig:
+            fb_kwargs["temperature"] = intent_spec.recommended_temperature(knowledge_mode)
+        if "max_tokens" in fb_sig:
+            fb_kwargs["max_tokens"] = intent_spec.recommended_max_tokens
 
         if tid:
             with self.observability.span(tid, "general_fallback"):
-                answer = await generation_llm.generate_general_fallback(
-                    query=generation_query,
-                    history=response_history,
-                    available_filenames=candidate_filenames or None,
-                    fallback_reason=fallback_reason,
-                )
+                answer = await generation_llm.generate_general_fallback(**fb_kwargs)
         else:
-            answer = await generation_llm.generate_general_fallback(
-                query=generation_query,
-                history=response_history,
-                available_filenames=candidate_filenames or None,
-                fallback_reason=fallback_reason,
+            answer = await generation_llm.generate_general_fallback(**fb_kwargs)
+
+        if intent_spec.strict_json_only:
+            json_res = await validate_or_repair_json(
+                raw_text=answer,
+                query=query,
+                spec=intent_spec,
+                llm_client=generation_llm,
+                context_chunks=checked_chunks,
             )
-        answer = sanitize_non_document_citations(answer)
+            if json_res.is_valid:
+                answer = json_res.normalized_text
+                trace.append("json_validated:valid")
+        else:
+            answer = sanitize_non_document_citations(answer)
 
         follow_ups: List[str] = []
         if not state.get("skip_follow_up_generation", False):
@@ -986,6 +1035,11 @@ class RAGWorkflowOrchestrator:
         if use_hybrid_prompt:
             trace.append("generation:hybrid_synthesis")
 
+        intent_spec = analyze_response_intent(
+            query,
+            [{"role": getattr(m, "role", ""), "content": getattr(m, "content", "")} for m in response_history],
+        )
+        fmt_directive = build_format_directive(intent_spec, knowledge_mode=knowledge_mode)
         gen_kwargs: Dict[str, Any] = {
             "query": generation_query,
             "context_chunks": chunks,
@@ -996,12 +1050,30 @@ class RAGWorkflowOrchestrator:
             gen_kwargs["hybrid_mode"] = True
         if allow_hybrid_fallback and "allow_hybrid_fallback" in sig_params:
             gen_kwargs["allow_hybrid_fallback"] = True
+        if fmt_directive and "format_directive" in sig_params:
+            gen_kwargs["format_directive"] = fmt_directive
+        if "temperature" in sig_params:
+            gen_kwargs["temperature"] = intent_spec.recommended_temperature(knowledge_mode)
+        if "max_tokens" in sig_params:
+            gen_kwargs["max_tokens"] = intent_spec.recommended_max_tokens
 
         if tid:
             with self.observability.span(tid, "grounded_generation"):
                 answer = await generation_llm.generate(**gen_kwargs)
         else:
             answer = await generation_llm.generate(**gen_kwargs)
+
+        if intent_spec.strict_json_only:
+            json_res = await validate_or_repair_json(
+                raw_text=answer,
+                query=query,
+                spec=intent_spec,
+                llm_client=generation_llm,
+                context_chunks=chunks,
+            )
+            if json_res.is_valid:
+                answer = json_res.normalized_text
+                trace.append("json_validated:valid")
 
         follow_ups = []
         if not state.get("skip_follow_up_generation", False):
@@ -1033,16 +1105,26 @@ class RAGWorkflowOrchestrator:
         chunks = state.get("retrieved_chunks", [])
         trace = list(state.get("execution_trace", []))
         tid = state.get("trace_id")
+        query = state.get("sanitized_query") or state.get("query", "")
+        intent_spec = analyze_response_intent(query)
+        allow_elab = bool(
+            intent_spec.wants_detailed
+            or intent_spec.wants_examples
+            or intent_spec.wants_code
+            or intent_spec.format_kind in ("table", "bullets", "steps", "summary")
+        )
+        guard_kwargs: Dict[str, Any] = {"answer": answer, "chunks": chunks}
+        guard_sig = inspect.signature(self.output_guard.validate).parameters
+        if "allow_elaboration" in guard_sig:
+            guard_kwargs["allow_elaboration"] = allow_elab
+        if "strict_json_only" in guard_sig:
+            guard_kwargs["strict_json_only"] = intent_spec.strict_json_only
 
         if tid:
             with self.observability.span(tid, "output_guard"):
-                output_val, citations = self.output_guard.validate(
-                    answer=answer, chunks=chunks
-                )
+                output_val, citations = self.output_guard.validate(**guard_kwargs)
         else:
-            output_val, citations = self.output_guard.validate(
-                answer=answer, chunks=chunks
-            )
+            output_val, citations = self.output_guard.validate(**guard_kwargs)
 
         trace.append(f"output_guard:risk={output_val.hallucination_risk}")
 

@@ -99,7 +99,7 @@ class Settings(BaseSettings):
         description="Sampling temperature. Low values (0.1) enforce deterministic factual grounding.",
     )
     GROQ_MAX_TOKENS: int = Field(
-        default=1024,
+        default=2048,
         ge=64,
         le=8192,
         description="Maximum number of completion tokens generated per query.",

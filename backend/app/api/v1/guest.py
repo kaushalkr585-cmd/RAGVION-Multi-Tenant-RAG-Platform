@@ -92,6 +92,11 @@ from app.intelligence.provenance import (
     resolve_response_provenance,
     resolve_source_types,
 )
+from app.intelligence.response_intelligence import (
+    analyze_response_intent,
+    build_format_directive,
+    validate_or_repair_json,
+)
 from app.intelligence.query_transform import (
     QueryTransformer,
     detect_comparison_or_compound_query,
@@ -685,7 +690,7 @@ async def guest_chat_stream(
         query=request.message,
         history=request.history,
         has_user_documents=has_guest_docs,
-        selected_document=bool(request.document_id) or (request.suggestion_evidence is not None),
+        selected_document=bool(request.document_id or request.document_ids) or (request.suggestion_evidence is not None),
         cached_last_mode=last_mode,
         is_llm_live=llm.is_live,
         knowledge_mode=effective_knowledge_mode,
@@ -743,11 +748,16 @@ async def guest_chat_stream(
                 query=sanitized_query,
                 history=request.history,
                 has_user_documents=has_guest_docs,
-                selected_document=bool(request.document_id) or (request.suggestion_evidence is not None),
+                selected_document=bool(request.document_id or request.document_ids) or (request.suggestion_evidence is not None),
                 cached_last_mode=last_mode,
                 is_llm_live=llm.is_live,
                 knowledge_mode=effective_knowledge_mode,
             )
+            intent_spec = analyze_response_intent(
+                sanitized_query,
+                [{"role": getattr(m, "role", ""), "content": getattr(m, "content", "")} for m in (request.history if route_decision.uses_conversation_context else [])],
+            )
+            fmt_directive = build_format_directive(intent_spec, knowledge_mode=effective_knowledge_mode)
             trace_steps.append(f"route:{route_decision.mode}:{route_decision.reason}")
 
             async def _finish_guest_general_chat(
@@ -788,35 +798,95 @@ async def guest_chat_stream(
                         )
                     )
                 )
-                token_iter = (
-                    llm.generate_general_fallback_stream(
-                        query=build_selected_context_query(
-                            sanitized_query, request.selected_context
-                        ),
-                        history=guest_history,
-                        available_filenames=checked_filenames or None,
-                        fallback_reason=fallback_reason,
+                guest_gen_q = build_selected_context_query(sanitized_query, request.selected_context)
+                if intent_spec.strict_json_only:
+                    if is_fallback:
+                        g_fb_kw: Dict[str, Any] = {
+                            "query": guest_gen_q,
+                            "history": guest_history,
+                            "available_filenames": checked_filenames or None,
+                            "fallback_reason": fallback_reason,
+                        }
+                        g_fb_sig = inspect.signature(llm.generate_general_fallback).parameters
+                        if fmt_directive and "format_directive" in g_fb_sig:
+                            g_fb_kw["format_directive"] = fmt_directive
+                        if "temperature" in g_fb_sig:
+                            g_fb_kw["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
+                        if "max_tokens" in g_fb_sig:
+                            g_fb_kw["max_tokens"] = intent_spec.recommended_max_tokens
+                        raw_json = await llm.generate_general_fallback(**g_fb_kw)
+                    else:
+                        g_gen_kw: Dict[str, Any] = {
+                            "query": guest_gen_q,
+                            "history": guest_history,
+                        }
+                        g_gen_sig = inspect.signature(llm.generate_general).parameters
+                        if "system_prompt_override" in g_gen_sig:
+                            g_gen_kw["system_prompt_override"] = (
+                                GENERAL_AI_MODE_SYSTEM_PROMPT
+                                if effective_knowledge_mode == "general_ai"
+                                else None
+                            )
+                        if fmt_directive and "format_directive" in g_gen_sig:
+                            g_gen_kw["format_directive"] = fmt_directive
+                        if "temperature" in g_gen_sig:
+                            g_gen_kw["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
+                        if "max_tokens" in g_gen_sig:
+                            g_gen_kw["max_tokens"] = intent_spec.recommended_max_tokens
+                        raw_json = await llm.generate_general(**g_gen_kw)
+                    json_res = await validate_or_repair_json(
+                        raw_text=raw_json,
+                        query=sanitized_query,
+                        spec=intent_spec,
+                        llm_client=llm,
+                        context_chunks=checked_chunks,
                     )
-                    if is_fallback
-                    else llm.generate_general_stream(
-                        query=build_selected_context_query(
-                            sanitized_query, request.selected_context
-                        ),
-                        history=guest_history,
-                        system_prompt_override=(
-                            GENERAL_AI_MODE_SYSTEM_PROMPT
-                            if effective_knowledge_mode == "general_ai"
-                            else None
-                        ),
-                    )
-                )
-                async for tok in strip_citations_from_stream(token_iter):
-                    if await http_request.is_disconnected():
-                        return
-                    gen_parts.append(tok)
-                    yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
+                    validated_text = json_res.normalized_text if json_res.is_valid else raw_json
+                    if json_res.is_valid:
+                        trace_steps.append("json_validated:valid")
+                    gen_parts.append(validated_text)
+                    yield f"event: token\ndata: {json.dumps({'delta': validated_text})}\n\n"
+                else:
+                    if is_fallback:
+                        g_fbs_kw: Dict[str, Any] = {
+                            "query": guest_gen_q,
+                            "history": guest_history,
+                            "available_filenames": checked_filenames or None,
+                            "fallback_reason": fallback_reason,
+                        }
+                        g_fbs_sig = inspect.signature(llm.generate_general_fallback_stream).parameters
+                        if fmt_directive and "format_directive" in g_fbs_sig:
+                            g_fbs_kw["format_directive"] = fmt_directive
+                        if "temperature" in g_fbs_sig:
+                            g_fbs_kw["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
+                        if "max_tokens" in g_fbs_sig:
+                            g_fbs_kw["max_tokens"] = intent_spec.recommended_max_tokens
+                        token_iter = llm.generate_general_fallback_stream(**g_fbs_kw)
+                    else:
+                        g_ggs_kw: Dict[str, Any] = {
+                            "query": guest_gen_q,
+                            "history": guest_history,
+                            "system_prompt_override": (
+                                GENERAL_AI_MODE_SYSTEM_PROMPT
+                                if effective_knowledge_mode == "general_ai"
+                                else None
+                            ),
+                        }
+                        g_ggs_sig = inspect.signature(llm.generate_general_stream).parameters
+                        if fmt_directive and "format_directive" in g_ggs_sig:
+                            g_ggs_kw["format_directive"] = fmt_directive
+                        if "temperature" in g_ggs_sig:
+                            g_ggs_kw["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
+                        if "max_tokens" in g_ggs_sig:
+                            g_ggs_kw["max_tokens"] = intent_spec.recommended_max_tokens
+                        token_iter = llm.generate_general_stream(**g_ggs_kw)
+                    async for tok in strip_citations_from_stream(token_iter):
+                        if await http_request.is_disconnected():
+                            return
+                        gen_parts.append(tok)
+                        yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
                 llm_ms = (time.perf_counter() - t_gen0) * 1000.0
-                complete = sanitize_non_document_citations("".join(gen_parts))
+                complete = "".join(gen_parts) if intent_spec.strict_json_only else sanitize_non_document_citations("".join(gen_parts))
                 source_types = resolve_source_types(
                     conversation_mode="general_chat",
                     answer=complete,
@@ -1360,31 +1430,78 @@ async def guest_chat_stream(
             if use_hybrid_prompt:
                 trace_steps.append("generation:hybrid_synthesis")
 
-            guest_stream_kwargs: Dict[str, Any] = {
-                "query": guest_generation_query,
-                "context_chunks": retrieved_chunks,
-                "history": guest_history,
-            }
-            guest_sig_params = inspect.signature(llm.generate_stream).parameters
-            if use_hybrid_prompt and "hybrid_mode" in guest_sig_params:
-                guest_stream_kwargs["hybrid_mode"] = True
-            if allow_hybrid_fallback and "allow_hybrid_fallback" in guest_sig_params:
-                guest_stream_kwargs["allow_hybrid_fallback"] = True
+            if intent_spec.strict_json_only:
+                g_rag_kw: Dict[str, Any] = {
+                    "query": guest_generation_query,
+                    "context_chunks": retrieved_chunks,
+                    "history": guest_history,
+                }
+                g_rag_sig = inspect.signature(llm.generate).parameters
+                if use_hybrid_prompt and "hybrid_mode" in g_rag_sig:
+                    g_rag_kw["hybrid_mode"] = True
+                if allow_hybrid_fallback and "allow_hybrid_fallback" in g_rag_sig:
+                    g_rag_kw["allow_hybrid_fallback"] = True
+                if fmt_directive and "format_directive" in g_rag_sig:
+                    g_rag_kw["format_directive"] = fmt_directive
+                if "temperature" in g_rag_sig:
+                    g_rag_kw["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
+                if "max_tokens" in g_rag_sig:
+                    g_rag_kw["max_tokens"] = intent_spec.recommended_max_tokens
+                raw_json = await llm.generate(**g_rag_kw)
+                json_res = await validate_or_repair_json(
+                    raw_text=raw_json,
+                    query=sanitized_query,
+                    spec=intent_spec,
+                    llm_client=llm,
+                    context_chunks=retrieved_chunks,
+                )
+                validated_json = json_res.normalized_text if json_res.is_valid else raw_json
+                if json_res.is_valid:
+                    trace_steps.append("json_validated:valid")
+                parts.append(validated_json)
+                yield f"event: token\ndata: {json.dumps({'delta': validated_json})}\n\n"
+            else:
+                guest_stream_kwargs: Dict[str, Any] = {
+                    "query": guest_generation_query,
+                    "context_chunks": retrieved_chunks,
+                    "history": guest_history,
+                }
+                guest_sig_params = inspect.signature(llm.generate_stream).parameters
+                if use_hybrid_prompt and "hybrid_mode" in guest_sig_params:
+                    guest_stream_kwargs["hybrid_mode"] = True
+                if allow_hybrid_fallback and "allow_hybrid_fallback" in guest_sig_params:
+                    guest_stream_kwargs["allow_hybrid_fallback"] = True
+                if fmt_directive and "format_directive" in guest_sig_params:
+                    guest_stream_kwargs["format_directive"] = fmt_directive
+                if "temperature" in guest_sig_params:
+                    guest_stream_kwargs["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
+                if "max_tokens" in guest_sig_params:
+                    guest_stream_kwargs["max_tokens"] = intent_spec.recommended_max_tokens
 
-            async for token in llm.generate_stream(**guest_stream_kwargs):
-                if await http_request.is_disconnected():
-                    return
-                parts.append(token)
-                yield f"event: token\ndata: {json.dumps({'delta': token})}\n\n"
+                async for token in llm.generate_stream(**guest_stream_kwargs):
+                    if await http_request.is_disconnected():
+                        return
+                    parts.append(token)
+                    yield f"event: token\ndata: {json.dumps({'delta': token})}\n\n"
             llm_ms = (time.perf_counter() - t_llm0) * 1000.0
             trace_steps.append(f"8.llm_generation_completed:{llm_ms:.1f}ms")
             _GUEST_LAST_MODE[gid] = "rag"
 
             stage = "output_guard"
             complete = "".join(parts)
-            out_val, citations = output_guard.validate(
-                answer=complete, chunks=retrieved_chunks
+            allow_elab = bool(
+                intent_spec.wants_detailed
+                or intent_spec.wants_examples
+                or intent_spec.wants_code
+                or intent_spec.format_kind in ("table", "bullets", "steps", "summary")
             )
+            g_og_kw: Dict[str, Any] = {"answer": complete, "chunks": retrieved_chunks}
+            g_og_sig = inspect.signature(output_guard.validate).parameters
+            if "allow_elaboration" in g_og_sig:
+                g_og_kw["allow_elaboration"] = allow_elab
+            if "strict_json_only" in g_og_sig:
+                g_og_kw["strict_json_only"] = intent_spec.strict_json_only
+            out_val, citations = output_guard.validate(**g_og_kw)
             trace_steps.append(
                 f"9.grounding_validated:risk={out_val.hallucination_risk}:score={out_val.grounding_score}"
             )
