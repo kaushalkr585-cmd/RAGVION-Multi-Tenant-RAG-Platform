@@ -412,15 +412,6 @@ def list_conversations(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> List[ConversationOut]:
-    msg_count_subq = (
-        db.query(
-            MessageRecord.conversation_id.label("conversation_id"),
-            func.count(MessageRecord.id).label("msg_count"),
-        )
-        .filter(MessageRecord.owner_id == current_user.id)
-        .group_by(MessageRecord.conversation_id)
-        .subquery()
-    )
     query = (
         db.query(
             Conversation,
@@ -428,7 +419,6 @@ def list_conversations(
             func.coalesce(ConversationStateRecord.is_unread, False).label("is_unread"),
             func.coalesce(ConversationStateRecord.is_archived, False).label("is_archived"),
             ConversationPinOrderRecord.pinned_at.label("pinned_at"),
-            func.coalesce(msg_count_subq.c.msg_count, 0).label("msg_count"),
         )
         .outerjoin(
             ConversationStateRecord,
@@ -437,10 +427,6 @@ def list_conversations(
         .outerjoin(
             ConversationPinOrderRecord,
             ConversationPinOrderRecord.conversation_id == Conversation.id,
-        )
-        .outerjoin(
-            msg_count_subq,
-            msg_count_subq.c.conversation_id == Conversation.id,
         )
         .filter(
             Conversation.owner_id == current_user.id,
@@ -463,14 +449,31 @@ def list_conversations(
         .all()
     )
 
+    conv_ids = [c.id for c, *_ in rows]
+    msg_counts: dict[str, int] = {}
+    if conv_ids:
+        count_rows = (
+            db.query(
+                MessageRecord.conversation_id,
+                func.count(MessageRecord.id),
+            )
+            .filter(
+                MessageRecord.owner_id == current_user.id,
+                MessageRecord.conversation_id.in_(conv_ids),
+            )
+            .group_by(MessageRecord.conversation_id)
+            .all()
+        )
+        msg_counts = {cid: int(cnt or 0) for cid, cnt in count_rows}
+
     result: List[ConversationOut] = []
-    for c, is_pinned, is_unread, is_archived, pinned_at, msg_count in rows:
+    for c, is_pinned, is_unread, is_archived, pinned_at in rows:
         result.append(
             ConversationOut(
                 id=c.id,
                 workspace_id=c.workspace_id,
                 title=c.title,
-                message_count=int(msg_count or 0),
+                message_count=msg_counts.get(c.id, 0),
                 created_at=c.created_at.isoformat(),
                 updated_at=c.updated_at.isoformat(),
                 is_pinned=bool(is_pinned),

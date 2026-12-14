@@ -25,6 +25,11 @@ import {
   X,
 } from "@/components/icons";
 import { ActiveTab, ChatSession } from "@/lib/types";
+import {
+  ConversationInitStatus,
+  ConversationRefreshStatus,
+  resolveSidebarDisplayMode,
+} from "@/lib/conversationCache";
 import { RagvionLogo } from "../shared/RagvionLogo";
 import { UserAvatar } from "../shared/UserAvatar";
 import { ConfirmDialog } from "../shared/ConfirmDialog";
@@ -35,6 +40,10 @@ interface SidebarProps {
   authError: string | null;
   onRetryAuth: () => void;
   conversationsLoading: boolean;
+  conversationInitStatus?: ConversationInitStatus;
+  conversationRefreshStatus?: ConversationRefreshStatus;
+  conversationInitError?: string | null;
+  onRetryConversations?: () => void;
   collapsed: boolean;
   onToggleCollapse: () => void;
   mobileOpen: boolean;
@@ -65,6 +74,8 @@ function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps): boole
     previous.authStatus !== next.authStatus ||
     previous.authError !== next.authError ||
     previous.conversationsLoading !== next.conversationsLoading ||
+    previous.conversationInitStatus !== next.conversationInitStatus ||
+    previous.conversationInitError !== next.conversationInitError ||
     previous.collapsed !== next.collapsed ||
     previous.mobileOpen !== next.mobileOpen ||
     previous.activeTab !== next.activeTab ||
@@ -78,8 +89,9 @@ function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps): boole
     previous.sessions.length !== next.sessions.length
   ) return false;
 
+  if (previous.sessions === next.sessions) return true;
+
   for (let i = 0; i < previous.sessions.length; i += 1) {
-    if (previous.sessions === next.sessions) return true;
     const left = previous.sessions[i];
     const right = next.sessions[i];
     if (
@@ -102,6 +114,9 @@ export const Sidebar = React.memo(function Sidebar({
   authError,
   onRetryAuth,
   conversationsLoading,
+  conversationInitStatus,
+  conversationInitError,
+  onRetryConversations,
   collapsed,
   onToggleCollapse,
   mobileOpen,
@@ -199,6 +214,14 @@ export const Sidebar = React.memo(function Sidebar({
     .sort(byRecentActivity);
   const sortedSessions = showingArchived ? archivedSessions : recentSessions;
   const collapsedPinnedSession = pinnedSessions[0];
+  const resolvedConversationInitStatus: ConversationInitStatus =
+    conversationInitStatus ??
+    (sessions.length > 0 ? "ready" : conversationsLoading ? "initializing" : "idle");
+  const sidebarListMode = resolveSidebarDisplayMode({
+    authStatus,
+    conversationInitStatus: resolvedConversationInitStatus,
+    sessionCount: sortedSessions.length,
+  });
 
   const displayName = authStatus === "loading" || authStatus === "error" ? "" : !isGuest && userName?.trim() ? userName.trim() : "Guest";
   const initialLetter = displayName.slice(0, 1).toUpperCase() || "R";
@@ -633,9 +656,24 @@ export const Sidebar = React.memo(function Sidebar({
           </div>
 
           <div className="flex-1 min-h-0 overflow-y-auto px-3 pb-3 space-y-0.5 overscroll-contain">
-            {conversationsLoading && sortedSessions.length === 0 ? (
+            {sidebarListMode === "skeleton" ? (
               <div className="space-y-2.5 px-2.5 py-2" aria-label="Loading conversations">
                 {["w-4/5", "w-3/5", "w-2/3"].map((width) => <div key={width} className={`h-3 ${width} rounded ragvion-skeleton`} />)}
+              </div>
+            ) : sidebarListMode === "error" ? (
+              <div className="px-2.5 py-2 space-y-1.5">
+                <p className="text-[12px] text-muted m-0 leading-relaxed">
+                  {conversationInitError || "Couldn’t load conversations."}
+                </p>
+                {onRetryConversations && (
+                  <button
+                    type="button"
+                    onClick={onRetryConversations}
+                    className="text-xs font-medium text-ink underline underline-offset-2 cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                )}
               </div>
             ) : sortedSessions.length === 0 ? (
               <p className="px-2.5 py-2 text-[12.5px] text-muted/80 leading-relaxed m-0">

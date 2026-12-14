@@ -7,8 +7,15 @@ import { Loader2, AlertCircle, Upload, Trash2, FileText, Menu, Plus, ArrowLeft }
 import { createSmoothTextStreamer, SmoothTextStreamer } from "@/lib/smoothStream";
 import {
   conversationCache,
+  ConversationInitStatus,
+  ConversationRefreshStatus,
   INITIAL_MESSAGE_PAGE_SIZE,
   OLDER_MESSAGE_PAGE_SIZE,
+  areSessionListsEqual,
+  mapConversationRow,
+  mergeConversationMetadataList,
+  readBootstrapSnapshot,
+  writeBootstrapSnapshot,
 } from "@/lib/conversationCache";
 import { recordPerfMetric } from "@/lib/perfTelemetry";
 import { reconcileEvaluationSnapshot, normalizeLifecycleStatus } from "@/lib/evaluationSync";
@@ -105,6 +112,7 @@ import {
   guestDeleteDocument,
   guestStreamChatCompletion,
   guestUploadDocumentWithProgress,
+  hasClientSessionHint,
   importGoogleDriveFile,
   listConversations,
   listDocuments,
@@ -119,6 +127,7 @@ import {
   runGuestEvaluationBenchmark,
   saveUserPreferences,
   sendChatCompletion,
+  setAuthSessionHint,
   streamChatCompletion,
   updateConversationState,
   updateEvalDataset,
@@ -141,55 +150,6 @@ import { SettingsView } from "@/components/SettingsView";
 import { GuestSignInGate } from "@/components/GuestSignInGate";
 
 const EMPTY_THREAD: ChatThreadItem[] = [];
-const BOOTSTRAP_SNAPSHOT_KEY = "ragvion:bootstrap-snapshot:v1";
-
-interface BootstrapSnapshot {
-  userId: string;
-  workspaceId: string;
-  workspaces: WorkspaceItem[];
-  sessions: ChatSession[];
-  cachedAt: number;
-}
-
-function readBootstrapSnapshot(): BootstrapSnapshot | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = window.localStorage.getItem(BOOTSTRAP_SNAPSHOT_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as BootstrapSnapshot;
-    if (!parsed?.userId || !Array.isArray(parsed.sessions)) return null;
-    if (Date.now() - Number(parsed.cachedAt || 0) > 12 * 60 * 60 * 1000) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-function writeBootstrapSnapshot(snapshot: BootstrapSnapshot | null): void {
-  if (typeof window === "undefined") return;
-  try {
-    if (!snapshot) {
-      window.localStorage.removeItem(BOOTSTRAP_SNAPSHOT_KEY);
-      return;
-    }
-    const compactSessions = snapshot.sessions.slice(0, 50).map((s) => ({
-      ...s,
-      messages: EMPTY_THREAD,
-    }));
-    window.localStorage.setItem(
-      BOOTSTRAP_SNAPSHOT_KEY,
-      JSON.stringify({ ...snapshot, sessions: compactSessions, cachedAt: Date.now() })
-    );
-  } catch {}
-}
-
-function hasClientAuthHint(): boolean {
-  if (typeof window === "undefined") return false;
-  try {
-    if (window.localStorage.getItem("ragvion_access_token")) return true;
-  } catch {}
-  return typeof document !== "undefined" && document.cookie.includes("ragvion_access_token=");
-}
 
 function extractConversationIdFromPath(path: string | null): string | null {
   if (!path) return null;
@@ -321,14 +281,24 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
   const isAuthenticatedRef = useRef(false);
   isAuthenticatedRef.current = isAuthenticated;
 
-  // Workspaces & Documents
+  // Workspaces & Documents (Document loading kept strictly separate from conversations)
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>([]);
+  const workspacesRef = useRef<WorkspaceItem[]>([]);
+  workspacesRef.current = workspaces;
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>("");
   const activeWorkspaceIdRef = useRef("");
   const [documents, setDocuments] = useState<ManagedDocument[]>([]);
+  const documentsRef = useRef<ManagedDocument[]>([]);
+  documentsRef.current = documents;
   const [documentsLoading, setDocumentsLoading] = useState(false);
-  const [conversationsLoading, setConversationsLoading] = useState(false);
-  const workspaceLoadSequenceRef = useRef(0);
+
+  // Conversation-History Initialization & Background Refresh Lifecycle (Decoupled from Auth & Docs)
+  const [conversationInitStatus, setConversationInitStatus] = useState<ConversationInitStatus>("idle");
+  const [conversationInitError, setConversationInitError] = useState<string | null>(null);
+  const [conversationRefreshStatus, setConversationRefreshStatus] = useState<ConversationRefreshStatus>("idle");
+  const [, setConversationRefreshError] = useState<string | null>(null);
+  const conversationListSeqRef = useRef(0);
+  const documentsLoadSeqRef = useRef(0);
   const authUserIdRef = useRef("");
   const [driveStatus, setDriveStatus] = useState<GoogleDriveConnectorStatus | null>(null);
   const [driveFiles, setDriveFiles] = useState<GoogleDriveFile[]>([]);
@@ -843,10 +813,46 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     [getPreferencesSaveQueue]
   );
 
+  const commitSessions = useCallback(
+    (
+      updater: ChatSession[] | ((prev: ChatSession[]) => ChatSession[]),
+      options?: { workspaceId?: string; userId?: string; persistSnapshot?: boolean }
+    ) => {
+      setSessions((prev) => {
+        const next = typeof updater === "function" ? updater(prev) : updater;
+        const resolved = areSessionListsEqual(prev, next) ? prev : next;
+        const uid = options?.userId ?? authUserIdRef.current;
+        const wsId = options?.workspaceId ?? activeWorkspaceIdRef.current;
+        if (uid && wsId) {
+          conversationCache.setConversationList(uid, wsId, resolved);
+          if (options?.persistSnapshot !== false) {
+            writeBootstrapSnapshot({
+              userId: uid,
+              workspaceId: wsId,
+              workspaces: workspacesRef.current,
+              sessions: resolved,
+              cachedAt: Date.now(),
+            });
+          }
+        }
+        return resolved;
+      });
+    },
+    []
+  );
+
+  // Refs for auth bootstrap so theme/preference callback updates NEVER re-trigger app bootstrap
+  const setThemeRef = useRef(setTheme);
+  setThemeRef.current = setTheme;
+  const enqueuePreferencesSaveRef = useRef(enqueuePreferencesSave);
+  enqueuePreferencesSaveRef.current = enqueuePreferencesSave;
+
   const clearExpiredAccountState = useCallback(() => {
-    workspaceLoadSequenceRef.current += 1;
+    conversationListSeqRef.current += 1;
+    documentsLoadSeqRef.current += 1;
     getPreferencesSaveQueue().reset();
     conversationCache.clearAll();
+    setAuthSessionHint(false);
     writeBootstrapSnapshot(null);
     authUserIdRef.current = "";
     activeWorkspaceIdRef.current = "";
@@ -863,7 +869,10 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     messagesByIdRef.current = {};
     setHasOlderById({});
     loadedConversationIdsRef.current.clear();
-    setConversationsLoading(false);
+    setConversationInitStatus("idle");
+    setConversationInitError(null);
+    setConversationRefreshStatus("idle");
+    setConversationRefreshError(null);
     setActiveSessionId("");
     evaluationWatcher.stopLocalWatch(true);
     setRuns([]);
@@ -875,95 +884,218 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     setBenchmarkLoading(false);
   }, [getPreferencesSaveQueue]);
 
-  const loadWorkspaceData = useCallback(
+  // Independent Lifecycle 2A: Documents synchronization (never resets conversation init or auth)
+  const syncWorkspaceDocuments = useCallback(
     async (
       wsId: string,
       userId: string = authUserIdRef.current,
-      options?: { preserveActiveSelection?: boolean; keepExistingUntilLoaded?: boolean }
+      options?: { keepExistingUntilLoaded?: boolean }
     ) => {
-      const requestId = ++workspaceLoadSequenceRef.current;
-      const isCurrent = () =>
-        requestId === workspaceLoadSequenceRef.current &&
+      if (!wsId || !userId) return;
+      const docReqId = ++documentsLoadSeqRef.current;
+      const isCurrentDocReq = () =>
+        docReqId === documentsLoadSeqRef.current &&
         userId === authUserIdRef.current &&
         wsId === activeWorkspaceIdRef.current;
-      if (!wsId || !userId) return;
+
       if (!options?.keepExistingUntilLoaded) {
         setDocuments([]);
-        setSessions([]);
         setDocumentsLoading(true);
-        setConversationsLoading(true);
       }
-      setSearchSessions(null);
-      if (!options?.preserveActiveSelection) {
-        loadedConversationIdsRef.current.clear();
-        setActiveSessionId("");
+
+      try {
+        const docs = await listDocuments(wsId);
+        if (isCurrentDocReq()) {
+          setDocuments(restoreDocumentSelection(docs, userId, wsId));
+        }
+      } catch (error) {
+        if (!isCurrentDocReq()) return;
+        if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
+        else setGlobalError(error instanceof Error ? error.message : "Couldn’t load workspace documents.");
+      } finally {
+        if (isCurrentDocReq()) setDocumentsLoading(false);
       }
-      const mapRows = (rows: any[], archived: boolean): ChatSession[] =>
-        rows.map((c) => ({
-          id: c.id,
-          workspaceId: c.workspace_id,
-          title: c.title,
-          messages: EMPTY_THREAD,
-          updatedAt: c.updated_at,
-          messageCount: c.message_count,
-          isPinned: Boolean(c.is_pinned),
-          isUnread: Boolean(c.is_unread),
-          isArchived: archived || Boolean(c.is_archived),
-          pinnedAt: c.pinned_at || null,
-        }));
-      const docsRequest = listDocuments(wsId)
-        .then((docs) => {
-          if (isCurrent()) setDocuments(restoreDocumentSelection(docs, userId, wsId));
-        })
-        .catch((error) => {
-          if (!isCurrent()) return;
-          if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
-          else setGlobalError(error instanceof Error ? error.message : "Couldn’t load workspace documents.");
-        })
-        .finally(() => {
-          if (isCurrent()) setDocumentsLoading(false);
-        });
-      const recentRequest = listConversations(wsId)
-        .then((rows) => {
-          if (isCurrent()) {
-            setSessions((current) => {
-              const next = [...current.filter((s) => s.isArchived), ...mapRows(rows, false)];
-              writeBootstrapSnapshot({
-                userId,
-                workspaceId: wsId,
-                workspaces: [],
-                sessions: next,
-                cachedAt: Date.now(),
-              });
-              return next;
-            });
-          }
-        })
-        .catch((error) => {
-          if (!isCurrent()) return;
-          if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
-          else setGlobalError(error instanceof Error ? error.message : "Couldn’t load recent conversations.");
-        })
-        .finally(() => {
-          if (isCurrent()) setConversationsLoading(false);
-        });
-      const archivedRequest = listConversations(wsId, undefined, true)
-        .then((rows) => {
-          if (isCurrent()) setSessions((current) => [...current.filter((s) => !s.isArchived), ...mapRows(rows, true)]);
-        })
-        .catch((error) => {
-          if (!isCurrent()) return;
-          if (error instanceof ApiError && error.status === 401) clearExpiredAccountState();
-          else setGlobalError(error instanceof Error ? error.message : "Couldn’t load archived conversations.");
-        });
-      await Promise.all([docsRequest, recentRequest, archivedRequest]);
-      void listEvalRuns(wsId)
-        .then((wsRuns) => {
-          if (isCurrent()) setRuns(wsRuns);
-        })
-        .catch(() => {});
     },
     [clearExpiredAccountState]
+  );
+
+  // Independent Lifecycle 2B & 3: Conversation Initialization vs Background Refresh
+  const syncWorkspaceConversations = useCallback(
+    async (
+      wsId: string,
+      userId: string = authUserIdRef.current,
+      options: { mode: "init" | "background" }
+    ) => {
+      if (!wsId || !userId) return;
+      const listReqId = ++conversationListSeqRef.current;
+      const isCurrentListReq = () =>
+        listReqId === conversationListSeqRef.current &&
+        userId === authUserIdRef.current &&
+        wsId === activeWorkspaceIdRef.current;
+
+      const hasVisibleWorkspaceSessions =
+        sessionsRef.current.length > 0 &&
+        sessionsRef.current.every((s) => !s.workspaceId || s.workspaceId === wsId);
+      const effectiveMode =
+        options.mode === "init" && !hasVisibleWorkspaceSessions ? "init" : "background";
+
+      if (effectiveMode === "init") {
+        setConversationInitStatus("initializing");
+        setConversationInitError(null);
+      } else {
+        setConversationRefreshStatus("refreshing");
+        setConversationRefreshError(null);
+      }
+
+      const recentPromise = conversationCache
+        .loadConversationPartition({ userId, workspaceId: wsId, archived: false })
+        .then((recentRows) => {
+          if (!isCurrentListReq()) return;
+          setSessions((prev) => {
+            const base = prev.every((s) => !s.workspaceId || s.workspaceId === wsId) ? prev : [];
+            const next = mergeConversationMetadataList(base, recentRows, "recent");
+            const resolved = areSessionListsEqual(prev, next) ? prev : next;
+            conversationCache.setConversationList(userId, wsId, resolved, {
+              recentLoaded: true,
+              updateTimestamp: true,
+            });
+            writeBootstrapSnapshot({
+              userId,
+              workspaceId: wsId,
+              workspaces: workspacesRef.current,
+              sessions: resolved,
+              cachedAt: Date.now(),
+            });
+            return resolved;
+          });
+          setConversationInitStatus("ready");
+          setConversationInitError(null);
+          setConversationRefreshStatus("idle");
+          setConversationRefreshError(null);
+        })
+        .catch((error) => {
+          if (!isCurrentListReq()) return;
+          if (error instanceof ApiError && error.status === 401) {
+            clearExpiredAccountState();
+            return;
+          }
+          const msg = error instanceof Error ? error.message : "Couldn’t load recent conversations.";
+          if (effectiveMode === "init" && sessionsRef.current.length === 0) {
+            setConversationInitStatus("error");
+            setConversationInitError(msg);
+          } else {
+            // Preserve populated sidebar conversations on background refresh errors
+            setConversationInitStatus("ready");
+            setConversationRefreshStatus("error");
+            setConversationRefreshError(msg);
+          }
+        });
+
+      const archivedPromise = conversationCache
+        .loadConversationPartition({ userId, workspaceId: wsId, archived: true })
+        .then((archivedRows) => {
+          if (!isCurrentListReq()) return;
+          setSessions((prev) => {
+            const base = prev.every((s) => !s.workspaceId || s.workspaceId === wsId) ? prev : [];
+            const next = mergeConversationMetadataList(base, archivedRows, "archived");
+            const resolved = areSessionListsEqual(prev, next) ? prev : next;
+            conversationCache.setConversationList(userId, wsId, resolved, {
+              archivedLoaded: true,
+            });
+            writeBootstrapSnapshot({
+              userId,
+              workspaceId: wsId,
+              workspaces: workspacesRef.current,
+              sessions: resolved,
+              cachedAt: Date.now(),
+            });
+            return resolved;
+          });
+        })
+        .catch((error) => {
+          if (!isCurrentListReq()) return;
+          if (error instanceof ApiError && error.status === 401) {
+            clearExpiredAccountState();
+          }
+        });
+
+      await Promise.all([recentPromise, archivedPromise]);
+    },
+    [clearExpiredAccountState]
+  );
+
+  // Lifecycle Helper: Apply authenticated profile & preferences cleanly
+  const applyResolvedProfile = useCallback(
+    (profile: UserAccountState) => {
+      const {
+        account: reconciledProfile,
+        activeThemeOverride,
+        shouldSyncBackendTheme,
+      } = reconcileAccountTheme(profile);
+      setAccount(reconciledProfile);
+      accountRef.current = reconciledProfile;
+      authUserIdRef.current = reconciledProfile.user_id;
+      setAuthSessionHint(reconciledProfile.signed_in === true);
+      setAuthStatus(reconciledProfile.signed_in ? "authenticated" : "unauthenticated");
+      setAuthError(null);
+      if (activeThemeOverride && readStoredManualTheme() !== activeThemeOverride) {
+        setThemeRef.current(activeThemeOverride);
+      }
+      if (shouldSyncBackendTheme) {
+        void enqueuePreferencesSaveRef
+          .current(
+            {
+              ...reconciledProfile.preferences,
+              theme: shouldSyncBackendTheme,
+            },
+            { allowThemeUpdate: true, authenticatedOverride: true }
+          )
+          .catch(() => {});
+      }
+      setStrategy(reconciledProfile.preferences.default_retrieval_strategy);
+      setQueryMode(reconciledProfile.preferences.default_query_mode);
+      const resolvedProfileMode = resolveBootstrappedKnowledgeMode({
+        profileMode: reconciledProfile.preferences.knowledge_mode,
+        storedMode: readStoredKnowledgeMode(),
+        currentMode: knowledgeModeRef.current,
+        hasLocalUserOverride: knowledgeModeChangeSeqRef.current > 0,
+        isSignedIn: reconciledProfile.signed_in,
+      });
+      knowledgeModeRef.current = resolvedProfileMode;
+      setKnowledgeMode(resolvedProfileMode);
+      persistKnowledgeMode(resolvedProfileMode);
+      if (
+        reconciledProfile.signed_in &&
+        reconciledProfile.preferences.knowledge_mode !== resolvedProfileMode
+      ) {
+        const syncedProfileAccount: UserAccountState = {
+          ...reconciledProfile,
+          preferences: {
+            ...reconciledProfile.preferences,
+            knowledge_mode: resolvedProfileMode,
+          },
+        };
+        accountRef.current = syncedProfileAccount;
+        setAccount(syncedProfileAccount);
+        void enqueuePreferencesSaveRef
+          .current(
+            {
+              ...reconciledProfile.preferences,
+              theme: shouldSyncBackendTheme || reconciledProfile.preferences.theme,
+              knowledge_mode: resolvedProfileMode,
+            },
+            {
+              allowThemeUpdate: Boolean(shouldSyncBackendTheme),
+              authenticatedOverride: true,
+            }
+          )
+          .catch(() => {});
+      }
+      setTopK(reconciledProfile.preferences.default_top_k);
+      setDriveFolderId(reconciledProfile.google_drive.folder_id || "root");
+      return reconciledProfile;
+    },
+    []
   );
 
   const setLoadedDocuments = (docs: ManagedDocument[], workspaceId = activeWorkspaceIdRef.current) => {
@@ -980,6 +1112,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     });
   };
 
+  // Independent Lifecycle 1: Authentication Initialization (runs once on mount; never re-triggered by theme/route/tabs)
   useEffect(() => {
     let mounted = true;
 
@@ -1012,96 +1145,45 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
       setActiveTab(requestedTab as ActiveTab);
     }
 
-    async function bootstrap() {
+    async function bootstrapAuth() {
       const bootStarted = typeof performance !== "undefined" ? performance.now() : 0;
-      const snapshot = hasClientAuthHint() ? readBootstrapSnapshot() : null;
+      const snapshot = hasClientSessionHint() ? readBootstrapSnapshot() : null;
       if (snapshot && mounted) {
-        if (snapshot.sessions.length > 0) {
-          setSessions(snapshot.sessions);
+        if (snapshot.workspaces.length > 0) {
+          setWorkspaces(snapshot.workspaces);
+          workspacesRef.current = snapshot.workspaces;
         }
         if (snapshot.workspaceId) {
           activeWorkspaceIdRef.current = snapshot.workspaceId;
           setActiveWorkspaceId(snapshot.workspaceId);
         }
+        if (snapshot.sessions.length > 0) {
+          setSessions(snapshot.sessions);
+          setConversationInitStatus("ready");
+          if (snapshot.workspaceId) {
+            conversationCache.setConversationList(snapshot.userId, snapshot.workspaceId, snapshot.sessions, {
+              recentLoaded: true,
+              fetchedAt: 0,
+            });
+          }
+        }
       }
 
-      void checkBackendHealth().then((healthy) => {
-        if (mounted) setBackendOnline(healthy);
-      }).catch(() => { if (mounted) setBackendOnline(false); });
-
-      const authHintPresent = hasClientAuthHint();
-      const parallelWorkspacesPromise = authHintPresent
-        ? listWorkspaces().catch(() => null)
-        : Promise.resolve(null);
-      const parallelDrivePromise = authHintPresent
-        ? getDriveStatus().catch(() => null)
-        : Promise.resolve(null);
+      void checkBackendHealth()
+        .then((healthy) => {
+          if (mounted) setBackendOnline(healthy);
+        })
+        .catch(() => {
+          if (mounted) setBackendOnline(false);
+        });
 
       try {
         const profile = await fetchBootstrapProfileOnce();
         if (!mounted) return;
-        const {
-          account: reconciledProfile,
-          activeThemeOverride,
-          shouldSyncBackendTheme,
-        } = reconcileAccountTheme(profile);
-        setAccount(reconciledProfile);
-        authUserIdRef.current = reconciledProfile.user_id;
-        setAuthStatus(reconciledProfile.signed_in ? "authenticated" : "unauthenticated");
-        setAuthError(null);
-        if (activeThemeOverride && readStoredManualTheme() !== activeThemeOverride) {
-          setTheme(activeThemeOverride);
-        }
-        if (shouldSyncBackendTheme) {
-          void enqueuePreferencesSave(
-            {
-              ...reconciledProfile.preferences,
-              theme: shouldSyncBackendTheme,
-            },
-            { allowThemeUpdate: true, authenticatedOverride: true }
-          ).catch(() => {});
-        }
-        setStrategy(reconciledProfile.preferences.default_retrieval_strategy);
-        setQueryMode(reconciledProfile.preferences.default_query_mode);
-        const resolvedProfileMode = resolveBootstrappedKnowledgeMode({
-          profileMode: reconciledProfile.preferences.knowledge_mode,
-          storedMode: readStoredKnowledgeMode(),
-          currentMode: knowledgeModeRef.current,
-          hasLocalUserOverride: knowledgeModeChangeSeqRef.current > 0,
-          isSignedIn: reconciledProfile.signed_in,
-        });
-        knowledgeModeRef.current = resolvedProfileMode;
-        setKnowledgeMode(resolvedProfileMode);
-        persistKnowledgeMode(resolvedProfileMode);
-        if (
-          reconciledProfile.signed_in &&
-          reconciledProfile.preferences.knowledge_mode !== resolvedProfileMode
-        ) {
-          const syncedProfileAccount: UserAccountState = {
-            ...reconciledProfile,
-            preferences: {
-              ...reconciledProfile.preferences,
-              knowledge_mode: resolvedProfileMode,
-            },
-          };
-          accountRef.current = syncedProfileAccount;
-          setAccount(syncedProfileAccount);
-          void enqueuePreferencesSave(
-            {
-              ...reconciledProfile.preferences,
-              theme: shouldSyncBackendTheme || reconciledProfile.preferences.theme,
-              knowledge_mode: resolvedProfileMode,
-            },
-            {
-              allowThemeUpdate: Boolean(shouldSyncBackendTheme),
-              authenticatedOverride: true,
-            }
-          ).catch(() => {});
-        }
-        setTopK(reconciledProfile.preferences.default_top_k);
-        setDriveFolderId(reconciledProfile.google_drive.folder_id || "root");
 
+        applyResolvedProfile(profile);
         setBootstrapping(false);
+
         if (typeof performance !== "undefined") {
           recordPerfMetric("app_init", performance.now() - bootStarted, {
             signed_in: profile.signed_in,
@@ -1110,131 +1192,203 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
         }
 
         if (profile.signed_in) {
-          const sameSnapshotUser = snapshot?.userId === profile.user_id;
-          if (!sameSnapshotUser) {
+          if (snapshot && snapshot.userId !== profile.user_id) {
+            conversationCache.clearUser(snapshot.userId);
+            writeBootstrapSnapshot(null);
             setSessions([]);
-            setDocumentsLoading(true);
-            setConversationsLoading(true);
+            setWorkspaces([]);
+            workspacesRef.current = [];
+            activeWorkspaceIdRef.current = "";
+            setActiveWorkspaceId("");
+            setConversationInitStatus("idle");
           }
-          void parallelDrivePromise.then((dStatus) => {
-            if (!mounted || authUserIdRef.current !== profile.user_id || !dStatus) return;
-            setDriveStatus(dStatus);
-            setDriveFolderId(dStatus.default_folder_id || "root");
-          });
-          const wsList = (await parallelWorkspacesPromise) || (await listWorkspaces());
+
+          void getDriveStatus()
+            .then((dStatus) => {
+              if (!mounted || authUserIdRef.current !== profile.user_id || !dStatus) return;
+              setDriveStatus(dStatus);
+              setDriveFolderId(dStatus.default_folder_id || "root");
+            })
+            .catch(() => {});
+
+          const wsList = await listWorkspaces();
           if (!mounted || authUserIdRef.current !== profile.user_id) return;
           setWorkspaces(wsList);
-          const firstWs = wsList[0]?.id || "";
-          activeWorkspaceIdRef.current = firstWs;
-          setActiveWorkspaceId(firstWs);
-          if (firstWs) {
-            await loadWorkspaceData(firstWs, profile.user_id, {
-              preserveActiveSelection: true,
-              keepExistingUntilLoaded: Boolean(
-                sameSnapshotUser && snapshot?.workspaceId === firstWs && snapshot.sessions.length > 0
-              ),
-            });
-            if (typeof performance !== "undefined") {
-              recordPerfMetric("sidebar_ready", performance.now() - bootStarted, {
-                warm_snapshot: Boolean(sameSnapshotUser),
-              });
-            }
-          } else {
-            setDocumentsLoading(false);
-            setConversationsLoading(false);
-          }
-        } else if (snapshot) {
+          workspacesRef.current = wsList;
+
+          const warmWsStillValid =
+            activeWorkspaceIdRef.current &&
+            wsList.some((w) => w.id === activeWorkspaceIdRef.current);
+          const resolvedWs = warmWsStillValid
+            ? activeWorkspaceIdRef.current
+            : (wsList[0]?.id || "");
+          activeWorkspaceIdRef.current = resolvedWs;
+          setActiveWorkspaceId(resolvedWs);
+        } else {
           writeBootstrapSnapshot(null);
+          setWorkspaces([]);
+          workspacesRef.current = [];
+          activeWorkspaceIdRef.current = "";
+          setActiveWorkspaceId("");
           setSessions([]);
+          setConversationInitStatus("idle");
+          setConversationInitError(null);
         }
       } catch (error) {
-        if (mounted) {
+        if (!mounted) return;
+        const isUnauthorized = error instanceof ApiError && error.status === 401;
+        if (isUnauthorized) {
+          setAuthSessionHint(false);
           writeBootstrapSnapshot(null);
+          conversationCache.clearAll();
           setSessions([]);
-          setAccount(null);
+          setWorkspaces([]);
+          workspacesRef.current = [];
+          activeWorkspaceIdRef.current = "";
+          setActiveWorkspaceId("");
           authUserIdRef.current = "";
-          setAuthStatus(error instanceof ApiError && error.status === 401 ? "unauthenticated" : "error");
-          setAuthError(error instanceof ApiError && error.status === 401 ? null : error instanceof Error ? error.message : "Couldn’t restore your session.");
-          setBootstrapping(false);
+          setAccount(null);
+          setAuthStatus("unauthenticated");
+          setAuthError(null);
+          setConversationInitStatus("idle");
+        } else {
+          authUserIdRef.current = "";
+          setAccount(null);
+          setAuthStatus("error");
+          setAuthError(error instanceof Error ? error.message : "Couldn’t restore your session.");
         }
+        setBootstrapping(false);
       }
     }
 
-    bootstrap();
+    bootstrapAuth();
     return () => {
       mounted = false;
     };
-  }, [enqueuePreferencesSave, loadWorkspaceData, setTheme]);
+  }, [applyResolvedProfile]);
+
+  // Independent Lifecycle 2: Workspace Conversations & Documents Init / Cache Restore
+  useEffect(() => {
+    if (authStatus !== "authenticated") return;
+    const userId = account?.user_id || authUserIdRef.current;
+    const wsId = activeWorkspaceId;
+    if (!userId || !wsId) return;
+
+    const cachedList = conversationCache.getConversationList(userId, wsId);
+    if (cachedList && cachedList.sessions.length > 0) {
+      commitSessions(cachedList.sessions, { workspaceId: wsId, userId, persistSnapshot: false });
+      setConversationInitStatus("ready");
+      setConversationInitError(null);
+      if (!conversationCache.isListFresh(cachedList)) {
+        void syncWorkspaceConversations(wsId, userId, { mode: "background" });
+      }
+    } else if (
+      sessionsRef.current.length > 0 &&
+      sessionsRef.current.every((s) => !s.workspaceId || s.workspaceId === wsId)
+    ) {
+      setConversationInitStatus("ready");
+      setConversationInitError(null);
+      void syncWorkspaceConversations(wsId, userId, { mode: "background" });
+    } else {
+      if (sessionsRef.current.length > 0) {
+        setSessions([]);
+      }
+      void syncWorkspaceConversations(wsId, userId, { mode: "init" });
+    }
+
+    void syncWorkspaceDocuments(wsId, userId, {
+      keepExistingUntilLoaded: documentsRef.current.some((d) => d.workspaceId === wsId),
+    });
+
+    void listEvalRuns(wsId)
+      .then((wsRuns) => {
+        if (userId === authUserIdRef.current && wsId === activeWorkspaceIdRef.current) {
+          setRuns(wsRuns);
+        }
+      })
+      .catch(() => {});
+  }, [
+    authStatus,
+    account?.user_id,
+    activeWorkspaceId,
+    commitSessions,
+    syncWorkspaceConversations,
+    syncWorkspaceDocuments,
+  ]);
+
+  // Independent Lifecycle 3: Stale-only Background Refresh on tab return (delegated to store, zero skeletons)
+  useEffect(() => {
+    if (authStatus !== "authenticated" || !activeWorkspaceId) return;
+    const userId = account?.user_id || authUserIdRef.current;
+    if (!userId) return;
+
+    return conversationCache.subscribeStaleRefresh({
+      userId,
+      workspaceId: activeWorkspaceId,
+      onStale: () => {
+        if (userId === authUserIdRef.current && activeWorkspaceId === activeWorkspaceIdRef.current) {
+          void syncWorkspaceConversations(activeWorkspaceId, userId, { mode: "background" });
+        }
+      },
+    });
+  }, [authStatus, account?.user_id, activeWorkspaceId, syncWorkspaceConversations]);
 
   const retryAuthInitialization = async () => {
-    workspaceLoadSequenceRef.current += 1;
+    conversationListSeqRef.current += 1;
+    documentsLoadSeqRef.current += 1;
     getPreferencesSaveQueue().reset();
-    conversationCache.clearAll();
-    writeBootstrapSnapshot(null);
     authUserIdRef.current = "";
     activeWorkspaceIdRef.current = "";
     setAccount(null);
-    setWorkspaces([]);
-    setActiveWorkspaceId("");
-    setDocuments([]);
-    setSessions([]);
-    setSearchSessions(null);
-    setMessagesById({});
-    messagesByIdRef.current = {};
-    setHasOlderById({});
-    loadedConversationIdsRef.current.clear();
-    setActiveSessionId(routeConversationIdRef.current || "");
     setAuthStatus("loading");
     setAuthError(null);
     setBootstrapping(true);
     try {
       const profile = await fetchAccountProfile();
-      const {
-        account: reconciledProfile,
-        activeThemeOverride,
-        shouldSyncBackendTheme,
-      } = reconcileAccountTheme(profile);
-      authUserIdRef.current = reconciledProfile.user_id;
-      setAccount(reconciledProfile);
-      setAuthStatus(reconciledProfile.signed_in ? "authenticated" : "unauthenticated");
-      if (activeThemeOverride && readStoredManualTheme() !== activeThemeOverride) {
-        setTheme(activeThemeOverride);
-      }
-      if (shouldSyncBackendTheme) {
-        void enqueuePreferencesSave(
-          {
-            ...reconciledProfile.preferences,
-            theme: shouldSyncBackendTheme,
-          },
-          { allowThemeUpdate: true, authenticatedOverride: true }
-        ).catch(() => {});
-      }
+      applyResolvedProfile(profile);
       setBootstrapping(false);
-      if (!profile.signed_in) return;
-      setDocumentsLoading(true);
-      setConversationsLoading(true);
-      void getDriveStatus().then((status) => {
-        if (authUserIdRef.current === profile.user_id && status) setDriveStatus(status);
-      }).catch(() => {});
+      if (!profile.signed_in) {
+        conversationCache.clearAll();
+        writeBootstrapSnapshot(null);
+        setWorkspaces([]);
+        workspacesRef.current = [];
+        setActiveWorkspaceId("");
+        setDocuments([]);
+        setSessions([]);
+        setConversationInitStatus("idle");
+        return;
+      }
+      void getDriveStatus()
+        .then((status) => {
+          if (authUserIdRef.current === profile.user_id && status) setDriveStatus(status);
+        })
+        .catch(() => {});
       const wsList = await listWorkspaces();
       if (authUserIdRef.current !== profile.user_id) return;
       setWorkspaces(wsList);
+      workspacesRef.current = wsList;
       const firstWs = wsList[0]?.id || "";
       activeWorkspaceIdRef.current = firstWs;
       setActiveWorkspaceId(firstWs);
-      if (firstWs) void loadWorkspaceData(firstWs, profile.user_id, { preserveActiveSelection: true });
-      else {
-        setDocumentsLoading(false);
-        setConversationsLoading(false);
-      }
     } catch (error) {
       setAccount(null);
       authUserIdRef.current = "";
       activeWorkspaceIdRef.current = "";
-      setAuthStatus(error instanceof ApiError && error.status === 401 ? "unauthenticated" : "error");
-      setAuthError(error instanceof ApiError && error.status === 401 ? null : error instanceof Error ? error.message : "Couldn’t restore your session.");
-      setDocumentsLoading(false);
-      setConversationsLoading(false);
+      const isUnauthorized = error instanceof ApiError && error.status === 401;
+      if (isUnauthorized) {
+        setAuthSessionHint(false);
+        writeBootstrapSnapshot(null);
+        conversationCache.clearAll();
+        setSessions([]);
+      }
+      setAuthStatus(isUnauthorized ? "unauthenticated" : "error");
+      setAuthError(
+        isUnauthorized
+          ? null
+          : error instanceof Error
+            ? error.message
+            : "Couldn’t restore your session."
+      );
       setBootstrapping(false);
     }
   };
@@ -1534,7 +1688,10 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
   };
 
   const handleSelectWorkspace = async (wsId: string) => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated || wsId === activeWorkspaceIdRef.current) return;
+    loadedConversationIdsRef.current.clear();
+    setActiveSessionId("");
+    setSearchSessions(null);
     activeWorkspaceIdRef.current = wsId;
     setActiveWorkspaceId(wsId);
     evaluationWatcher.stopLocalWatch(true);
@@ -1548,7 +1705,6 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     if (routeConversationIdRef.current) {
       navigateConversationRoute(null, { replace: true });
     }
-    await loadWorkspaceData(wsId, account?.user_id, { preserveActiveSelection: false });
   };
 
   const handleCreateWorkspace = async (name: string) => {
@@ -2013,11 +2169,11 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
         setConversationLoadingId(null);
       }
       if (meta?.isUnread) {
-        setSessions((prev) => prev.map((session) => session.id === convId ? { ...session, isUnread: false } : session));
+        commitSessions((prev) => prev.map((session) => session.id === convId ? { ...session, isUnread: false } : session));
         void updateConversationState(convId, { is_unread: false }).catch(() => {});
       }
     },
-    [isGuest, navigateConversationRoute]
+    [isGuest, navigateConversationRoute, commitSessions]
   );
 
   // New Chat cleanly returns Ask to the original hero landing state
@@ -2185,7 +2341,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
             isArchived: Boolean(details.is_archived),
             pinnedAt: details.pinned_at || null,
           };
-          setSessions((prev) => [hydratedMeta, ...prev.filter((session) => session.id !== targetConvId)]);
+          commitSessions((prev) => [hydratedMeta, ...prev.filter((session) => session.id !== targetConvId)]);
         }
 
         messagesByIdRef.current = { ...messagesByIdRef.current, [targetConvId]: entry.messages };
@@ -2223,7 +2379,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     return () => {
       if (routeRequest === conversationRouteLoadRef.current) conversationRouteLoadRef.current += 1;
     };
-  }, [routeConversationId, bootstrapping, authStatus, isAuthenticated, router, navigateConversationRoute]);
+  }, [routeConversationId, bootstrapping, authStatus, isAuthenticated, router, navigateConversationRoute, commitSessions]);
 
   const handleAskAboutSelection = (text: string) => {
     setSelectedContext(text);
@@ -2291,16 +2447,17 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
       if (needsNewConversation) {
         const pendingId = `${isGuest ? "temp" : "pending"}-${Date.now()}`;
         targetConvId = pendingId;
-        setSessions((prev) => [
+        commitSessions((prev) => [
           {
             id: pendingId,
+            workspaceId: activeWorkspaceIdRef.current || undefined,
             title: promptText.slice(0, 56),
             messages: EMPTY_THREAD,
             updatedAt: messageCreatedAt,
             messageCount: 2,
           },
           ...prev,
-        ]);
+        ], { persistSnapshot: false });
         updateThreadMessages(pendingId, () => [userMsg, assistantPlaceholder], {
           hasMoreOlder: false,
           knownMessageCount: 2,
@@ -2319,7 +2476,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
               ]
             : [...current, userMsg, assistantPlaceholder]
         );
-        setSessions((prev) =>
+        commitSessions((prev) =>
           prev.map((s) =>
             s.id === targetConvId
               ? {
@@ -2368,7 +2525,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
         setMessagesById(nextMap);
         setHasOlderById((prev) => ({ ...prev, [created.id]: false }));
         loadedConversationIdsRef.current.add(created.id);
-        setSessions((prev) => prev.map((s) => s.id === pendingId
+        commitSessions((prev) => prev.map((s) => s.id === pendingId
           ? { ...s, id: created.id, workspaceId: created.workspace_id, title: created.title, updatedAt: created.updated_at, messageCount: 2 }
           : s));
         setActiveSessionId(created.id);
@@ -2762,16 +2919,16 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
         ? previous.pinnedAt
         : state.is_pinned ? new Date().toISOString() : null,
     };
-    setSessions((items) => items.map((item) => item.id === id ? { ...item, ...next } : item));
+    commitSessions((items) => items.map((item) => item.id === id ? { ...item, ...next } : item));
     try {
       const updated = await updateConversationState(id, state);
       if (state.is_pinned !== undefined) {
-        setSessions((items) => items.map((item) =>
+        commitSessions((items) => items.map((item) =>
           item.id === id ? { ...item, pinnedAt: updated.pinned_at || null } : item
         ));
       }
     } catch (error) {
-      setSessions((items) => items.map((item) => item.id === id ? { ...item, ...previous } : item));
+      commitSessions((items) => items.map((item) => item.id === id ? { ...item, ...previous } : item));
       throw error;
     }
   };
@@ -2948,35 +3105,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
   const handleSignOut = async () => {
     if (!isAuthenticated) return;
     await authLogout();
-    workspaceLoadSequenceRef.current += 1;
-    getPreferencesSaveQueue().reset();
-    authUserIdRef.current = "";
-    activeWorkspaceIdRef.current = "";
-    conversationCache.clearAll();
-    writeBootstrapSnapshot(null);
-    setAccount(null);
-    setAuthStatus("unauthenticated");
-    setAuthError(null);
-    setWorkspaces([]);
-    setActiveWorkspaceId("");
-    setDocuments([]);
-    setDocumentsLoading(false);
-    setSessions([]);
-    setSearchSessions(null);
-    setMessagesById({});
-    messagesByIdRef.current = {};
-    setHasOlderById({});
-    loadedConversationIdsRef.current.clear();
-    setConversationsLoading(false);
-    setActiveSessionId("");
-    evaluationWatcher.stopLocalWatch(true);
-    setRuns([]);
-    setBenchmarkProgress(null);
-    setBenchmarkReport(null);
-    setActiveEvaluationRunId(null);
-    setPausingBenchmark(false);
-    setCancellingBenchmark(false);
-    setBenchmarkLoading(false);
+    clearExpiredAccountState();
     if (routeConversationIdRef.current) navigateConversationRoute(null, { replace: true });
     setActiveTab("ask");
   };
@@ -2984,30 +3113,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
   const handleDeleteAccount = async () => {
     if (!isAuthenticated) return;
     await deleteUserAccount();
-    workspaceLoadSequenceRef.current += 1;
-    getPreferencesSaveQueue().reset();
-    conversationCache.clearAll();
-    writeBootstrapSnapshot(null);
-    authUserIdRef.current = "";
-    activeWorkspaceIdRef.current = "";
-    setAccount(null);
-    setAuthStatus("unauthenticated");
-    setAuthError(null);
-    setWorkspaces([]);
-    setDocuments([]);
-    setDocumentsLoading(false);
-    setSessions([]);
-    setSearchSessions(null);
-    setMessagesById({});
-    messagesByIdRef.current = {};
-    setHasOlderById({});
-    loadedConversationIdsRef.current.clear();
-    setConversationsLoading(false);
-    evaluationWatcher.stopLocalWatch(true);
-    setRuns([]);
-    setBenchmarkProgress(null);
-    setBenchmarkReport(null);
-    setActiveEvaluationRunId(null);
+    clearExpiredAccountState();
     router.replace("/auth?mode=login");
   };
 
@@ -3018,7 +3124,19 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
         authStatus={authStatus}
         authError={authError}
         onRetryAuth={retryAuthInitialization}
-        conversationsLoading={conversationsLoading}
+        conversationsLoading={conversationInitStatus === "initializing" && sessions.length === 0}
+        conversationInitStatus={conversationInitStatus}
+        conversationRefreshStatus={conversationRefreshStatus}
+        conversationInitError={conversationInitError}
+        onRetryConversations={() => {
+          const uid = authUserIdRef.current;
+          const wsId = activeWorkspaceIdRef.current;
+          if (uid && wsId) {
+            void syncWorkspaceConversations(wsId, uid, {
+              mode: sessions.length > 0 ? "background" : "init",
+            });
+          }
+        }}
         collapsed={sidebarCollapsed}
         onToggleCollapse={handleToggleSidebarCollapse}
         mobileOpen={mobileDrawerOpen}
@@ -3035,7 +3153,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
         onPrefetchSession={handlePrefetchSession}
         onRenameSession={async (id, title) => {
           await renameConversation(id, title);
-          setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title } : s)));
+          commitSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title } : s)));
         }}
         onUpdateSessionState={handleUpdateConversationState}
         onDeleteSession={async (id) => {
@@ -3045,7 +3163,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
           delete nextMessages[id];
           messagesByIdRef.current = nextMessages;
           setMessagesById(nextMessages);
-          setSessions((prev) => prev.filter((s) => s.id !== id));
+          commitSessions((prev) => prev.filter((s) => s.id !== id));
           loadedConversationIdsRef.current.delete(id);
           if (activeSessionId === id) {
             setActiveSessionId("");

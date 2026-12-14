@@ -37,8 +37,13 @@ test("evaluates all required mocked browser-local hours via Date.getHours()", ()
     [17, 0, "Good evening. What are we working on?"],
     [20, 59, "Good evening. What are we working on?"],
     [21, 0, "Working late? What are we working on?"],
+    [22, 0, "Working late? What are we working on?"],
     [23, 39, "Working late? What are we working on?"],
+    [0, 0, "Working late? What are we working on?"],
     [0, 17, "Working late? What are we working on?"],
+    [2, 0, "Working late? What are we working on?"],
+    [4, 0, "Working late? What are we working on?"],
+    [4, 59, "Working late? What are we working on?"],
   ];
 
   for (const [hour, minute, expected] of mockedCases) {

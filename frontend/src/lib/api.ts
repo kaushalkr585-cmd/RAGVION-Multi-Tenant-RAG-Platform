@@ -40,6 +40,7 @@ let refreshTokensRequest: Promise<boolean> | null = null;
 
 const ACCESS_KEY = "ragvion_access_token";
 const REFRESH_KEY = "ragvion_refresh_token";
+const SESSION_HINT_KEY = "ragvion_auth_session_hint";
 
 export function getStoredTokens(): { accessToken: string | null; refreshToken: string | null } {
   if (typeof window === "undefined") return { accessToken: null, refreshToken: null };
@@ -49,6 +50,31 @@ export function getStoredTokens(): { accessToken: string | null; refreshToken: s
   };
 }
 
+export function setAuthSessionHint(signedIn: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (signedIn) {
+      window.localStorage.setItem(SESSION_HINT_KEY, "1");
+    } else {
+      window.localStorage.removeItem(SESSION_HINT_KEY);
+    }
+  } catch {
+    // Storage may be restricted in private browsing.
+  }
+}
+
+export function hasClientSessionHint(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    if (window.sessionStorage.getItem(ACCESS_KEY)) return true;
+    if (window.localStorage.getItem(REFRESH_KEY)) return true;
+    if (window.localStorage.getItem(SESSION_HINT_KEY) === "1") return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function setStoredTokens(accessToken?: string | null, refreshToken?: string | null): void {
   if (typeof window === "undefined") return;
   if (accessToken) window.sessionStorage.setItem(ACCESS_KEY, accessToken);
@@ -56,12 +82,17 @@ export function setStoredTokens(accessToken?: string | null, refreshToken?: stri
 
   if (refreshToken) window.localStorage.setItem(REFRESH_KEY, refreshToken);
   else if (refreshToken === null) window.localStorage.removeItem(REFRESH_KEY);
+
+  if (accessToken || refreshToken) {
+    setAuthSessionHint(true);
+  }
 }
 
 export function clearStoredTokens(): void {
   if (typeof window === "undefined") return;
   window.sessionStorage.removeItem(ACCESS_KEY);
   window.localStorage.removeItem(REFRESH_KEY);
+  setAuthSessionHint(false);
 }
 
 function normalizeConnectionError(err: unknown): Error {

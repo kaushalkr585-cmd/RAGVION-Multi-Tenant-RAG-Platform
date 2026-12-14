@@ -75,6 +75,8 @@ def init_db() -> None:
         existing_eval_cols = {c["name"] for c in inspector.get_columns("evaluation_runs")}
         col_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name != "sqlite" else "DATETIME"
         additive_cols = [
+            ("worker_id", "VARCHAR(128)"),
+            ("heartbeat_at", col_type),
             ("started_at", col_type),
             ("paused_at", col_type),
             ("resumed_at", col_type),

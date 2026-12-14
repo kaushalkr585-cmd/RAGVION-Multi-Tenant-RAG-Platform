@@ -15,7 +15,8 @@
     "test:motion": "node --test scripts/motion.test.mjs",
     "test:upload": "node --test scripts/upload-progress.test.mjs",
     "test:mode-traces": "node --test scripts/mode-traces.test.mjs",
-    "test:greetings": "node --test scripts/greetings.test.mjs"
+    "test:greetings": "node --test scripts/greetings.test.mjs",
+    "test:lifecycle": "node --test scripts/lifecycle.test.mjs"
   },
   "dependencies": {
     "katex": "^0.19.1",
