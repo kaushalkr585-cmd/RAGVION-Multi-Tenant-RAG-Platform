@@ -77,7 +77,7 @@ interface UnifiedAskViewProps {
   streamingText?: string;
   onFeedback: (payload: { messageId: string; responseId: string; score: number; question: string; answer: string; reason?: string; comment?: string }) => Promise<void>;
   onOpenDocuments: () => void;
-  onUploadLocalFiles: (files: FileList) => Promise<void>;
+  onUploadLocalFiles: (files: FileList | File[]) => Promise<void>;
   strategy: RetrievalStrategy;
   onChangeStrategy: (s: RetrievalStrategy) => void;
   queryMode: QueryMode;

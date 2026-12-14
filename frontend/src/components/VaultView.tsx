@@ -47,7 +47,7 @@ interface VaultViewProps {
   onDeleteWorkspace?: (wsId: string) => Promise<void>;
   documents: ManagedDocument[];
   onToggleDocument: (id: string) => void;
-  onUploadFiles: (files: FileList, strategy: ChunkingStrategy) => Promise<void>;
+  onUploadFiles: (files: FileList | File[], strategy: ChunkingStrategy) => Promise<void>;
   onRetryDocument: (docId: string) => Promise<void>;
   onCancelDocumentProcessing?: (docId: string) => Promise<void>;
   onRechunkDocuments?: (docIds: string[], strategy: ChunkingStrategy) => Promise<void>;
@@ -453,17 +453,28 @@ export function VaultView({
   const handleRetryRow = useCallback((id: string) => onRetryDocument(id), [onRetryDocument]);
   const handleDeleteRow = useCallback((id: string) => onDeleteDocument(id), [onDeleteDocument]);
 
-  const handleFiles = async (files: FileList | null) => {
+  const handleFiles = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
 
-    const fileArray = Array.from(files);
-    for (const file of fileArray) {
+    // Snapshot into an immutable File[] BEFORE clearing input.value because input.value = "" clears live FileLists
+    const selectedFiles = Array.from(files);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    if (selectedFiles.length === 0) return;
+
+    for (const file of selectedFiles) {
       const extMatch = file.name.toLowerCase().match(/(\.[a-z0-9]+)$/);
       const ext = extMatch ? extMatch[1] : "";
       if (!SUPPORTED_EXTENSIONS.has(ext)) {
         setUploadStatus({
           kind: "error",
           message: `"${file.name}" is not a supported format (PDF, DOCX, TXT, MD, CSV, XLSX).`,
+        });
+        return;
+      }
+      if (file.size === 0) {
+        setUploadStatus({
+          kind: "error",
+          message: `"${file.name}" is empty (0 bytes).`,
         });
         return;
       }
@@ -478,10 +489,9 @@ export function VaultView({
 
     setUploading(true);
     setUploadStatus({ kind: "uploading" });
-    if (fileInputRef.current) fileInputRef.current.value = "";
 
     try {
-      await onUploadFiles(files, chunkStrategy);
+      await onUploadFiles(selectedFiles, chunkStrategy);
       setUploadStatus({ kind: "idle" });
     } catch (err: any) {
       setUploadStatus({
@@ -494,7 +504,10 @@ export function VaultView({
   };
 
   const visibleTransferCards = useMemo(
-    () => activeUploads.filter((u) => !u.dismissed && u.workspaceId === activeWorkspaceId),
+    () =>
+      activeUploads.filter(
+        (u) => !u.dismissed && (u.workspaceId || "") === (activeWorkspaceId || "")
+      ),
     [activeUploads, activeWorkspaceId]
   );
 

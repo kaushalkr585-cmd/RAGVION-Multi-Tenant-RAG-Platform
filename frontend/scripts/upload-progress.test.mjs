@@ -204,3 +204,35 @@ test("api.ts removes 30s timeout from document uploads and uses XHR upload progr
   assert.match(apiSource, /Idempotency-Key/);
   assert.match(apiSource, /\/documents\/status\/batch/);
 });
+
+test("VaultView and PromptCapsule snapshot FileList into File[] before clearing input.value", async () => {
+  const vaultSource = await readFile(
+    new URL("../src/components/VaultView.tsx", import.meta.url),
+    "utf8"
+  );
+  const promptSource = await readFile(
+    new URL("../src/components/PromptCapsule.tsx", import.meta.url),
+    "utf8"
+  );
+
+  // Verify VaultView snapshots files with Array.from(files) BEFORE resetting fileInputRef.current.value = ""
+  const snapshotIdx = vaultSource.indexOf("const selectedFiles = Array.from(files)");
+  const clearIdx = vaultSource.indexOf('if (fileInputRef.current) fileInputRef.current.value = ""');
+  const invokeIdx = vaultSource.indexOf("await onUploadFiles(selectedFiles, chunkStrategy)");
+  assert.ok(snapshotIdx > 0 && clearIdx > snapshotIdx && invokeIdx > clearIdx);
+
+  // Verify PromptCapsule snapshots e.target.files BEFORE clearing e.target.value = ""
+  const pSnap = promptSource.indexOf("const selected = Array.from(e.target.files)");
+  const pClear = promptSource.indexOf('e.target.value = ""');
+  const pInvoke = promptSource.indexOf("await onUploadLocalFiles(selected)");
+  assert.ok(pSnap > 0 && pClear > pSnap && pInvoke > pClear);
+
+  // Simulate live DOM FileList clearing behavior: resetting input.value mutates live FileList to length 0,
+  // while the snapshotted array retains all File entries intact.
+  const mockLiveList = [{ name: "Research_Paper.pdf", size: 1024 }];
+  const captured = Array.from(mockLiveList);
+  mockLiveList.length = 0; // Browser behavior upon input.value = ""
+  assert.equal(mockLiveList.length, 0);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].name, "Research_Paper.pdf");
+});

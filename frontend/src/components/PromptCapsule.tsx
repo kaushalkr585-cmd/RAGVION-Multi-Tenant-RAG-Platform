@@ -22,7 +22,7 @@ interface PromptCapsuleProps {
   selectedFiles: ManagedDocument[];
   onOpenVault: () => void;
   onOpenGoogleDrive: () => void;
-  onUploadLocalFiles: (files: FileList) => Promise<void>;
+  onUploadLocalFiles: (files: FileList | File[]) => Promise<void>;
   onToggleFile?: (id: string) => void;
   onSelectDocument?: (doc: ManagedDocument) => void;
   strategy: RetrievalStrategy;
@@ -121,12 +121,13 @@ export function PromptCapsule({
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
+      const selected = Array.from(e.target.files);
+      e.target.value = "";
       setUploading(true);
       try {
-        await onUploadLocalFiles(e.target.files);
+        await onUploadLocalFiles(selected);
       } finally {
         setUploading(false);
-        e.target.value = "";
       }
     }
   };
@@ -135,9 +136,10 @@ export function PromptCapsule({
     e.preventDefault();
     setIsDragging(false);
     if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      const dropped = Array.from(e.dataTransfer.files);
       setUploading(true);
       try {
-        await onUploadLocalFiles(e.dataTransfer.files);
+        await onUploadLocalFiles(dropped);
       } finally {
         setUploading(false);
       }

@@ -377,7 +377,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   isGuestRef.current = authStatus === "unauthenticated";
   const getGuestSessionIdRef = useRef<() => string>(() => "");
   getGuestSessionIdRef.current = getGuestSessionId;
-  const handleUploadFilesRef = useRef<(files: FileList) => Promise<void>>(async () => {});
+  const handleUploadFilesRef = useRef<(files: FileList | File[]) => Promise<void>>(async () => {});
   const [conversationLoadingId, setConversationLoadingId] = useState<string | null>(null);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const conversationRouteLoadRef = useRef(0);
@@ -640,7 +640,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   const handleClearSelectedContextMemo = useCallback(() => setSelectedContext(""), []);
   const handleStopGenerationMemo = useCallback(() => abortControllerRef.current?.abort(), []);
   const handleUploadLocalFilesMemo = useCallback(
-    (fl: FileList) => handleUploadFilesRef.current(fl),
+    (fl: FileList | File[]) => handleUploadFilesRef.current(fl),
     []
   );
 
@@ -1569,7 +1569,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
   };
 
   const handleUploadFiles = async (
-    files: FileList,
+    files: FileList | File[],
     chunkStrat: ChunkingStrategy = "recursive",
     throwOnError = false
   ) => {
@@ -1582,8 +1582,16 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     const MAX_UPLOAD_MB = 50;
     const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
 
-    const fileList = Array.from(files);
+    const fileList = Array.from(files || []);
+    if (fileList.length === 0) return;
+
     for (const file of fileList) {
+      if (file.size === 0) {
+        const msg = `File '${file.name}' is empty (0 bytes).`;
+        setGlobalError(msg);
+        if (throwOnError) throw new Error(msg);
+        return;
+      }
       if (file.size > MAX_UPLOAD_BYTES) {
         const actualMb = (file.size / (1024 * 1024)).toFixed(1);
         const msg = `File '${file.name}' (${actualMb} MB) exceeds maximum allowed size (${MAX_UPLOAD_MB} MB).`;
@@ -1630,7 +1638,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
     }
 
     let firstError: Error | null = null;
-    const uploadWorkspaceId = activeWorkspaceIdRef.current;
+    const uploadWorkspaceId = activeWorkspaceIdRef.current || activeWorkspaceId || workspaces[0]?.id || "";
     const filesArray = Array.from(fileList);
     setAuthUploading(true);
 
@@ -1768,21 +1776,24 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
             const prevMap = new Map(prev.map((d) => [d.id, d]));
             const merged = latestDocs.map((d) => {
               const local = prevMap.get(d.id);
-              const keepMoreRecentPct =
+              const keepMoreRecentState =
                 local &&
-                isDocumentActivelyProcessing(d.status) &&
-                isDocumentActivelyProcessing(local.status) &&
-                local.progressPct > d.progressPct
+                ((local.status === "completed" && d.status !== "completed") ||
+                  (isDocumentActivelyProcessing(d.status) &&
+                    isDocumentActivelyProcessing(local.status) &&
+                    local.progressPct > d.progressPct))
                   ? {
+                      status: local.status,
                       progressPct: local.progressPct,
                       currentStage: local.currentStage,
                       processedChunks: local.processedChunks,
                       totalChunks: local.totalChunks,
+                      completedAt: local.completedAt,
                     }
                   : {};
               return {
                 ...d,
-                ...keepMoreRecentPct,
+                ...keepMoreRecentState,
                 selected: prevSelected.get(d.id) ?? d.selected,
               };
             });
@@ -1799,7 +1810,7 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
       throw firstError;
     }
   };
-  handleUploadFilesRef.current = (fl: FileList) => handleUploadFiles(fl);
+  handleUploadFilesRef.current = (fl: FileList | File[]) => handleUploadFiles(fl);
 
   const handleCancelUploadTransfer = useCallback((localId: string) => {
     const controller = uploadAbortMapRef.current.get(localId);
@@ -3191,7 +3202,11 @@ export default function RagvionHomePage({ initialGreeting, initialGreetingSessio
                     multiple
                     accept=".pdf,.docx,.txt,.md,.markdown,.csv,.xlsx"
                     onChange={(e) => {
-                      if (e.target.files) handleUploadFiles(e.target.files);
+                      if (e.target.files && e.target.files.length > 0) {
+                        const selected = Array.from(e.target.files);
+                        e.target.value = "";
+                        void handleUploadFiles(selected);
+                      }
                     }}
                     className="hidden"
                   />
