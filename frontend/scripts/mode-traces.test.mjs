@@ -181,3 +181,56 @@ test("responsive SaaS layout contracts use shared CSS grids and clean mobile car
   assert.match(telemetrySrc, /Execution Stage \(\{activeTrace\.spans\.length\}\)/);
   assert.doesNotMatch(telemetrySrc, /max-h-\[460px\]\s+overflow-y-auto/);
 });
+
+test("historical_citation_lookup passes trace compliance across Strict Docs, Hybrid, and General AI", () => {
+  const histStrict = makeTrace("hist-strict", {
+    selected_mode: "strict_document",
+    effective_mode: "strict_document",
+    policy_id: "strict_docs",
+    retrieval_executed: false,
+    dense_search_executed: false,
+    bm25_executed: false,
+    reranking_executed: false,
+    document_context_injected: false,
+    evidence_gate_executed: false,
+    generation_route: "historical_citation_lookup",
+    citations_enabled: true,
+    citations_count: 1,
+    response_mode: "DOCUMENT_GROUNDED",
+  });
+  assert.equal(evaluateTraceCompliance(histStrict).status, "passed");
+
+  const histHybrid = makeTrace("hist-hybrid", {
+    selected_mode: "hybrid_knowledge",
+    effective_mode: "hybrid_knowledge",
+    policy_id: "hybrid",
+    retrieval_executed: false,
+    dense_search_executed: false,
+    bm25_executed: false,
+    reranking_executed: false,
+    document_context_injected: false,
+    evidence_gate_executed: false,
+    generation_route: "historical_citation_lookup",
+    citations_enabled: true,
+    citations_count: 1,
+    response_mode: "DOCUMENT_GROUNDED",
+  });
+  assert.equal(evaluateTraceCompliance(histHybrid).status, "passed");
+
+  const histGeneral = makeTrace("hist-general", {
+    selected_mode: "general_ai",
+    effective_mode: "general_ai",
+    policy_id: "general_ai",
+    retrieval_executed: false,
+    dense_search_executed: false,
+    bm25_executed: false,
+    reranking_executed: false,
+    document_context_injected: false,
+    evidence_gate_executed: false,
+    generation_route: "historical_citation_lookup",
+    citations_enabled: true,
+    citations_count: 1,
+    response_mode: "DOCUMENT_GROUNDED",
+  });
+  assert.equal(evaluateTraceCompliance(histGeneral).status, "passed");
+});

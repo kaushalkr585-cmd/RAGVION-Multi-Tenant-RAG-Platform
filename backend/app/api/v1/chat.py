@@ -72,6 +72,11 @@ from app.intelligence.provenance import (
     resolve_response_provenance,
     resolve_source_types,
 )
+from app.intelligence.conversation_context import (
+    build_historical_provenance_payload,
+    merge_structured_history,
+    resolve_conversation_context,
+)
 from app.intelligence.query_transform import detect_comparison_or_compound_query
 from app.intelligence.response_intelligence import (
     analyze_response_intent,
@@ -928,12 +933,23 @@ async def chat_completions(
             effective_document_id,
             effective_document_ids,
         )
-        history = (
-            request.history
-            if request.history is not None
-            else workflow.memory.get_history(conv.id)
+        db_history = workflow.memory.load_conversation_history(
+            conv.id,
+            owner_id=active_user_id,
+            workspace_id=conv.workspace_id,
+            exclude_message_id=request.replace_message_id,
+            db=db,
         )
+        history = merge_structured_history(db_history, request.history)
         history = sanitize_history_for_mode(history, policy)
+        conv_resolution = resolve_conversation_context(
+            query=request.message,
+            history=history,
+            owner_id=active_user_id,
+            workspace_id=conv.workspace_id,
+            knowledge_mode=effective_knowledge_mode,
+            db=db,
+        )
         recalled_memory = (
             workflow.memory.get_relevant_memory_message(
                 owner_id=active_user_id,
@@ -941,7 +957,8 @@ async def chat_completions(
                 exclude_conversation_id=conv.id,
             )
             if (
-                policy.retrieval_enabled
+                not conv_resolution.reference_detected
+                and policy.retrieval_enabled
                 and workflow.router.needs_conversation_context(
                     request.message, history=history
                 )
@@ -1168,6 +1185,25 @@ async def chat_stream(
         "query_mode": effective_query_mode,
         "knowledge_mode": effective_knowledge_mode,
     }
+    prefetched_db_history = workflow.memory.load_conversation_history(
+        conv_id,
+        owner_id=active_user_id,
+        workspace_id=conv_ws_id,
+        exclude_message_id=request.replace_message_id,
+        db=db,
+    )
+    prefetched_history = sanitize_history_for_mode(
+        merge_structured_history(prefetched_db_history, request.history),
+        policy,
+    )
+    prefetched_resolution = resolve_conversation_context(
+        query=request.message,
+        history=prefetched_history,
+        owner_id=active_user_id,
+        workspace_id=conv_ws_id,
+        knowledge_mode=effective_knowledge_mode,
+        db=db,
+    )
 
     async def event_generator() -> AsyncIterator[str]:
         trace_record = workflow.observability.create_trace(
@@ -1346,12 +1382,17 @@ async def chat_stream(
             # Stage 1: Intent Routing & Query Transformation
             stage = "query_routing"
             context_started = time.perf_counter()
-            history = (
-                request.history
-                if request.history is not None
-                else workflow.memory.get_history(conv_id)
-            )
-            history = sanitize_history_for_mode(history, policy)
+            history = list(prefetched_history)
+            if sanitized_query == request.message:
+                conv_resolution = prefetched_resolution
+            else:
+                conv_resolution = resolve_conversation_context(
+                    query=sanitized_query,
+                    history=history,
+                    owner_id=active_user_id,
+                    workspace_id=conv_ws_id,
+                    knowledge_mode=effective_knowledge_mode,
+                )
             recalled_memory = (
                 workflow.memory.get_relevant_memory_message(
                     owner_id=active_user_id,
@@ -1359,7 +1400,8 @@ async def chat_stream(
                     exclude_conversation_id=conv_id,
                 )
                 if (
-                    policy.retrieval_enabled
+                    not conv_resolution.reference_detected
+                    and policy.retrieval_enabled
                     and workflow.router.needs_conversation_context(
                         sanitized_query, history=history
                     )
@@ -1403,12 +1445,17 @@ async def chat_stream(
                     cached_last_mode=last_mode,
                     is_llm_live=llm.is_live,
                     knowledge_mode=effective_knowledge_mode,
+                    resolution=conv_resolution,
                 )
                 route_span.output_data = {
                     "mode": route_decision.mode,
                     "skip_retrieval": route_decision.skip_retrieval,
+                    "reference_type": conv_resolution.reference_type,
                 }
             route_ms = (time.perf_counter() - route_started) * 1000.0
+            for res_evt in conv_resolution.trace_events:
+                if res_evt not in trace:
+                    trace.append(res_evt)
             trace.append(f"route:{route_decision.mode}:{route_decision.reason}")
             history_for_generation = (
                 history if route_decision.uses_conversation_context else []
@@ -1656,7 +1703,13 @@ async def chat_stream(
                         follow_ups = []
                 followup_ms = (time.perf_counter() - followup_started) * 1000.0
                 trace.append(f"latency:followups={followup_ms:.1f}ms")
-                workflow.memory.add_turn(conv_id, sanitized_query, complete)
+                workflow.memory.add_turn(
+                    conv_id,
+                    sanitized_query,
+                    complete,
+                    knowledge_mode=effective_knowledge_mode,
+                    response_mode="GENERAL_KNOWLEDGE",
+                )
                 workflow.memory.set_last_mode(conv_id, "general_chat")
 
                 dur = (time.perf_counter() - start_time) * 1000.0
@@ -1812,6 +1865,184 @@ async def chat_stream(
                     mode_telemetry=gen_telemetry,
                 ):
                     yield event
+
+            async def _finish_historical_provenance() -> AsyncIterator[str]:
+                nonlocal stage, generation_route
+                stage = "resolving_history"
+                status_label = (
+                    "Clarifying conversation reference..."
+                    if conv_resolution.reference_type == "ambiguous_reference"
+                    else "Resolving source citation from conversation history..."
+                )
+                yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': status_label, 'request_id': request_id})}\n\n"
+                (
+                    hist_answer,
+                    hist_sources,
+                    hist_citations,
+                    hist_report,
+                    hist_prov,
+                    hist_gen_route,
+                    hist_resp_mode,
+                ) = build_historical_provenance_payload(
+                    resolution=conv_resolution,
+                    knowledge_mode=effective_knowledge_mode,
+                    owner_id=active_user_id,
+                )
+                generation_route = hist_gen_route
+                yield f"event: token\ndata: {json.dumps({'delta': hist_answer})}\n\n"
+
+                hist_conv_mode = "rag" if hist_citations else "general_chat"
+                workflow.memory.add_turn(
+                    conv_id,
+                    sanitized_query,
+                    hist_answer,
+                    citations=hist_citations,
+                    sources=hist_sources,
+                    knowledge_mode=effective_knowledge_mode,
+                    response_mode=hist_resp_mode,
+                )
+                workflow.memory.set_last_mode(conv_id, hist_conv_mode)
+
+                dur = (time.perf_counter() - start_time) * 1000.0
+                hist_source_types = resolve_source_types(
+                    conversation_mode=hist_conv_mode,
+                    answer=hist_answer,
+                    verified_document_citations=hist_citations,
+                    conversation_context_used=True,
+                    execution_trace=trace,
+                )
+                append_knowledge_mode_trace(
+                    trace,
+                    knowledge_mode=effective_knowledge_mode,
+                    execution_path=hist_gen_route,
+                    validation_executed=bool(hist_citations),
+                    response_classification=hist_resp_mode,
+                )
+                trace.append(f"10.response_delivered:{dur:.1f}ms")
+                log_knowledge_mode_decision(
+                    request_id=request_id,
+                    endpoint="/api/v1/chat/stream",
+                    knowledge_mode=effective_knowledge_mode,
+                    execution_path=hist_gen_route,
+                    retrieval_executed=False,
+                    retrieved_chunks_count=0,
+                    evidence_sufficiency=(
+                        "sufficient" if hist_citations else "insufficient"
+                    ),
+                    hybrid_fallback_triggered=False,
+                    validation_executed=bool(hist_citations),
+                    response_classification=hist_resp_mode,
+                )
+                experiment_mgr.record_impression(
+                    experiment_id=assignment.experiment_id,
+                    variant_name=assignment.variant_name,
+                    user_id=active_user_id,
+                    trace_id=trace_id,
+                    latency_ms=dur,
+                    unsupported=hist_report.unsupported_question,
+                )
+                hist_sources_dicts = [s.model_dump() for s in hist_sources]
+                hist_citations_dicts = [c.model_dump() for c in hist_citations]
+                with SessionLocal() as bg_db:
+                    c_row = (
+                        bg_db.query(Conversation)
+                        .filter(Conversation.id == conv_id)
+                        .first()
+                    )
+                    if c_row:
+                        _persist_chat_exchange(
+                            bg_db,
+                            c_row,
+                            sanitized_query,
+                            hist_answer,
+                            hist_sources_dicts,
+                            hist_citations_dicts,
+                            hist_report.model_dump(),
+                            trace,
+                            effective_strategy,
+                            effective_query_mode,
+                            dur,
+                            trace_id,
+                            conversation_mode=hist_conv_mode,
+                            source_types=hist_source_types,
+                            knowledge_mode_used=effective_knowledge_mode,
+                            provenance=hist_prov.model_dump(),
+                            replace_message_id=request.replace_message_id,
+                            generation_config=generation_config,
+                        )
+                hist_telemetry = build_mode_telemetry(
+                    policy=policy,
+                    retrieval_executed=False,
+                    dense_search_executed=False,
+                    bm25_executed=False,
+                    reranking_executed=False,
+                    document_context_injected=False,
+                    evidence_gate_executed=False,
+                    evidence_sufficiency=(
+                        "sufficient" if hist_citations else "insufficient"
+                    ),
+                    generation_route=hist_gen_route,
+                    fallback_executed=False,
+                    fallback_type="none",
+                    citations_enabled=bool(hist_citations),
+                    response_format="text",
+                    total_latency_ms=dur,
+                    has_workspace_documents=has_user_docs,
+                    strategy=effective_strategy,
+                    citations_count=len(hist_citations_dicts),
+                    response_mode=hist_resp_mode,
+                    document_warnings_present=bool(
+                        policy.mode == "general_ai"
+                        and hist_resp_mode == "INSUFFICIENT_EVIDENCE"
+                    ),
+                )
+                hist_compliance = workflow.observability.record_mode_telemetry(
+                    trace_id, hist_telemetry
+                )
+                hist_meta_json = json.dumps(
+                    {
+                        "conversation_id": conv_id,
+                        "trace_id": trace_id,
+                        "request_id": request_id,
+                        "model": llm.model,
+                        "conversation_mode": hist_conv_mode,
+                        "source_types": hist_source_types,
+                        "knowledge_mode_used": effective_knowledge_mode,
+                        "provenance": hist_prov.model_dump(),
+                        "latency_ms": round(dur, 2),
+                        "strategy": effective_strategy,
+                        "query_mode": effective_query_mode,
+                        "rewritten_query": conv_resolution.rewritten_standalone_query,
+                        "sub_queries": [],
+                        "citations": hist_citations_dicts,
+                        "guardrails": hist_report.model_dump(),
+                        "suggested_follow_ups": [],
+                        "execution_trace": trace,
+                        "experiment_id": assignment.experiment_id,
+                        "variant_name": assignment.variant_name,
+                        "mode_telemetry": hist_telemetry,
+                        "policy_compliance": hist_compliance,
+                    }
+                )
+                async for event in _emit_response_delivery(
+                    [
+                        f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': hist_sources_dicts, 'citations': hist_citations_dicts})}\n\n",
+                        f"event: metadata\ndata: {hist_meta_json}\n\n",
+                        "event: done\ndata: {}\n\n",
+                    ],
+                    sanitized_query,
+                    hist_answer,
+                    mode_telemetry=hist_telemetry,
+                ):
+                    yield event
+
+            if route_decision.skip_retrieval and conv_resolution.reference_type in (
+                "historical_citation_lookup",
+                "ambiguous_reference",
+            ):
+                async for sse_evt in _finish_historical_provenance():
+                    yield sse_evt
+                return
 
             if route_decision.skip_retrieval and route_decision.mode == "general_chat":
                 async for sse_evt in _finish_general_chat():
@@ -2075,6 +2306,20 @@ async def chat_stream(
                         f"suggestion_evidence:verified={len(ev_check.verified_chunks)}"
                     )
 
+            if (
+                not retrieval_failed
+                and conv_resolution.is_previous_answer_elaboration
+                and conv_resolution.historical_sources
+            ):
+                retrieved_chunks = merge_verified_and_retrieved_chunks(
+                    conv_resolution.historical_sources,
+                    retrieved_chunks,
+                    limit=max(retrieval_top_k, 8),
+                )
+                trace.append(
+                    f"historical_sources_retained:count={len(conv_resolution.historical_sources)}"
+                )
+
             retrieved_count = len(retrieved_chunks)
             trace.append(f"2.query_embedded:{embed_ms:.1f}ms")
             trace.append(f"3.vector_search_completed:{dense_ms:.1f}ms")
@@ -2138,8 +2383,6 @@ async def chat_stream(
                             general_ai_leak_detected = True
                             trace.append("strict_policy:stripped_general_knowledge")
                         yield f"event: token\ndata: {json.dumps({'delta': gap_answer})}\n\n"
-                    workflow.memory.add_turn(conv_id, sanitized_query, gap_answer)
-                    workflow.memory.set_last_mode(conv_id, "rag")
                 else:
                     gap_answer = (
                         f"{stale_note} {UNSUPPORTED_REFUSAL_MESSAGE}"
@@ -2147,6 +2390,15 @@ async def chat_stream(
                         else UNSUPPORTED_REFUSAL_MESSAGE
                     )
                     yield f"event: token\ndata: {json.dumps({'delta': gap_answer})}\n\n"
+
+                workflow.memory.add_turn(
+                    conv_id,
+                    sanitized_query,
+                    gap_answer,
+                    knowledge_mode=effective_knowledge_mode,
+                    response_mode="INSUFFICIENT_EVIDENCE",
+                )
+                workflow.memory.set_last_mode(conv_id, "rag")
 
                 checked_doc_refs = (
                     evidence_assessment.checked_document_references
@@ -2863,6 +3115,10 @@ async def chat_stream(
                 conversation_id=conv_id,
                 user_message=sanitized_query,
                 assistant_message=complete_answer,
+                citations=citations,
+                sources=retrieved_chunks,
+                knowledge_mode=effective_knowledge_mode,
+                response_mode=response_mode,
             )
             workflow.memory.set_last_mode(conv_id, effective_conv_mode)
 

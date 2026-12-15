@@ -99,6 +99,10 @@ from app.intelligence.provenance import (
     resolve_response_provenance,
     resolve_source_types,
 )
+from app.intelligence.conversation_context import (
+    build_historical_provenance_payload,
+    resolve_conversation_context,
+)
 from app.intelligence.response_intelligence import (
     analyze_response_intent,
     build_format_directive,
@@ -701,6 +705,12 @@ async def guest_chat_stream(
         effective_document_id or effective_document_ids
     )
     last_mode = _GUEST_LAST_MODE.get(gid)
+    preview_resolution = resolve_conversation_context(
+        query=request.message,
+        history=sanitized_history,
+        owner_id="guest",
+        knowledge_mode=effective_knowledge_mode,
+    )
     route_preview = query_router.classify(
         query=request.message,
         history=sanitized_history,
@@ -714,6 +724,7 @@ async def guest_chat_stream(
         cached_last_mode=last_mode,
         is_llm_live=llm.is_live,
         knowledge_mode=effective_knowledge_mode,
+        resolution=preview_resolution,
     )
     if (
         request.include_demo_knowledge
@@ -797,6 +808,16 @@ async def guest_chat_stream(
                 sanitized_query = in_res.sanitized_query
 
             stage = "query_routing"
+            conv_resolution = (
+                preview_resolution
+                if sanitized_query == request.message
+                else resolve_conversation_context(
+                    query=sanitized_query,
+                    history=sanitized_history,
+                    owner_id="guest",
+                    knowledge_mode=effective_knowledge_mode,
+                )
+            )
             route_decision = query_router.classify(
                 query=sanitized_query,
                 history=sanitized_history,
@@ -810,13 +831,22 @@ async def guest_chat_stream(
                 cached_last_mode=last_mode,
                 is_llm_live=llm.is_live,
                 knowledge_mode=effective_knowledge_mode,
+                resolution=conv_resolution,
             )
             intent_spec = analyze_response_intent(
                 sanitized_query,
                 [{"role": getattr(m, "role", ""), "content": getattr(m, "content", "")} for m in (sanitized_history if route_decision.uses_conversation_context else [])],
             )
             fmt_directive = build_format_directive(intent_spec, knowledge_mode=effective_knowledge_mode)
+            for res_evt in conv_resolution.trace_events:
+                if res_evt not in trace_steps:
+                    trace_steps.append(res_evt)
             trace_steps.append(f"route:{route_decision.mode}:{route_decision.reason}")
+            trace_steps.append(
+                "conversation_context:used"
+                if route_decision.uses_conversation_context
+                else "conversation_context:omitted"
+            )
 
             async def _finish_guest_general_chat(
                 fallback_reason: Optional[str] = None,
@@ -1070,6 +1100,104 @@ async def guest_chat_stream(
                 yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': 'general_chat', 'source_types': source_types, 'knowledge_mode_used': effective_knowledge_mode, 'provenance': provenance_obj.model_dump(), 'strategy': request.strategy, 'query_mode': request.query_mode, 'citations': [], 'guardrails': g_report.model_dump(), 'suggested_follow_ups': follow_ups, 'execution_trace': trace_steps, 'mode_telemetry': gen_tele, 'policy_compliance': gen_comp})}\n\n"
                 yield "event: done\ndata: {}\n\n"
 
+            async def _finish_guest_historical_provenance() -> AsyncIterator[str]:
+                nonlocal stage, generation_route
+                stage = "resolving_history"
+                status_label = (
+                    "Clarifying conversation reference..."
+                    if conv_resolution.reference_type == "ambiguous_reference"
+                    else "Resolving source citation from conversation history..."
+                )
+                yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': status_label, 'request_id': request_id})}\n\n"
+                (
+                    hist_answer,
+                    hist_sources,
+                    hist_citations,
+                    hist_report,
+                    hist_prov,
+                    hist_gen_route,
+                    hist_resp_mode,
+                ) = build_historical_provenance_payload(
+                    resolution=conv_resolution,
+                    knowledge_mode=effective_knowledge_mode,
+                    owner_id="guest",
+                )
+                generation_route = hist_gen_route
+                yield f"event: token\ndata: {json.dumps({'delta': hist_answer})}\n\n"
+
+                hist_conv_mode: ConversationModeType = "rag" if hist_citations else "general_chat"
+                _GUEST_LAST_MODE[gid] = hist_conv_mode
+                dur = (time.perf_counter() - start_time) * 1000.0
+                hist_source_types = resolve_source_types(
+                    conversation_mode=hist_conv_mode,
+                    answer=hist_answer,
+                    verified_document_citations=hist_citations,
+                    conversation_context_used=True,
+                    execution_trace=trace_steps,
+                )
+                append_knowledge_mode_trace(
+                    trace_steps,
+                    knowledge_mode=effective_knowledge_mode,
+                    execution_path=hist_gen_route,
+                    validation_executed=bool(hist_citations),
+                    response_classification=hist_resp_mode,
+                )
+                trace_steps.append(f"10.response_delivered:{dur:.1f}ms")
+                log_knowledge_mode_decision(
+                    request_id=request_id,
+                    endpoint="/api/v1/guest/chat/stream",
+                    knowledge_mode=effective_knowledge_mode,
+                    execution_path=hist_gen_route,
+                    retrieval_executed=False,
+                    retrieved_chunks_count=0,
+                    evidence_sufficiency=(
+                        "sufficient" if hist_citations else "insufficient"
+                    ),
+                    hybrid_fallback_triggered=False,
+                    validation_executed=bool(hist_citations),
+                    response_classification=hist_resp_mode,
+                )
+                hist_sources_dicts = [s.model_dump() for s in hist_sources]
+                hist_citations_dicts = [c.model_dump() for c in hist_citations]
+                hist_tele = build_mode_telemetry(
+                    policy=policy,
+                    retrieval_executed=False,
+                    dense_search_executed=False,
+                    bm25_executed=False,
+                    reranking_executed=False,
+                    document_context_injected=False,
+                    evidence_gate_executed=False,
+                    evidence_sufficiency=(
+                        "sufficient" if hist_citations else "insufficient"
+                    ),
+                    generation_route=hist_gen_route,
+                    fallback_executed=False,
+                    fallback_type="none",
+                    citations_enabled=bool(hist_citations),
+                    response_format="text",
+                    total_latency_ms=dur,
+                    has_workspace_documents=has_guest_docs,
+                    strategy=request.strategy,
+                    citations_count=len(hist_citations_dicts),
+                    response_mode=hist_resp_mode,
+                    document_warnings_present=bool(
+                        policy.mode == "general_ai"
+                        and hist_resp_mode == "INSUFFICIENT_EVIDENCE"
+                    ),
+                )
+                hist_comp = evaluate_mode_policy_compliance(hist_tele)
+                yield f"event: sources\ndata: {json.dumps({'strategy': request.strategy, 'sources': hist_sources_dicts, 'citations': hist_citations_dicts})}\n\n"
+                yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': hist_conv_mode, 'source_types': hist_source_types, 'knowledge_mode_used': effective_knowledge_mode, 'provenance': hist_prov.model_dump(), 'strategy': request.strategy, 'query_mode': request.query_mode, 'rewritten_query': conv_resolution.rewritten_standalone_query, 'sub_queries': [], 'citations': hist_citations_dicts, 'guardrails': hist_report.model_dump(), 'suggested_follow_ups': [], 'execution_trace': trace_steps, 'mode_telemetry': hist_tele, 'policy_compliance': hist_comp})}\n\n"
+                yield "event: done\ndata: {}\n\n"
+
+            if route_decision.skip_retrieval and conv_resolution.reference_type in (
+                "historical_citation_lookup",
+                "ambiguous_reference",
+            ):
+                async for sse_evt in _finish_guest_historical_provenance():
+                    yield sse_evt
+                return
+
             if route_decision.skip_retrieval and route_decision.mode == "general_chat":
                 async for sse_evt in _finish_guest_general_chat():
                     yield sse_evt
@@ -1271,6 +1399,20 @@ async def guest_chat_stream(
                     trace_steps.append(
                         f"suggestion_evidence:verified={len(ev_check.verified_chunks)}"
                     )
+
+            if (
+                not retrieval_failed
+                and conv_resolution.is_previous_answer_elaboration
+                and conv_resolution.historical_sources
+            ):
+                retrieved_chunks = merge_verified_and_retrieved_chunks(
+                    conv_resolution.historical_sources,
+                    retrieved_chunks,
+                    limit=max(retrieval_top_k, 8),
+                )
+                trace_steps.append(
+                    f"historical_sources_retained:count={len(conv_resolution.historical_sources)}"
+                )
 
             trace_steps.append(f"2.query_embedded:{embed_ms:.1f}ms")
             trace_steps.append(f"3.vector_search_completed:{dense_ms:.1f}ms")

@@ -194,6 +194,10 @@ export function evaluateTraceCompliance(trace: TraceRecord | null | undefined): 
   const docWarnings = Boolean(telemetry.document_warnings_present);
   const leakDetected = Boolean(telemetry.general_ai_leak_detected);
   const hasDocs = telemetry.has_workspace_documents;
+  const isHistoricalProvenanceRoute =
+    route === "historical_citation_lookup" ||
+    route === "historical_citation_missing" ||
+    route === "ambiguous_reference_clarification";
 
   const missingKeys = REQUIRED_TELEMETRY_KEYS.filter(
     (k) => telemetry[k] === undefined || telemetry[k] === null
@@ -213,7 +217,7 @@ export function evaluateTraceCompliance(trace: TraceRecord | null | undefined): 
   }
 
   if (mode === "strict_document" && !blocked) {
-    if (!retrievalExec) {
+    if (!retrievalExec && !isHistoricalProvenanceRoute) {
       violations.push({
         code: "strict_docs_retrieval_skipped",
         severity: "critical",
@@ -240,7 +244,7 @@ export function evaluateTraceCompliance(trace: TraceRecord | null | undefined): 
         actual: route || respMode,
       });
     }
-    if (!evidenceGateExec) {
+    if (!evidenceGateExec && !isHistoricalProvenanceRoute) {
       violations.push({
         code: "strict_docs_evidence_gate_bypassed",
         severity: "critical",
@@ -300,7 +304,7 @@ export function evaluateTraceCompliance(trace: TraceRecord | null | undefined): 
         actual: respMode || docWarnings,
       });
     }
-    if (citationsEnabled || citationsCount > 0) {
+    if ((citationsEnabled || citationsCount > 0) && !isHistoricalProvenanceRoute) {
       violations.push({
         code: "general_ai_citations_present",
         severity: "warning",
@@ -310,7 +314,7 @@ export function evaluateTraceCompliance(trace: TraceRecord | null | undefined): 
       });
     }
   } else if (mode === "hybrid_knowledge" && !blocked) {
-    if (hasDocs === true && !retrievalExec) {
+    if (hasDocs === true && !retrievalExec && !isHistoricalProvenanceRoute) {
       violations.push({
         code: "hybrid_retrieval_skipped_with_docs",
         severity: "critical",

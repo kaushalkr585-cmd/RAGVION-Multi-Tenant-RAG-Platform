@@ -3,6 +3,7 @@ import { normalizeKnowledgeMode } from "./knowledgeMode";
 import {
   AuthUser,
   BenchmarkRunResponse,
+  ChatHistoryItem,
   ChatResponse,
   ChunkingStrategy,
   DocumentPreviewResponse,
@@ -865,7 +866,7 @@ export async function sendChatCompletion(params: {
   selectedContext?: string;
   conversationId?: string;
   workspaceId?: string;
-  history?: { role: "user" | "assistant"; content: string }[];
+  history?: ChatHistoryItem[];
   strategy: RetrievalStrategy;
   queryMode: QueryMode;
   knowledgeMode?: import("./types").KnowledgeMode;
@@ -1033,7 +1034,7 @@ export async function streamChatCompletion(
     selectedContext?: string;
     conversationId?: string;
     workspaceId?: string;
-    history?: { role: "user" | "assistant"; content: string }[];
+    history?: ChatHistoryItem[];
     strategy: RetrievalStrategy;
     queryMode: QueryMode;
     knowledgeMode?: import("./types").KnowledgeMode;
@@ -1859,7 +1860,7 @@ export async function guestStreamChatCompletion(
     guestSessionId: string;
     message: string;
     selectedContext?: string;
-    history?: { role: "user" | "assistant"; content: string }[];
+    history?: ChatHistoryItem[];
     strategy: RetrievalStrategy;
     queryMode: QueryMode;
     knowledgeMode?: import("./types").KnowledgeMode;

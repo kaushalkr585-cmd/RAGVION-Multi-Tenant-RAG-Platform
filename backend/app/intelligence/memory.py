@@ -8,12 +8,15 @@ import re
 from datetime import datetime, timezone
 from typing import Dict, List, Literal, Optional
 
+from sqlalchemy.orm import Session
+
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db.database import SessionLocal
 from app.db.models import Conversation, MessageRecord
 from app.generation.groq_client import GroqLLMClient
 from app.schemas.chat import ChatMessage, RetrievedChunk
+from app.schemas.guardrails import CitationItem
 
 logger = get_logger(__name__)
 
@@ -301,51 +304,211 @@ class ConversationMemoryManager:
             pass
         return None
 
-    def get_history(self, conversation_id: str) -> List[ChatMessage]:
-        """Retrieve stored dialogue turns, hydrating from DB if absent in memory."""
-        if conversation_id in self._sessions and self._sessions[conversation_id]:
-            return list(self._sessions[conversation_id])
+    def _hydrate_chat_message(self, row: MessageRecord) -> Optional[ChatMessage]:
+        """Convert a persisted MessageRecord row into a structured ChatMessage with citations."""
+        content = getattr(row, "content", None)
+        role = getattr(row, "role", None)
+        if not role or not content or not str(content).strip():
+            return None
+
+        citations: List[CitationItem] = []
+        for raw_cit in (getattr(row, "citations_json", None) or []):
+            if isinstance(raw_cit, CitationItem):
+                citations.append(raw_cit)
+            elif isinstance(raw_cit, dict):
+                try:
+                    citations.append(CitationItem.model_validate(raw_cit))
+                except Exception:
+                    continue
+
+        sources: List[RetrievedChunk] = []
+        for raw_src in (getattr(row, "sources_json", None) or []):
+            if isinstance(raw_src, RetrievedChunk):
+                sources.append(raw_src)
+            elif isinstance(raw_src, dict):
+                try:
+                    sources.append(RetrievedChunk.model_validate(raw_src))
+                except Exception:
+                    continue
+
+        g_meta = getattr(row, "guardrails_json", None) or {}
+        if not isinstance(g_meta, dict):
+            g_meta = {}
+        knowledge_mode = g_meta.get("knowledge_mode_used")
+        if knowledge_mode not in ("strict_document", "hybrid_knowledge", "general_ai"):
+            knowledge_mode = None
+        response_mode = g_meta.get("response_mode")
+        if not isinstance(response_mode, str) or not response_mode:
+            provenance = g_meta.get("provenance")
+            if isinstance(provenance, dict):
+                response_mode = provenance.get("answer_source")
+
+        created_at_val = getattr(row, "created_at", None)
+        created_iso = created_at_val.isoformat() if hasattr(created_at_val, "isoformat") else None
+
+        return ChatMessage(
+            role=role,  # type: ignore[arg-type]
+            content=str(content),
+            message_id=getattr(row, "id", None),
+            citations=citations,
+            sources=sources,
+            knowledge_mode=knowledge_mode,  # type: ignore[arg-type]
+            response_mode=response_mode if isinstance(response_mode, str) else None,
+            created_at=created_iso,
+        )
+
+    def load_conversation_history(
+        self,
+        conversation_id: str,
+        *,
+        owner_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        exclude_message_id: Optional[str] = None,
+        max_messages: Optional[int] = None,
+        db: Optional[Session] = None,
+    ) -> List[ChatMessage]:
+        """Load ordered structured conversation turns scoped to tenant/workspace & excluding unfinished turns."""
+        if not conversation_id:
+            return []
+        limit = max_messages or (self.max_turns * 2)
+
+        def _query_rows(session: Session) -> List[MessageRecord]:
+            query = (
+                session.query(MessageRecord)
+                .join(Conversation, MessageRecord.conversation_id == Conversation.id)
+                .filter(
+                    MessageRecord.conversation_id == conversation_id,
+                    Conversation.is_deleted.is_(False),
+                    MessageRecord.role.in_(("user", "assistant", "system")),
+                )
+            )
+            if owner_id:
+                query = query.filter(
+                    Conversation.owner_id == owner_id,
+                    MessageRecord.owner_id == owner_id,
+                )
+            if workspace_id:
+                query = query.filter(Conversation.workspace_id == workspace_id)
+
+            return (
+                query.order_by(MessageRecord.created_at.desc(), MessageRecord.id.desc())
+                .limit(limit + 8)
+                .all()
+            )
 
         try:
-            with SessionLocal() as db:
-                max_messages = self.max_turns * 2
-                rows = (
-                    db.query(MessageRecord.role, MessageRecord.content)
-                    .filter(MessageRecord.conversation_id == conversation_id)
-                    .order_by(MessageRecord.created_at.desc(), MessageRecord.id.desc())
-                    .limit(max_messages)
-                    .all()
-                )
-                if rows:
-                    msgs = [
-                        ChatMessage(role=r.role, content=r.content)
-                        for r in reversed(rows)
-                    ]  # type: ignore[arg-type]
-                    self._sessions[conversation_id] = msgs
-                    return list(msgs)
-        except Exception:
-            pass
-        return list(self._sessions.get(conversation_id, []))
+            if db is not None:
+                rows = _query_rows(db)
+            else:
+                with SessionLocal() as session:
+                    rows = _query_rows(session)
+            if rows:
+                rows.reverse()
+                if exclude_message_id:
+                    trimmed: List[MessageRecord] = []
+                    for r in rows:
+                        if r.id == exclude_message_id:
+                            break
+                        trimmed.append(r)
+                    rows = trimmed
+                hydrated = [
+                    msg
+                    for row in rows[-limit:]
+                    if (msg := self._hydrate_chat_message(row)) is not None
+                ]
+                if hydrated:
+                    self._sessions[conversation_id] = hydrated
+                    return list(hydrated)
+        except Exception as exc:
+            logger.debug(f"DB structured history load skipped ({exc}).")
+        return list(self._sessions.get(conversation_id, []))[-limit:]
+
+    def get_history(
+        self,
+        conversation_id: str,
+        *,
+        owner_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        db: Optional[Session] = None,
+    ) -> List[ChatMessage]:
+        """Retrieve stored dialogue turns with structured citation metadata."""
+        if owner_id or workspace_id or db is not None:
+            db_history = self.load_conversation_history(
+                conversation_id,
+                owner_id=owner_id,
+                workspace_id=workspace_id,
+                db=db,
+            )
+            if db_history:
+                return db_history
+        cached = self._sessions.get(conversation_id)
+        if cached:
+            return list(cached)
+        return self.load_conversation_history(conversation_id, db=db)
 
     def add_turn(
         self,
         conversation_id: str,
         user_message: str,
         assistant_message: str,
+        *,
+        citations: Optional[List[CitationItem]] = None,
+        sources: Optional[List[RetrievedChunk]] = None,
+        knowledge_mode: Optional[str] = None,
+        response_mode: Optional[str] = None,
+        assistant_message_id: Optional[str] = None,
     ) -> List[ChatMessage]:
-        """Record a completed exchange in memory cache and apply sliding window truncation."""
+        """Record a completed exchange in memory cache including citation provenance."""
         if conversation_id not in self._sessions:
             self._sessions[conversation_id] = []
 
         history = self._sessions[conversation_id]
         history.append(ChatMessage(role="user", content=user_message))
-        history.append(ChatMessage(role="assistant", content=assistant_message))
+        history.append(
+            ChatMessage(
+                role="assistant",
+                content=assistant_message,
+                message_id=assistant_message_id,
+                citations=list(citations or []),
+                sources=list(sources or []),
+                knowledge_mode=knowledge_mode if knowledge_mode in ("strict_document", "hybrid_knowledge", "general_ai") else None,  # type: ignore[arg-type]
+                response_mode=response_mode,
+            )
+        )
 
         max_messages = self.max_turns * 2
         if len(history) > max_messages:
             self._sessions[conversation_id] = history[-max_messages:]
 
         return self._sessions[conversation_id]
+
+    def attach_last_turn_metadata(
+        self,
+        conversation_id: str,
+        *,
+        citations: Optional[List[CitationItem]] = None,
+        sources: Optional[List[RetrievedChunk]] = None,
+        knowledge_mode: Optional[str] = None,
+        response_mode: Optional[str] = None,
+        assistant_message_id: Optional[str] = None,
+    ) -> None:
+        """Attach validated citations, sources, and response provenance to the latest cached assistant turn."""
+        turns = self._sessions.get(conversation_id)
+        if not turns:
+            return
+        for msg in reversed(turns):
+            if msg.role == "assistant":
+                if citations is not None:
+                    msg.citations = list(citations)
+                if sources is not None:
+                    msg.sources = list(sources)
+                if knowledge_mode in ("strict_document", "hybrid_knowledge", "general_ai"):
+                    msg.knowledge_mode = knowledge_mode  # type: ignore[assignment]
+                if response_mode is not None:
+                    msg.response_mode = response_mode
+                if assistant_message_id is not None:
+                    msg.message_id = assistant_message_id
+                break
 
     def clear(self, conversation_id: str) -> None:
         """Purge dialogue history cache for a session."""

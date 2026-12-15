@@ -25,6 +25,7 @@ import {
 } from "@/lib/types";
 import { PromptCapsule } from "./PromptCapsule";
 import { knowledgeModeTraceLabel } from "@/lib/knowledgeMode";
+import { formatInspectorPageLabel } from "@/lib/provenance";
 import { DocumentPreviewModal } from "./DocumentPreviewModal";
 import { UserMessage } from "./UserMessage";
 import { AssistantMessage } from "./AssistantMessage";
@@ -154,6 +155,7 @@ export function UnifiedAskView({
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [traceExpanded, setTraceExpanded] = useState(true);
   const [selectedCitation, setSelectedCitation] = useState<CitationItem | null>(null);
+  const [inspectedMessageId, setInspectedMessageId] = useState<string | null>(null);
   const [previewDoc, setPreviewDoc] = useState<ManagedDocument | null>(null);
   const [showJumpToPresent, setShowJumpToPresent] = useState(false);
 
@@ -324,6 +326,9 @@ export function UnifiedAskView({
     userScrolledUpRef.current = false;
     lastScrollTopRef.current = 0;
     setShowJumpToPresent(false);
+    setSelectedCitation(null);
+    setInspectedMessageId(null);
+    setInspectorOpen(false);
   }, [activeSession.id]);
 
   // Intelligently position scroll on conversation open (restore saved offset or instant bottom)
@@ -462,21 +467,40 @@ export function UnifiedAskView({
     return undefined;
   }, [activeSession.messages]);
 
-  const activeMeta = lastAssistantWithMeta?.responseMeta;
+  const inspectedAssistantWithMeta = useMemo(() => {
+    if (inspectedMessageId) {
+      const found = activeSession.messages.find(
+        (m) => m.id === inspectedMessageId && m.role === "assistant" && m.responseMeta
+      );
+      if (found) return found;
+    }
+    return lastAssistantWithMeta;
+  }, [activeSession.messages, inspectedMessageId, lastAssistantWithMeta]);
+
+  const activeMeta = inspectedAssistantWithMeta?.responseMeta;
   const activeCitation: CitationItem | null =
     selectedCitation || activeMeta?.citations?.[0] || null;
   const activeTrace = activeMeta?.execution_trace || [];
 
-  const handleCitationClick = useCallback((cit: CitationItem) => {
+  const handleCitationClick = useCallback((cit: CitationItem, msgId?: string) => {
+    if (msgId) setInspectedMessageId(msgId);
     setSelectedCitation(cit);
     setInspectorOpen(true);
   }, []);
 
-  const handleOpenSourcesPanel = useCallback(() => {
+  const handleOpenSourcesPanel = useCallback((msgId?: string) => {
+    if (msgId) {
+      setInspectedMessageId(msgId);
+      setSelectedCitation(null);
+    }
     setInspectorOpen(true);
   }, []);
 
-  const handleOpenTracePanel = useCallback(() => {
+  const handleOpenTracePanel = useCallback((msgId?: string) => {
+    if (msgId) {
+      setInspectedMessageId(msgId);
+      setSelectedCitation(null);
+    }
     setInspectorOpen(true);
     setTraceExpanded(true);
   }, []);
@@ -507,6 +531,7 @@ export function UnifiedAskView({
     (userMessageId: string, prompt: string) => {
       userScrolledUpRef.current = false;
       setSelectedCitation(null);
+      setInspectedMessageId(null);
       setInspectorOpen(false);
       onRetryPrompt(prompt, userMessageId);
     },
@@ -537,7 +562,7 @@ export function UnifiedAskView({
                 Source [{activeCitation.citation_index}]
               </span>
               <span className="text-muted font-mono shrink-0 tabular-nums">
-                Page {activeCitation.page_number || 1}
+                {formatInspectorPageLabel(activeCitation.page_number)}
               </span>
             </div>
             <div
@@ -920,6 +945,7 @@ export function UnifiedAskView({
                           }}
                           onEdit={async (messageId, content) => {
                             setSelectedCitation(null);
+                            setInspectedMessageId(null);
                             setInspectorOpen(false);
                             await onEditMessage(messageId, content);
                           }}
@@ -942,11 +968,15 @@ export function UnifiedAskView({
                         previousUserMessageId={activeSession.messages[idx - 1]?.id}
                         onRegenerateResponse={handleRegenerateClick}
                         onFeedback={onFeedback}
-                        onCitationClick={handleCitationClick}
-                        onOpenSources={handleOpenSourcesPanel}
-                        onOpenTrace={handleOpenTracePanel}
+                        onCitationClick={(cit) => handleCitationClick(cit, msg.id)}
+                        onOpenSources={() => handleOpenSourcesPanel(msg.id)}
+                        onOpenTrace={() => handleOpenTracePanel(msg.id)}
                         onFollowUpClick={handleFollowUpClick}
-                        activeCitationIndex={selectedCitation?.citation_index ?? null}
+                        activeCitationIndex={
+                          inspectedAssistantWithMeta?.id === msg.id
+                            ? (selectedCitation?.citation_index ?? null)
+                            : null
+                        }
                         isGuest={isGuest}
                       />
                     </div>

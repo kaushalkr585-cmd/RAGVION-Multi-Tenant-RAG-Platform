@@ -201,6 +201,23 @@ def sanitize_history_for_mode(
     if not history:
         return []
 
+    def _build_turn(turn_obj: Any, role_val: Any, content_str: str) -> ChatMessage:
+        def _field(name: str, default: Any = None) -> Any:
+            if isinstance(turn_obj, dict):
+                return turn_obj.get(name, default)
+            return getattr(turn_obj, name, default)
+
+        return ChatMessage(
+            role=role_val,
+            content=content_str,
+            message_id=_field("message_id"),
+            citations=list(_field("citations") or []),
+            sources=list(_field("sources") or []),
+            knowledge_mode=_field("knowledge_mode"),
+            response_mode=_field("response_mode"),
+            created_at=_field("created_at"),
+        )
+
     cleaned: List[ChatMessage] = []
     if policy.mode == "general_ai":
         for turn in history:
@@ -219,7 +236,7 @@ def sanitize_history_for_mode(
             # Prevent source-marker mimicry when continuing prior RAG threads in General AI mode
             text = _SOURCE_TAG_RE.sub("", text).strip()
             if text:
-                cleaned.append(ChatMessage(role=role, content=text))
+                cleaned.append(_build_turn(turn, role, text))
         return cleaned
 
     if policy.mode == "strict_document":
@@ -233,14 +250,20 @@ def sanitize_history_for_mode(
                 # Remove General AI knowledge sections from prior Hybrid/General turns
                 if _GENERAL_SECTION_SPLIT_RE.search(text):
                     doc_only_head = _GENERAL_SECTION_SPLIT_RE.split(text, maxsplit=1)[0].strip()
-                    has_doc_cite = bool(_SOURCE_TAG_RE.search(doc_only_head))
+                    has_doc_cite = bool(_SOURCE_TAG_RE.search(doc_only_head)) or bool(
+                        getattr(turn, "citations", None) or (turn.get("citations") if isinstance(turn, dict) else None)
+                    )
                     if not doc_only_head or not has_doc_cite:
                         continue
                     text = doc_only_head
-                elif not _SOURCE_TAG_RE.search(text) and not is_pure_insufficient_evidence_answer(text):
+                elif (
+                    not _SOURCE_TAG_RE.search(text)
+                    and not bool(getattr(turn, "citations", None) or (turn.get("citations") if isinstance(turn, dict) else None))
+                    and not is_pure_insufficient_evidence_answer(text)
+                ):
                     # Un-cited assistant response from General AI mode cannot be used as strict doc evidence
                     continue
-            cleaned.append(ChatMessage(role=role, content=text))
+            cleaned.append(_build_turn(turn, role, text))
         return cleaned
 
     # Hybrid mode retains full conversation continuity across turns
@@ -248,7 +271,7 @@ def sanitize_history_for_mode(
         role = getattr(turn, "role", None) or (turn.get("role") if isinstance(turn, dict) else None)
         content = getattr(turn, "content", None) or (turn.get("content") if isinstance(turn, dict) else None)
         if role and content and str(content).strip():
-            cleaned.append(ChatMessage(role=role, content=str(content)))
+            cleaned.append(_build_turn(turn, role, str(content)))
     return cleaned
 
 
@@ -401,6 +424,12 @@ def evaluate_mode_policy_compliance(telemetry: Dict[str, Any]) -> Dict[str, Any]
     def _add(severity: Literal["critical", "warning"], code: str, message: str) -> None:
         violations.append({"severity": severity, "code": code, "message": message})
 
+    is_historical_provenance_route = gen_route in (
+        "historical_citation_lookup",
+        "historical_citation_missing",
+        "ambiguous_reference_clarification",
+    )
+
     if not blocked:
         if policy.mode == "strict_document":
             if gen_ai_enabled:
@@ -427,13 +456,13 @@ def evaluate_mode_policy_compliance(telemetry: Dict[str, Any]) -> Dict[str, Any]
                     "strict_post_insufficient_generation",
                     "Strict Docs violation: Insufficient evidence was followed by non-refusal generation.",
                 )
-            if not retrieval_exec:
+            if not retrieval_exec and not is_historical_provenance_route:
                 _add(
                     "critical",
                     "strict_retrieval_skipped",
                     "Strict Docs violation: Document retrieval did not execute.",
                 )
-            if not gate_exec:
+            if not gate_exec and not is_historical_provenance_route:
                 _add(
                     "warning",
                     "strict_evidence_gate_skipped",
@@ -442,6 +471,7 @@ def evaluate_mode_policy_compliance(telemetry: Dict[str, Any]) -> Dict[str, Any]
             if (
                 resp_mode == "DOCUMENT_GROUNDED"
                 and resp_fmt != "json"
+                and not is_historical_provenance_route
                 and (not citations_enabled or citations_count == 0)
             ):
                 _add(
@@ -481,7 +511,7 @@ def evaluate_mode_policy_compliance(telemetry: Dict[str, Any]) -> Dict[str, Any]
                     "general_ai_insufficient_evidence_warning",
                     "General AI violation: Document insufficient-evidence warning emitted.",
                 )
-            if citations_enabled or citations_count > 0:
+            if (citations_enabled or citations_count > 0) and not is_historical_provenance_route:
                 _add(
                     "warning",
                     "general_ai_citations_present",
@@ -495,7 +525,7 @@ def evaluate_mode_policy_compliance(telemetry: Dict[str, Any]) -> Dict[str, Any]
                     "hybrid_general_ai_disabled",
                     "Hybrid violation: General AI knowledge was disabled in Hybrid mode.",
                 )
-            if has_docs is True and not retrieval_exec:
+            if has_docs is True and not retrieval_exec and not is_historical_provenance_route:
                 _add(
                     "critical",
                     "hybrid_retrieval_silently_skipped",

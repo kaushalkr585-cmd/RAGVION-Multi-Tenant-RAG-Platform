@@ -1,4 +1,9 @@
-import type { ChatResponse, ResponseMode } from "./types";
+import type {
+  ChatHistoryItem,
+  ChatResponse,
+  ChatThreadItem,
+  ResponseMode,
+} from "./types";
 
 export const FALLBACK_EXPLANATION_TEXT =
   "Your uploaded documents did not contain sufficient evidence for this answer. The following response uses general AI knowledge.";
@@ -80,4 +85,33 @@ export function isPostRetrievalGeneralFallback(
     return true;
   }
   return false;
+}
+
+export function serializeThreadHistory(
+  messages: ChatThreadItem[],
+  limit = 8
+): ChatHistoryItem[] {
+  return messages
+    .filter((m) => !m.errorMessage && m.content.trim().length > 0)
+    .slice(-limit)
+    .map((m) => ({
+      role: m.role,
+      content: m.content,
+      message_id: m.id,
+      citations: m.responseMeta?.citations || [],
+      sources: m.responseMeta?.sources || [],
+      knowledge_mode: m.responseMeta?.knowledge_mode_used || null,
+      response_mode:
+        m.responseMeta?.provenance?.answer_source ||
+        m.responseMeta?.guardrails?.response_mode ||
+        null,
+      created_at: m.createdAt || null,
+    }));
+}
+
+export function formatInspectorPageLabel(pageNumber?: number | null): string {
+  if (typeof pageNumber === "number" && Number.isFinite(pageNumber) && pageNumber > 0) {
+    return `Page ${pageNumber}`;
+  }
+  return "Document passage";
 }

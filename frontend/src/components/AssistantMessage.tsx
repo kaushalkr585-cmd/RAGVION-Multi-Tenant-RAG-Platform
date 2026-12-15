@@ -269,14 +269,17 @@ export const AssistantMessage = React.memo(
             }[]
           >((acc, cit) => {
             const key = cit.document_id || cit.filename;
-            const page = cit.page_number || 1;
+            const page =
+              typeof cit.page_number === "number" && Number.isFinite(cit.page_number) && cit.page_number > 0
+                ? cit.page_number
+                : null;
             let entry = acc.find((g) => g.key === key);
             if (!entry) {
               entry = { key, filename: cit.filename, items: [], pages: [] };
               acc.push(entry);
             }
             entry.items.push(cit);
-            if (!entry.pages.includes(page)) entry.pages.push(page);
+            if (page !== null && !entry.pages.includes(page)) entry.pages.push(page);
             return acc;
           }, []);
 
@@ -288,7 +291,9 @@ export const AssistantMessage = React.memo(
               {groupedByDoc.map((group) => {
                 const sortedPages = [...group.pages].sort((a, b) => a - b);
                 const pageLabel =
-                  sortedPages.length === 1
+                  sortedPages.length === 0
+                    ? ""
+                    : sortedPages.length === 1
                     ? `p.${sortedPages[0]}`
                     : `p.${sortedPages[0]}–${sortedPages[sortedPages.length - 1]}`;
                 const hasActive = group.items.some((it) => it.citation_index === activeCitationIndex);
@@ -306,14 +311,24 @@ export const AssistantMessage = React.memo(
                       type="button"
                       onClick={() => onCitationClick?.(group.items[0])}
                       className="inline-flex items-center gap-1 min-w-0 cursor-pointer hover:text-ink text-left"
-                      title={`Inspect excerpts from ${group.filename} (${pageLabel})`}
+                      title={
+                        pageLabel
+                          ? `Inspect excerpts from ${group.filename} (${pageLabel})`
+                          : `Inspect excerpts from ${group.filename}`
+                      }
                     >
                       <span className="truncate max-w-[165px] font-medium">{group.filename}</span>
-                      <span className="text-muted font-mono shrink-0">&middot; {pageLabel}</span>
+                      {pageLabel && (
+                        <span className="text-muted font-mono shrink-0">&middot; {pageLabel}</span>
+                      )}
                     </button>
                     <span className="inline-flex items-center gap-1 shrink-0">
                       {group.items.map((cit) => {
                         const isActive = activeCitationIndex === cit.citation_index;
+                        const hasCitPage =
+                          typeof cit.page_number === "number" &&
+                          Number.isFinite(cit.page_number) &&
+                          cit.page_number > 0;
                         return (
                           <button
                             key={cit.citation_index}
@@ -324,7 +339,11 @@ export const AssistantMessage = React.memo(
                                 ? "bg-obsidian text-alabaster"
                                 : "bg-black/[0.06] dark:bg-white/[0.08] text-ink/80 hover:bg-obsidian hover:text-alabaster"
                             }`}
-                            title={`Jump to passage [${cit.citation_index}] (${cit.filename}, p.${cit.page_number || 1})`}
+                            title={
+                              hasCitPage
+                                ? `Jump to passage [${cit.citation_index}] (${cit.filename}, p.${cit.page_number})`
+                                : `Jump to passage [${cit.citation_index}] (${cit.filename})`
+                            }
                           >
                             {cit.citation_index}
                           </button>

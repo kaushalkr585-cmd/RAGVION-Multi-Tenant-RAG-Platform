@@ -41,6 +41,12 @@ from app.core.mode_policy import (
     strip_general_knowledge_from_strict_answer,
 )
 from app.intelligence.multi_retrieval import MultiQueryRetriever
+from app.intelligence.conversation_context import (
+    ConversationResolutionResult,
+    build_historical_provenance_payload,
+    merge_structured_history,
+    resolve_conversation_context,
+)
 from app.intelligence.provenance import (
     has_general_knowledge_marker,
     resolve_response_mode,
@@ -87,6 +93,7 @@ class RAGGraphState(TypedDict):
     query: str
     selected_context: Optional[str]
     conversation_id: str
+    replace_message_id: Optional[str]
     history: List[ChatMessage]
     strategy: str
     query_mode: str
@@ -105,6 +112,12 @@ class RAGGraphState(TypedDict):
     sanitized_query: str
     blocked_reason: Optional[str]
     violations: List[str]
+
+    # Conversation Resolution & Citation Inheritance State
+    conversation_resolution: Optional[ConversationResolutionResult]
+    historical_citations: List[CitationItem]
+    historical_sources: List[RetrievedChunk]
+    is_previous_answer_elaboration: bool
 
     # Query Transformation Intermediates
     transformed_query: str
@@ -195,7 +208,10 @@ class RAGWorkflowOrchestrator:
         # Register nodes
         builder.add_node("input_guard", self._node_input_guard)
         builder.add_node("guardrail_refusal", self._node_guardrail_refusal)
+        builder.add_node("conversation_resolution", self._node_conversation_resolution)
         builder.add_node("query_router", self._node_query_router)
+        builder.add_node("historical_citation_response", self._node_historical_citation_response)
+        builder.add_node("ambiguous_clarification", self._node_ambiguous_clarification)
         builder.add_node("general_generation", self._node_general_generation)
         builder.add_node("general_fallback", self._node_general_fallback)
         builder.add_node("query_intelligence", self._node_query_intelligence)
@@ -212,19 +228,24 @@ class RAGWorkflowOrchestrator:
             self._route_after_input_guard,
             {
                 "blocked": "guardrail_refusal",
-                "proceed": "query_router",
+                "proceed": "conversation_resolution",
             },
         )
         builder.add_edge("guardrail_refusal", END)
+        builder.add_edge("conversation_resolution", "query_router")
 
         builder.add_conditional_edges(
             "query_router",
             self._route_after_query_router,
             {
+                "historical_citation": "historical_citation_response",
+                "clarification": "ambiguous_clarification",
                 "general_chat": "general_generation",
                 "rag": "query_intelligence",
             },
         )
+        builder.add_edge("historical_citation_response", END)
+        builder.add_edge("ambiguous_clarification", END)
         builder.add_edge("general_generation", END)
 
         builder.add_edge("query_intelligence", "retrieval")
@@ -259,6 +280,13 @@ class RAGWorkflowOrchestrator:
 
     @staticmethod
     def _route_after_query_router(state: RAGGraphState) -> str:
+        if state.get("force_rag", False):
+            return "rag"
+        reason = state.get("route_reason")
+        if reason == "historical_citation_lookup":
+            return "historical_citation"
+        if reason == "ambiguous_reference_clarification":
+            return "clarification"
         return "general_chat" if state.get("skip_retrieval", False) else "rag"
 
     @staticmethod
@@ -346,6 +374,137 @@ class RAGWorkflowOrchestrator:
             "execution_trace": trace,
         }
 
+    async def _node_conversation_resolution(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Resolve conversational references and load scoped persisted historical citations."""
+        query = state.get("sanitized_query") or state["query"]
+        conv_id = state.get("conversation_id", "default")
+        user_id = state.get("user_id", "default")
+        ws_id = state.get("workspace_id")
+        tid = state.get("trace_id")
+        trace = list(state.get("execution_trace", []))
+
+        policy = resolve_mode_policy(
+            state.get("knowledge_mode"), omitted_default="hybrid_knowledge"
+        )
+
+        if state.get("force_rag", False):
+            return {
+                "conversation_resolution": None,
+                "historical_citations": [],
+                "historical_sources": [],
+                "is_previous_answer_elaboration": False,
+                "execution_trace": trace,
+            }
+
+        db_history = self.memory.load_conversation_history(
+            conv_id,
+            owner_id=user_id if user_id not in ("default", "guest") else None,
+            workspace_id=ws_id,
+            exclude_message_id=state.get("replace_message_id"),
+        )
+        merged_history = merge_structured_history(db_history, state.get("history"))
+
+        if tid:
+            with self.observability.span(tid, "conversation_resolution"):
+                resolution = resolve_conversation_context(
+                    query=query,
+                    history=merged_history,
+                    owner_id=user_id,
+                    workspace_id=ws_id,
+                    knowledge_mode=policy.mode,
+                )
+        else:
+            resolution = resolve_conversation_context(
+                query=query,
+                history=merged_history,
+                owner_id=user_id,
+                workspace_id=ws_id,
+                knowledge_mode=policy.mode,
+            )
+
+        trace.extend(resolution.trace_events)
+        return {
+            "history": merged_history,
+            "conversation_resolution": resolution,
+            "historical_citations": list(resolution.historical_citations),
+            "historical_sources": list(resolution.historical_sources),
+            "is_previous_answer_elaboration": bool(resolution.is_previous_answer_elaboration),
+            "uses_conversation_context": bool(resolution.uses_conversation_context),
+            "execution_trace": trace,
+        }
+
+    async def _node_historical_citation_response(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Answer provenance lookups deterministically from verified persisted citation metadata without retrieval."""
+        query = state.get("sanitized_query") or state["query"]
+        conv_id = state.get("conversation_id", "default")
+        user_id = state.get("user_id", "default")
+        trace = list(state.get("execution_trace", []))
+        policy = resolve_mode_policy(
+            state.get("knowledge_mode"), omitted_default="hybrid_knowledge"
+        )
+        resolution = state.get("conversation_resolution")
+        if resolution is None:
+            resolution = resolve_conversation_context(
+                query=query,
+                history=state.get("history", []),
+                owner_id=user_id,
+                workspace_id=state.get("workspace_id"),
+                knowledge_mode=policy.mode,
+            )
+
+        answer, srcs, cits, report, prov, gen_route, resp_mode = build_historical_provenance_payload(
+            resolution=resolution,
+            knowledge_mode=policy.mode,
+            owner_id=user_id,
+        )
+        append_knowledge_mode_trace(
+            trace,
+            knowledge_mode=policy.mode,
+            execution_path=gen_route,
+            validation_executed=False,
+            response_classification=resp_mode,
+        )
+        conv_mode = "rag" if cits else ("general_chat" if resp_mode == "GENERAL_KNOWLEDGE" else "rag")
+        self.memory.add_turn(
+            conv_id,
+            query,
+            answer,
+            citations=cits,
+            sources=srcs,
+            knowledge_mode=policy.mode,
+            response_mode=resp_mode,
+        )
+        self.memory.set_last_mode(conv_id, conv_mode)  # type: ignore[arg-type]
+
+        return {
+            "answer": answer,
+            "retrieved_chunks": srcs,
+            "checked_chunks": srcs,
+            "citations": cits,
+            "guardrail_report": report,
+            "response_provenance": prov,
+            "conversation_mode": conv_mode,
+            "uses_conversation_context": True,
+            "skip_retrieval": True,
+            "retrieval_executed": False,
+            "dense_search_executed": False,
+            "bm25_executed": False,
+            "reranking_executed": False,
+            "document_context_injected": bool(cits),
+            "evidence_gate_executed": False,
+            "fallback_executed": False,
+            "fallback_type": "none",
+            "generation_route": gen_route,
+            "response_format": "text",
+            "general_ai_leak_detected": False,
+            "suggested_follow_ups": [],
+            "execution_trace": trace,
+        }
+
+    async def _node_ambiguous_clarification(self, state: RAGGraphState) -> Dict[str, Any]:
+        """Ask a concise clarification question when multiple earlier answers match ambiguously."""
+        return await self._node_historical_citation_response(state)
+
     async def _node_query_router(self, state: RAGGraphState) -> Dict[str, Any]:
         """Classify user intent between general conversational AI and grounded RAG."""
         query = state.get("sanitized_query") or state["query"]
@@ -353,6 +512,7 @@ class RAGWorkflowOrchestrator:
         conv_id = state.get("conversation_id", "default")
         last_mode = state.get("cached_last_mode") or self.memory.get_last_mode(conv_id)
         tid = state.get("trace_id")
+        resolution = state.get("conversation_resolution")
 
         policy = resolve_mode_policy(
             state.get("knowledge_mode"), omitted_default="hybrid_knowledge"
@@ -400,6 +560,7 @@ class RAGWorkflowOrchestrator:
                     cached_last_mode=last_mode,  # type: ignore[arg-type]
                     is_llm_live=effective_llm.is_live,
                     knowledge_mode=knowledge_mode,
+                    resolution=resolution,
                 )
         else:
             decision = self.router.classify(
@@ -410,18 +571,33 @@ class RAGWorkflowOrchestrator:
                 cached_last_mode=last_mode,  # type: ignore[arg-type]
                 is_llm_live=effective_llm.is_live,
                 knowledge_mode=knowledge_mode,
+                resolution=resolution,
             )
 
         trace = list(state.get("execution_trace", []))
         trace.append(f"route:{decision.mode}:{decision.reason}")
+        uses_ctx = bool(
+            decision.uses_conversation_context
+            or (resolution is not None and resolution.uses_conversation_context)
+        )
+        trace.append("conversation_context:used" if uses_ctx else "conversation_context:omitted")
+        skip_ret = (
+            True
+            if (
+                not policy.retrieval_enabled
+                or decision.skip_retrieval
+                or decision.reason in ("historical_citation_lookup", "ambiguous_reference_clarification")
+            )
+            else False
+        )
         return {
             "knowledge_mode": knowledge_mode,
             "conversation_mode": decision.mode,
             "route_reason": decision.reason,
-            "skip_retrieval": True if not policy.retrieval_enabled else decision.skip_retrieval,
-            "explicit_doc_intent": False if not policy.retrieval_enabled else decision.explicit_doc_intent,
+            "skip_retrieval": skip_ret,
+            "explicit_doc_intent": False if (not policy.retrieval_enabled and decision.reason != "historical_citation_lookup") else decision.explicit_doc_intent,
             "allow_general_fallback": False if not policy.general_ai_fallback_allowed else decision.allow_general_fallback,
-            "uses_conversation_context": decision.uses_conversation_context,
+            "uses_conversation_context": uses_ctx,
             "execution_trace": trace,
         }
 
@@ -868,6 +1044,15 @@ class RAGWorkflowOrchestrator:
         else:
             retrieved_chunks = await _do_search()
 
+        hist_sources = list(state.get("historical_sources") or [])
+        if state.get("is_previous_answer_elaboration") and hist_sources:
+            retrieved_chunks = merge_verified_and_retrieved_chunks(
+                hist_sources,
+                retrieved_chunks,
+                limit=max(eff_multi_k, 8),
+            )
+            trace.append(f"historical_sources:retained={len(hist_sources)}")
+
         stale_note: Optional[str] = None
         if provenance is not None:
             ev_check = await anyio.to_thread.run_sync(
@@ -1310,6 +1495,14 @@ class RAGWorkflowOrchestrator:
             tenant_user_id=state.get("user_id", "default"),
             provenance=provenance_obj,
         )
+        conv_id = state.get("conversation_id", "default")
+        self.memory.attach_last_turn_metadata(
+            conv_id,
+            citations=citations,
+            sources=chunks,
+            knowledge_mode=knowledge_mode,
+            response_mode=response_mode,
+        )
 
         return {
             "citations": citations,
@@ -1341,6 +1534,11 @@ class RAGWorkflowOrchestrator:
         input_state.setdefault("force_rag", False)
         input_state.setdefault("skip_follow_up_generation", False)
         input_state.setdefault("uses_conversation_context", False)
+        input_state.setdefault("replace_message_id", None)
+        input_state.setdefault("conversation_resolution", None)
+        input_state.setdefault("historical_citations", [])
+        input_state.setdefault("historical_sources", [])
+        input_state.setdefault("is_previous_answer_elaboration", False)
         input_state.setdefault("generation_llm", None)
         input_state.setdefault("retrieval_executed", False)
         input_state.setdefault("dense_search_executed", False)

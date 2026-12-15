@@ -8,7 +8,7 @@ document-specific requests and corpus-backed follow-ups.
 
 from dataclasses import dataclass
 import re
-from typing import List, Literal, Optional
+from typing import Any, List, Literal, Optional
 
 from app.core.logging import get_logger
 from app.core.knowledge_mode import normalize_knowledge_mode
@@ -122,13 +122,17 @@ _IDENTITY_PATTERN = re.compile(
 _ANAPHORIC_FOLLOWUP_PATTERN = re.compile(
     r"\b("
     r"he|him|his|she|her|hers|it|its|they|them|their|theirs|"
-    r"above|previous|earlier|elaborate|another|more|further"
+    r"this\s+(?:answer|response|reply|explanation|statement|claim|point|info|information)|"
+    r"that\s+(?:answer|response|reply|explanation|statement|claim|point|info|information)|"
+    r"above|previous|earlier|preceding|elaborate|another|more|further|simpler|rephrase|clarify"
     r")\b|"
+    r"\b(?:which|what)\s+(?:page(?:\s+number)?s?|pages?|document|file|source|citation)s?\b.*?\b(?:this|that|previous|earlier|you|used?|cited?|retrieved?)\b|"
+    r"\bwhere\s+(?:did|do)\s+you\s+(?:get|find|retrieve|pull|cite)\b|"
     r"^\s*(?:and|also|what\s+about|how\s+about|how\s+so|why\s+is\s+(?:that|it|this)|why\s+do\s+we\s+need|"
     r"what\s+are\s+(?:its|their|the)\s+(?:limitations|benefits|advantages|disadvantages|pros|cons)|"
-    r"can\s+you\s+(?:expand|elaborate|explain\s+(?:it|this|that|in\s+detail|more)|summarize\s+(?:it|this|that)|convert\s+(?:it|this|that))|"
+    r"can\s+you\s+(?:expand|elaborate|explain\s+(?:it|this|that|in\s+detail|in\s+simpler|more|the\s+(?:first|second|third))|summarize\s+(?:it|this|that)|convert\s+(?:it|this|that))|"
     r"give\s+(?:me\s+)?(?:a\s+)?(?:detailed\s+explanation|an?\s+(?:practical\s+)?example|more\s+details?|json|summary)|"
-    r"explain\s+(?:it|this|that|in\s+detail|more|further|in\s+simple)|"
+    r"explain\s+(?:it|this|that|your\s+previous|in\s+detail|more|further|in\s+simple|in\s+simpler)|"
     r"(?:return|output|convert|format|show)\s+(?:it|this|that|the\s+above)\b|"
     r"did\s+(?:he|she|they|it))\b",
     flags=re.IGNORECASE,
@@ -256,18 +260,39 @@ class QueryRouter:
         cached_last_mode: Optional[ConversationModeType] = None,
         is_llm_live: bool = True,
         knowledge_mode: Optional[KnowledgeModeType] = None,
+        resolution: Optional[Any] = None,
     ) -> RouteDecision:
-        """Route a query deterministically honoring Strict, Hybrid Knowledge, and General AI modes."""
+        """Route a query deterministically honoring Strict, Hybrid Knowledge, General AI modes, and resolved context."""
         cleaned = (query or "").strip()
         policy = resolve_mode_policy(
             knowledge_mode, omitted_default="hybrid_knowledge"
         )
         effective_mode: KnowledgeModeType = policy.mode
+        ref_type = getattr(resolution, "reference_type", None) if resolution is not None else None
+        if ref_type in ("historical_citation_lookup", "ambiguous_reference"):
+            return RouteDecision(
+                mode="rag" if ref_type == "historical_citation_lookup" else "general_chat",
+                reason=(
+                    "historical_citation_lookup"
+                    if ref_type == "historical_citation_lookup"
+                    else "ambiguous_reference_clarification"
+                ),
+                skip_retrieval=True,
+                explicit_doc_intent=bool(ref_type == "historical_citation_lookup"),
+                allow_general_fallback=False,
+                intent_category="followup",
+                confidence=1.0,
+                uses_conversation_context=True,
+            )
+
         cleaned_for_doc_check = _FORMAT_PHRASE_STRIP_RE.sub(" ", cleaned)
         explicit_doc_pattern_match = bool(_EXPLICIT_DOC_PATTERN.search(cleaned_for_doc_check))
         explicit_document_request = selected_document or explicit_doc_pattern_match
         has_corpus_cue = bool(_RAGVION_CORPUS_PATTERN.search(cleaned))
-        has_followup_cue = self.needs_conversation_context(cleaned, history=history)
+        has_followup_cue = bool(
+            (resolution is not None and getattr(resolution, "reference_detected", False))
+            or self.needs_conversation_context(cleaned, history=history)
+        )
         has_general_knowledge_cue = bool(_GENERAL_KNOWLEDGE_PATTERN.search(cleaned))
         has_explicit_user_document_reference = bool(
             _EXPLICIT_USER_DOCUMENT_REFERENCE_PATTERN.search(cleaned)

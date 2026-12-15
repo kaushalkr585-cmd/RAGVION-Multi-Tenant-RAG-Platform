@@ -27,7 +27,9 @@ def detect_comparison_or_compound_query(query: str) -> bool:
         return False
     if _COMPARISON_TRIGGER_RE.search(cleaned):
         return True
-    if cleaned.count("?") >= 2:
+    # Count distinct interrogative clauses (ignore emphatic double/triple question marks like "page number ??")
+    question_clauses = [q.strip() for q in re.findall(r"[^?]+\?+", cleaned) if len(re.findall(r"\b\w+\b", q)) >= 2]
+    if len(question_clauses) >= 2:
         return True
     return False
 
@@ -105,11 +107,20 @@ class QueryTransformer:
         Returns:
             Standalone rewritten search query.
         """
+        from app.intelligence.conversation_context import resolve_conversation_context
         from app.intelligence.response_intelligence import analyze_response_intent
 
         raw_query = (query or "").strip()
         spec = analyze_response_intent(raw_query)
         subject_query = spec.retrieval_query or raw_query
+
+        if history:
+            resolution = resolve_conversation_context(query=raw_query, history=history)
+            if resolution.reference_type == "historical_citation_lookup":
+                return (
+                    resolution.rewritten_standalone_query
+                    or "Identify the original source document and page number cited in the immediately preceding assistant response."
+                )
 
         if not history:
             return subject_query if subject_query and subject_query != raw_query else raw_query
@@ -176,6 +187,15 @@ class QueryTransformer:
         needs_topic_carryover = bool(words.intersection(pronouns)) or spec.is_follow_up_instruction
 
         if needs_topic_carryover and history:
+            from app.intelligence.conversation_context import resolve_conversation_context
+
+            resolution = resolve_conversation_context(query=query, history=history)
+            if resolution.reference_type == "historical_citation_lookup":
+                return (
+                    resolution.rewritten_standalone_query
+                    or "Identify the original source document and page number cited in the immediately preceding assistant response."
+                )
+
             # Find most recent substantive user topic (skipping pure follow-up directives like "Elaborate")
             user_msgs = [m.content.strip() for m in history if m.role == "user" and m.content.strip()]
             chosen_topic = ""
@@ -187,13 +207,19 @@ class QueryTransformer:
                         break
             if not chosen_topic and user_msgs:
                 chosen_topic = user_msgs[-1].strip().rstrip("?")
+            assistant_anchor = ""
+            if resolution.referenced_message_text:
+                assistant_anchor = resolution.referenced_message_text.strip().rstrip("?")[:140]
             if chosen_topic:
                 subj = (spec.retrieval_query or "").strip().rstrip("?")
                 if not subj or subj.lower() == query.lower() and spec.is_follow_up_instruction:
                     # Pure meta instruction like "Give me a detailed explanation"
                     if len(subj.split()) <= 5 and not set(re.findall(r"\b[a-z]{4,}\b", subj.lower())) - {"give", "detailed", "explanation", "explain", "detail", "more", "example", "examples", "python", "json", "simple", "words", "summary", "summarize", "why", "need"}:
-                        return chosen_topic
-                return f"{chosen_topic} - {subj or query}".strip()
+                        return f"{chosen_topic} ({assistant_anchor})" if assistant_anchor else chosen_topic
+                combined_topic = f"{chosen_topic} ({assistant_anchor})" if assistant_anchor else chosen_topic
+                return f"{combined_topic} - {subj or query}".strip()
+            if assistant_anchor:
+                return f"{assistant_anchor} - {spec.retrieval_query or query}".strip()
         return spec.retrieval_query or query
 
     async def decompose_query(self, query: str) -> List[str]:

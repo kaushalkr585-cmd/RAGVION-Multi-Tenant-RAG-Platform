@@ -247,6 +247,17 @@ export interface ChatThreadItem {
 
 export type ChatMessage = ChatThreadItem;
 
+export interface ChatHistoryItem {
+  role: "user" | "assistant";
+  content: string;
+  message_id?: string | null;
+  citations?: CitationItem[];
+  sources?: RetrievedChunk[];
+  knowledge_mode?: KnowledgeMode | null;
+  response_mode?: string | null;
+  created_at?: string | null;
+}
+
 export interface ChatSession {
   id: string;
   workspaceId?: string;

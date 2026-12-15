@@ -24,13 +24,60 @@ ConversationModeType = Literal["general_chat", "rag"]
 SourceType = Literal["document", "general_knowledge", "conversation_context"]
 
 
+class RetrievedChunk(BaseModel):
+    """Context chunk returned by retrieval with relevance score and attribution."""
+
+    chunk_id: str = Field(..., description="Unique chunk UUID")
+    document_id: str = Field(..., description="Originating document UUID")
+    text: str = Field(..., description="Sanitized text passage")
+    score: float = Field(
+        ...,
+        description="Relevance score (Cosine similarity, BM25, RRF, or Cross-Encoder logit)",
+    )
+    dense_score: Optional[float] = Field(
+        default=None,
+        description="Preserved underlying Qdrant cosine similarity score across fusion/reranking",
+    )
+    filename: str = Field(..., description="Source document filename")
+    page_number: Optional[int] = Field(
+        default=None, description="Page number where passage originates"
+    )
+    chunk_index: int = Field(
+        ..., description="Position index of chunk within the original document"
+    )
+    retrieval_method: Optional[str] = Field(
+        default="dense",
+        description="Method that produced or finalized the score: 'dense', 'bm25', 'rrf', or 'cross_encoder'",
+    )
+
+
 class ChatMessage(BaseModel):
-    """Dialogue turn in a multi-turn conversation session."""
+    """Dialogue turn in a multi-turn conversation session with optional citation inheritance."""
 
     role: Literal["user", "assistant", "system"] = Field(
         ..., description="Speaker role"
     )
     content: str = Field(..., min_length=1, description="Text message content")
+    message_id: Optional[str] = Field(
+        default=None, description="Persisted message UUID when available"
+    )
+    citations: List[CitationItem] = Field(
+        default_factory=list,
+        description="Structured historical citations associated with this message",
+    )
+    sources: List[RetrievedChunk] = Field(
+        default_factory=list,
+        description="Persisted retrieved passages associated with this message",
+    )
+    knowledge_mode: Optional[KnowledgeModeType] = Field(
+        default=None, description="Effective knowledge mode used for this message"
+    )
+    response_mode: Optional[str] = Field(
+        default=None, description="Response classification e.g. DOCUMENT_GROUNDED or GENERAL_KNOWLEDGE"
+    )
+    created_at: Optional[str] = Field(
+        default=None, description="ISO timestamp when the message was persisted"
+    )
 
 
 class GenerationConfig(BaseModel):
@@ -136,33 +183,6 @@ class ChatRequest(BaseModel):
     variant_override: Optional[str] = Field(
         default=None,
         description="Optional manual variant override for QA and A/B verification",
-    )
-
-
-class RetrievedChunk(BaseModel):
-    """Context chunk returned by retrieval with relevance score and attribution."""
-
-    chunk_id: str = Field(..., description="Unique chunk UUID")
-    document_id: str = Field(..., description="Originating document UUID")
-    text: str = Field(..., description="Sanitized text passage")
-    score: float = Field(
-        ...,
-        description="Relevance score (Cosine similarity, BM25, RRF, or Cross-Encoder logit)",
-    )
-    dense_score: Optional[float] = Field(
-        default=None,
-        description="Preserved underlying Qdrant cosine similarity score across fusion/reranking",
-    )
-    filename: str = Field(..., description="Source document filename")
-    page_number: Optional[int] = Field(
-        default=None, description="Page number where passage originates"
-    )
-    chunk_index: int = Field(
-        ..., description="Position index of chunk within the original document"
-    )
-    retrieval_method: Optional[str] = Field(
-        default="dense",
-        description="Method that produced or finalized the score: 'dense', 'bm25', 'rrf', or 'cross_encoder'",
     )
 
 

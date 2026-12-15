@@ -18,6 +18,7 @@ import {
   writeBootstrapSnapshot,
 } from "@/lib/conversationCache";
 import { recordPerfMetric } from "@/lib/perfTelemetry";
+import { serializeThreadHistory } from "@/lib/provenance";
 import { reconcileEvaluationSnapshot, normalizeLifecycleStatus } from "@/lib/evaluationSync";
 import { evaluationWatcher } from "@/lib/evaluationWatcher";
 import { useTheme } from "@/components/ThemeProvider";
@@ -44,6 +45,7 @@ import {
 import {
   ActiveTab,
   BenchmarkRunResponse,
+  ChatHistoryItem,
   ChatSession,
   ChatThreadItem,
   ChunkingStrategy,
@@ -2400,7 +2402,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     overridePrompt?: string,
     options: {
       replaceMessageId?: string;
-      historyOverride?: { role: "user" | "assistant"; content: string }[];
+      historyOverride?: ChatHistoryItem[];
       selectedContext?: string;
       suggestionEvidence?: import("@/lib/types").SuggestionProvenanceInput;
       knowledgeModeOverride?: KnowledgeMode;
@@ -2443,10 +2445,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
       streamStageId: "request_received",
     };
     const currentThread = messagesByIdRef.current[targetConvId] || EMPTY_THREAD;
-    const existingHistory = options.historyOverride ?? currentThread
-      .filter((m) => !m.errorMessage && m.content.trim())
-      .slice(-8)
-      .map((m) => ({ role: m.role, content: m.content }));
+    const existingHistory = options.historyOverride ?? serializeThreadHistory(currentThread, 8);
 
     try {
       const needsNewConversation = (!targetConvId || targetConvId === "draft") && !options.replaceMessageId;
@@ -2892,10 +2891,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     if (!activeSessionId || currentMessages.length === 0) throw new Error("Open a conversation before editing a message.");
     const messageIndex = currentMessages.findIndex((message) => message.id === messageId && message.role === "user");
     if (messageIndex < 0) throw new Error("This message is no longer available.");
-    const history = currentMessages.slice(0, messageIndex)
-      .filter((message) => !message.errorMessage && message.content.trim())
-      .slice(-8)
-      .map((message) => ({ role: message.role, content: message.content }));
+    const history = serializeThreadHistory(currentMessages.slice(0, messageIndex), 8);
     const selectedContextForMessage = currentMessages[messageIndex].selectedContext;
     submittingRef.current = true;
     try {
