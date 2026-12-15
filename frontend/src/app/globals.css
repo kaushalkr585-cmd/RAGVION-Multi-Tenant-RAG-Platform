@@ -257,8 +257,56 @@ html.dark {
   100% { background-position: -200% 0; }
 }
 
+@keyframes ragvion-greeting-word {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 7px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ragvion-greeting-subtext {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ragvion-greeting-accent {
+  0% {
+    opacity: 0.45;
+    transform: scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
 .ragvion-msg-enter {
   animation: ragvion-msg-enter var(--motion-duration-message) var(--motion-ease-out) both;
+}
+
+.ragvion-greeting-word {
+  display: inline-block;
+  will-change: opacity, transform;
+  animation: ragvion-greeting-word 360ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.ragvion-greeting-subtext {
+  will-change: opacity, transform;
+  animation: ragvion-greeting-subtext 340ms cubic-bezier(0.16, 1, 0.3, 1) 120ms both;
+}
+
+.ragvion-greeting-accent {
+  animation: ragvion-greeting-accent 420ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .ragvion-section-reveal {
@@ -490,6 +538,9 @@ button.ragvion-card-interactive:active:not(:disabled) {
   .assistant-stream-enter,
   .feedback-popover,
   .ragvion-msg-enter,
+  .ragvion-greeting-word,
+  .ragvion-greeting-subtext,
+  .ragvion-greeting-accent,
   .ragvion-section-reveal,
   .ragvion-thread-enter,
   .ragvion-view-enter,

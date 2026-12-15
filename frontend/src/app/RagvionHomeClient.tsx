@@ -292,11 +292,14 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
   documentsRef.current = documents;
   const [documentsLoading, setDocumentsLoading] = useState(false);
 
-  // Conversation-History Initialization & Background Refresh Lifecycle (Decoupled from Auth & Docs)
+  // Conversation-History Initialization & Background Refresh Lifecycle (Decoupled from Auth, Greeting & Docs)
   const [conversationInitStatus, setConversationInitStatus] = useState<ConversationInitStatus>("idle");
   const [conversationInitError, setConversationInitError] = useState<string | null>(null);
   const [conversationRefreshStatus, setConversationRefreshStatus] = useState<ConversationRefreshStatus>("idle");
   const [, setConversationRefreshError] = useState<string | null>(null);
+  const conversationInitialized =
+    authStatus !== "loading" &&
+    (!isAuthenticated || conversationInitStatus === "ready" || conversationInitStatus === "error");
   const conversationListSeqRef = useRef(0);
   const documentsLoadSeqRef = useRef(0);
   const authUserIdRef = useRef("");
@@ -1691,6 +1694,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     if (!isAuthenticated || wsId === activeWorkspaceIdRef.current) return;
     loadedConversationIdsRef.current.clear();
     setActiveSessionId("");
+    setGreetingSessionKey(`draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
     setSearchSessions(null);
     activeWorkspaceIdRef.current = wsId;
     setActiveWorkspaceId(wsId);
@@ -3262,6 +3266,8 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
         {activeTab === "ask" && (
           <UnifiedAskView
             isGuest={isGuest}
+            authStatus={authStatus}
+            conversationInitialized={conversationInitialized}
             activeSession={activeSession}
             isConversationLoading={conversationLoadingId === activeSessionId}
             hasOlderMessages={Boolean(

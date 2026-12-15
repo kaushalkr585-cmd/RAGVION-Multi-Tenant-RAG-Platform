@@ -28,16 +28,16 @@ import { knowledgeModeTraceLabel } from "@/lib/knowledgeMode";
 import { DocumentPreviewModal } from "./DocumentPreviewModal";
 import { UserMessage } from "./UserMessage";
 import { AssistantMessage } from "./AssistantMessage";
-import { RagvionLogo } from "./shared/RagvionLogo";
 import { SelectionContextPreview } from "./SelectionContextPreview";
 import { TextSelectionAction } from "./TextSelectionAction";
+import { DynamicGreeting as DynamicGreetingBanner } from "./DynamicGreeting";
 import {
+  AuthSettledStatus,
   DynamicGreeting,
-  GREETING_SUBTITLE,
-  GreetingPeriod,
-  getGreetingPeriodForHour,
   getMsUntilNextGreetingTransition,
-  selectDynamicGreeting,
+  markSessionGreetingAnimationCompleted,
+  resolveGreetingLifecycleStep,
+  subscribeGreetingHistorySync,
 } from "@/lib/greetings";
 import {
   EMPTY_SUGGESTION_ROTATION_COUNT,
@@ -50,6 +50,8 @@ import {
 
 interface UnifiedAskViewProps {
   isGuest: boolean;
+  authStatus?: AuthSettledStatus;
+  conversationInitialized?: boolean;
   activeSession: ChatSession;
   isConversationLoading?: boolean;
   hasOlderMessages?: boolean;
@@ -104,6 +106,8 @@ const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffec
 
 export function UnifiedAskView({
   isGuest,
+  authStatus = "authenticated",
+  conversationInitialized = true,
   activeSession,
   isConversationLoading = false,
   hasOlderMessages = false,
@@ -153,8 +157,15 @@ export function UnifiedAskView({
   const [previewDoc, setPreviewDoc] = useState<ManagedDocument | null>(null);
   const [showJumpToPresent, setShowJumpToPresent] = useState(false);
 
-  // Hydration-safe mounting & dynamic browser-local greeting state
+  // Three independent lifecycle states: greetingInitialized, conversationInitialized (prop), greetingAnimationCompleted
   const [emptyRotationIndex, setEmptyRotationIndex] = useState(0);
+  const [greetingInitialized, setGreetingInitialized] = useState<boolean>(() =>
+    Boolean(initialGreeting)
+  );
+  const [greetingAnimationCompleted, setGreetingAnimationCompleted] = useState<boolean>(() =>
+    Boolean(initialGreeting)
+  );
+  const [animationRunId, setAnimationRunId] = useState<number>(0);
   const [greeting, setGreeting] = useState<DynamicGreeting | null>(() => initialGreeting ?? null);
 
   // Derive 4 balanced empty-state suggestions across all 3 categories locally
@@ -202,73 +213,80 @@ export function UnifiedAskView({
   const stableThreadSwitchKey = stableThreadSwitchKeyRef.current.key;
 
   const selectedFiles = documents.filter((d) => d.selected && d.status === "completed");
+  const completedDocsCount = documents.filter((d) => d.status === "completed").length;
+  const completedDocsCountRef = useRef<number>(completedDocsCount);
+  completedDocsCountRef.current = completedDocsCount;
+  const hasResearchActivityRef = useRef<boolean>(false);
+  hasResearchActivityRef.current =
+    completedDocsCount >= 2 || (suggestionMode === "ready" && documentSuggestions.length > 0);
   const isLanding = activeSession.messages.length === 0 && !isConversationLoading;
   const lastShownHeadlineRef = useRef<string | null>(initialGreeting?.headline ?? null);
-  const resolvedGreetingRef = useRef<{
-    sessionKey: string;
-    period: GreetingPeriod;
-    clientSeed: string;
-    greeting: DynamicGreeting;
-  } | null>(null);
+  const activeSessionIdRef = useRef<string>(activeSession.id);
+  activeSessionIdRef.current = activeSession.id;
+  const activeMsgLenRef = useRef<number>(activeSession.messages.length);
+  activeMsgLenRef.current = activeSession.messages.length;
+  const isConvLoadingRef = useRef<boolean>(isConversationLoading);
+  isConvLoadingRef.current = isConversationLoading;
 
-  const createEphemeralGreetingSeed = useCallback((baseKey: string) => {
-    if (typeof window !== "undefined" && window.crypto?.getRandomValues) {
-      const buf = new Uint32Array(2);
-      window.crypto.getRandomValues(buf);
-      return `${baseKey}:${buf[0].toString(36)}-${buf[1].toString(36)}`;
-    }
-    return `${baseKey}:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const handleGreetingAnimationComplete = useCallback(
+    (runId: number) => {
+      markSessionGreetingAnimationCompleted(greetingSessionKey, runId);
+      setGreetingAnimationCompleted(true);
+    },
+    [greetingSessionKey]
+  );
+
+  // Sync cross-tab greeting history updates cleanly without regenerating locked greetings
+  useEffect(() => {
+    return subscribeGreetingHistorySync(() => {});
   }, []);
 
   const syncGreeting = useCallback(() => {
-    const now = new Date();
-    const currentPeriod = getGreetingPeriodForHour(now.getHours());
-    const cached = resolvedGreetingRef.current;
+    const result = resolveGreetingLifecycleStep({
+      authStatus,
+      greetingSessionKey,
+      activeSessionId: activeSessionIdRef.current,
+      hasActiveMessages: activeMsgLenRef.current > 0,
+      isConversationLoading: isConvLoadingRef.current,
+      uploadedDocumentCount: completedDocsCountRef.current,
+      hasResearchActivity: hasResearchActivityRef.current,
+      lastShownHeadline: lastShownHeadlineRef.current,
+    });
 
-    // Keep the chosen headline steady on tab focus / timer wakes within the same sessionKey
-    // and time-of-day period, while recalculating immediately on refresh, New Chat, or boundary crossing.
-    if (
-      cached &&
-      cached.sessionKey === greetingSessionKey &&
-      cached.period === currentPeriod
-    ) {
-      const steady = cached.greeting;
-      setGreeting((prev) =>
-        prev && prev.headline === steady.headline && prev.subtext === steady.subtext
-          ? prev
-          : steady
-      );
+    const { snapshot } = result;
+    if (result.status === "returning_conversation" || result.status === "waiting_auth") {
+      setGreetingInitialized((prev) => (prev ? false : prev));
+      setGreetingAnimationCompleted((prev) => (prev ? false : prev));
       return;
     }
 
-    const clientSeed =
-      cached && cached.sessionKey === greetingSessionKey
-        ? cached.clientSeed
-        : createEphemeralGreetingSeed(greetingSessionKey);
+    if (snapshot.activeGreeting) {
+      lastShownHeadlineRef.current = snapshot.activeGreeting.headline;
+    }
 
-    const next = selectDynamicGreeting({
-      date: now,
-      sessionKey: clientSeed,
-      excludeHeadline: lastShownHeadlineRef.current,
-    });
-
-    resolvedGreetingRef.current = {
-      sessionKey: greetingSessionKey,
-      period: currentPeriod,
-      clientSeed,
-      greeting: next,
-    };
-    lastShownHeadlineRef.current = next.headline;
-
-    setGreeting((prev) =>
-      prev && prev.headline === next.headline && prev.subtext === next.subtext
-        ? prev
-        : next
+    setGreetingInitialized((prev) =>
+      prev === snapshot.greetingInitialized ? prev : snapshot.greetingInitialized
     );
-  }, [greetingSessionKey, createEphemeralGreetingSeed]);
+    setGreetingAnimationCompleted((prev) =>
+      prev === snapshot.greetingAnimationCompleted ? prev : snapshot.greetingAnimationCompleted
+    );
+    setAnimationRunId((prev) =>
+      prev === snapshot.animationRunId ? prev : snapshot.animationRunId
+    );
+    setGreeting((prev) => {
+      const next = snapshot.activeGreeting;
+      if (!next) return null;
+      return prev &&
+        prev.id === next.id &&
+        prev.headline === next.headline &&
+        prev.subtext === next.subtext
+        ? prev
+        : next;
+    });
+  }, [authStatus, greetingSessionKey]);
 
-  // Synchronously resolve the browser-local greeting before paint on homepage mount,
-  // New Chat, returning to Ask, and keep it updated across time boundaries without animation.
+  // Wait for auth settlement cleanly, lock once per workspace/New Chat session,
+  // and update only across time-of-day boundary transitions without replaying animations.
   useIsomorphicLayoutEffect(() => {
     if (!isLanding || !greetingSessionKey) return;
     let timerId: number | null = null;
@@ -298,7 +316,7 @@ export function UnifiedAskView({
       document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
       window.removeEventListener("focus", handleVisibilityOrFocus);
     };
-  }, [isLanding, greetingSessionKey, syncGreeting]);
+  }, [isLanding, authStatus, greetingSessionKey, syncGreeting]);
 
   useEffect(() => {
     pendingInitialScrollSessionRef.current = activeSession.id || null;
@@ -652,25 +670,17 @@ export function UnifiedAskView({
       <div className="flex-1 min-w-0 min-h-0 flex flex-col">
         {isLanding ? (
           /* NEW CHAT LANDING SCREEN — Centered inside available main workspace */
-          <main className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-3.5 sm:px-6 pb-8 sm:pb-12 pt-4 sm:pt-6">
-            <div className="w-full max-w-[720px] mx-auto text-center mb-5 sm:mb-7 md:mb-9 h-[248px] sm:h-[274px] shrink-0 flex flex-col justify-center">
-              <div className="w-full flex flex-col items-center gap-2.5 sm:gap-3.5">
-                <div
-                  aria-hidden="true"
-                  className="w-11 h-11 shrink-0 flex items-center justify-center mb-1 sm:mb-2"
-                >
-                  <RagvionLogo showWordmark={false} size="xl" />
-                </div>
-                <div className="w-full min-w-0 max-w-[600px] mx-auto text-center">
-                  <h1 className="font-display font-light text-[26px] sm:text-3xl md:text-[42px] leading-[1.3] tracking-[-0.02em] text-ink m-0 [overflow-wrap:break-word] [text-wrap:balance] select-text">
-                    {greeting ? greeting.headline : "\u00A0"}
-                  </h1>
-                </div>
-                <p className="text-[13.5px] sm:text-[15px] text-secondary font-sans max-w-[520px] mx-auto leading-relaxed m-0 select-text">
-                  {greeting ? greeting.subtext : GREETING_SUBTITLE}
-                </p>
-              </div>
-            </div>
+          <main
+            className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-3.5 sm:px-6 pb-8 sm:pb-12 pt-4 sm:pt-6"
+            data-conversation-initialized={conversationInitialized ? "true" : "false"}
+          >
+            <DynamicGreetingBanner
+              greeting={greeting}
+              greetingInitialized={greetingInitialized}
+              greetingAnimationCompleted={greetingAnimationCompleted}
+              animationRunId={animationRunId}
+              onAnimationComplete={handleGreetingAnimationComplete}
+            />
 
             {selectedContext && (
               <div className="w-full max-w-[720px] px-1">
