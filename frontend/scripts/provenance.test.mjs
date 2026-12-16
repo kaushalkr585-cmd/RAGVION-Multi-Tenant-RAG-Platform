@@ -14,9 +14,11 @@ const mod = await import(
 const {
   FALLBACK_EXPLANATION_TEXT,
   formatInspectorPageLabel,
+  getResponseTypeBadgeInfo,
   getSourceBadgeInfo,
   isPostRetrievalGeneralFallback,
   resolveResponseAnswerSource,
+  resolveResponseType,
   serializeThreadHistory,
 } = mod;
 
@@ -189,4 +191,82 @@ test("formatInspectorPageLabel never fabricates Page 1 when page metadata is abs
   assert.equal(formatInspectorPageLabel(null), "Document passage");
   assert.equal(formatInspectorPageLabel(undefined), "Document passage");
   assert.equal(formatInspectorPageLabel(0), "Document passage");
+});
+
+test("resolves all 5 response_type badges cleanly without deriving from selected_knowledge_mode", () => {
+  assert.equal(getResponseTypeBadgeInfo("general_conversation").label, "General Conversation");
+  assert.equal(getResponseTypeBadgeInfo("document_grounded").label, "Document Grounded");
+  assert.equal(getResponseTypeBadgeInfo("hybrid_grounded").label, "Hybrid Grounded");
+  assert.equal(getResponseTypeBadgeInfo("general_ai").label, "General AI");
+  assert.equal(getResponseTypeBadgeInfo("insufficient_evidence").label, "Insufficient Evidence");
+  assert.equal(getResponseTypeBadgeInfo(null), null);
+
+  // Casual greeting under Strict Document Mode must render General Conversation, never Document Grounded
+  const greetingUnderStrict = {
+    knowledge_mode_used: "strict_document",
+    selected_knowledge_mode: "document_grounded",
+    response_type: "general_conversation",
+    grounding_status: "not_required",
+    retrieval_performed: false,
+    citations: [],
+    provenance: {
+      answer_source: "GENERAL_KNOWLEDGE",
+      knowledge_mode: "strict_document",
+      selected_knowledge_mode: "document_grounded",
+      response_type: "general_conversation",
+      grounding_status: "not_required",
+      retrieval_performed: false,
+      retrieved_document_references: [],
+      evidence_available: false,
+      general_knowledge_used: false,
+      fallback_reason: "casual_conversation",
+    },
+  };
+  const resolvedGreeting = resolveResponseType(greetingUnderStrict);
+  assert.equal(resolvedGreeting, "general_conversation");
+  assert.equal(getResponseTypeBadgeInfo(resolvedGreeting).label, "General Conversation");
+  assert.equal(isPostRetrievalGeneralFallback(greetingUnderStrict), false);
+});
+
+test("legacy uncited DOCUMENT_GROUNDED messages missing response_type never display misleading Document Grounded badge", () => {
+  const legacyMislabeledGreeting = {
+    knowledge_mode_used: "strict_document",
+    conversation_mode: "rag",
+    citations: [],
+    guardrails: {
+      input_safe: true,
+      unsupported_question: false,
+      is_grounded: true,
+      response_mode: "DOCUMENT_GROUNDED",
+      hallucination_risk: "low",
+      grounding_score: 1.0,
+      violations: [],
+      warnings: [],
+      tenant_user_id: "u1",
+      provenance: {
+        answer_source: "DOCUMENT_GROUNDED",
+        knowledge_mode: "strict_document",
+        retrieved_document_references: [],
+        evidence_available: true,
+        general_knowledge_used: false,
+      },
+    },
+  };
+  assert.equal(resolveResponseType(legacyMislabeledGreeting), null);
+
+  // Legacy genuinely cited response still resolves to document_grounded
+  const legacyCited = {
+    citations: [{ citation_index: 1, chunk_id: "c1", document_id: "d1", filename: "f.pdf", quote_snippet: "q", score: 0.9 }],
+    guardrails: {
+      response_mode: "DOCUMENT_GROUNDED",
+      provenance: {
+        answer_source: "DOCUMENT_GROUNDED",
+        knowledge_mode: "strict_document",
+        retrieved_document_references: [{ filename: "f.pdf", page_numbers: [1], chunk_count: 1 }],
+        evidence_available: true,
+        general_knowledge_used: false,
+      },
+    },
+  };
+  assert.equal(resolveResponseType(legacyCited), "document_grounded");
 });

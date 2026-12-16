@@ -226,6 +226,12 @@ function mapPersistedMessages(messages: any[]): ChatThreadItem[] {
       conversation_mode: message.conversation_mode || "rag",
       source_types: message.source_types || [],
       knowledge_mode_used: message.knowledge_mode_used,
+      selected_knowledge_mode:
+        message.selected_knowledge_mode || message.provenance?.selected_knowledge_mode || null,
+      response_type: message.response_type || message.provenance?.response_type || null,
+      grounding_status: message.grounding_status || message.provenance?.grounding_status || null,
+      retrieval_performed:
+        message.retrieval_performed ?? message.provenance?.retrieval_performed ?? null,
       provenance: message.provenance || message.guardrails?.provenance || null,
       retrieval_count: (message.sources || []).length,
       strategy_used: message.strategy_used || "hybrid",
@@ -2696,6 +2702,13 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                         conversation_mode: meta.conversation_mode || "rag",
                         source_types: meta.source_types || [],
                         knowledge_mode_used: meta.knowledge_mode_used || requestKnowledgeMode,
+                        selected_knowledge_mode:
+                          meta.selected_knowledge_mode || meta.provenance?.selected_knowledge_mode || null,
+                        response_type: meta.response_type || meta.provenance?.response_type || null,
+                        grounding_status:
+                          meta.grounding_status || meta.provenance?.grounding_status || null,
+                        retrieval_performed:
+                          meta.retrieval_performed ?? meta.provenance?.retrieval_performed ?? null,
                         provenance: meta.provenance || meta.guardrails?.provenance || null,
                         retrieval_count: latestSources.length,
                         strategy_used: meta.strategy || strategy,
@@ -2788,6 +2801,13 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                           conversation_mode: meta.conversation_mode || "rag",
                           source_types: meta.source_types || [],
                           knowledge_mode_used: meta.knowledge_mode_used || requestKnowledgeMode,
+                          selected_knowledge_mode:
+                            meta.selected_knowledge_mode || meta.provenance?.selected_knowledge_mode || null,
+                          response_type: meta.response_type || meta.provenance?.response_type || null,
+                          grounding_status:
+                            meta.grounding_status || meta.provenance?.grounding_status || null,
+                          retrieval_performed:
+                            meta.retrieval_performed ?? meta.provenance?.retrieval_performed ?? null,
                           provenance: meta.provenance || meta.guardrails?.provenance || null,
                           retrieval_count: latestSources.length,
                           strategy_used: meta.strategy || strategy,

@@ -11,9 +11,12 @@ from app.core.knowledge_mode import normalize_optional_knowledge_mode
 
 from app.schemas.guardrails import (
     CitationItem,
+    GroundingStatusType,
     GuardrailReport,
     KnowledgeModeType,
     ResponseProvenance,
+    ResponseType,
+    SelectedKnowledgeModeType,
 )
 
 RetrievalStrategyType = Literal["dense", "bm25", "hybrid", "hybrid_rerank"]
@@ -216,6 +219,22 @@ class ChatResponse(BaseModel):
         default="hybrid_knowledge",
         description="Effective knowledge mode applied for this response",
     )
+    selected_knowledge_mode: Optional[SelectedKnowledgeModeType] = Field(
+        default=None,
+        description="Normalized selected user preference: 'document_grounded', 'hybrid_ai', or 'general_ai'",
+    )
+    response_type: Optional[ResponseType] = Field(
+        default=None,
+        description="Actual execution provenance classification: general_conversation | document_grounded | hybrid_grounded | general_ai | insufficient_evidence",
+    )
+    grounding_status: Optional[GroundingStatusType] = Field(
+        default=None,
+        description="Grounding verification status: not_required | grounded | hybrid | insufficient",
+    )
+    retrieval_performed: Optional[bool] = Field(
+        default=None,
+        description="Whether document retrieval actually executed during generation",
+    )
     provenance: Optional[ResponseProvenance] = Field(
         default=None,
         description="Structured provenance metadata identifying answer source, checked documents, evidence availability, and fallback reason.",
@@ -313,6 +332,10 @@ class MessageOut(BaseModel):
     conversation_mode: Optional[ConversationModeType] = None
     source_types: List[SourceType] = Field(default_factory=list)
     knowledge_mode_used: Optional[KnowledgeModeType] = None
+    selected_knowledge_mode: Optional[SelectedKnowledgeModeType] = None
+    response_type: Optional[ResponseType] = None
+    grounding_status: Optional[GroundingStatusType] = None
+    retrieval_performed: Optional[bool] = None
     provenance: Optional[ResponseProvenance] = None
     tokens_used: Optional[int] = None
     latency_ms: Optional[float] = None

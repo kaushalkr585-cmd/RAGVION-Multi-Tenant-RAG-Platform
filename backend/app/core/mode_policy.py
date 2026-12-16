@@ -13,7 +13,12 @@ import re
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
 
 from app.core.logging import get_logger
-from app.schemas.guardrails import KnowledgeModeType
+from app.schemas.guardrails import (
+    GroundingStatusType,
+    KnowledgeModeType,
+    ResponseType,
+    SelectedKnowledgeModeType,
+)
 
 logger = get_logger(__name__)
 
@@ -24,15 +29,27 @@ ComplianceSeverity = Literal["passed", "warning", "critical"]
 ACCEPTED_MODE_ALIASES: Dict[str, KnowledgeModeType] = {
     "strict_docs": "strict_document",
     "strict_document": "strict_document",
+    "document_grounded": "strict_document",
     "strict": "strict_document",
     "strict_doc": "strict_document",
     "document_only": "strict_document",
     "hybrid": "hybrid_knowledge",
+    "hybrid_ai": "hybrid_knowledge",
     "hybrid_knowledge": "hybrid_knowledge",
     "general_ai": "general_ai",
     "general": "general_ai",
     "general_knowledge": "general_ai",
 }
+
+
+def to_selected_knowledge_mode(mode: Optional[str]) -> SelectedKnowledgeModeType:
+    """Convert canonical internal knowledge mode into the API selected_knowledge_mode value."""
+    canonical = resolve_mode_policy(mode, omitted_default="hybrid_knowledge").mode
+    if canonical == "strict_document":
+        return "document_grounded"
+    if canonical == "general_ai":
+        return "general_ai"
+    return "hybrid_ai"
 
 CANONICAL_TO_POLICY_ID: Dict[KnowledgeModeType, ModePolicyId] = {
     "strict_document": "strict_docs",
@@ -310,6 +327,8 @@ def build_mode_telemetry(
     strategy: Optional[str] = None,
     citations_count: int = 0,
     response_mode: Optional[str] = None,
+    response_type: Optional[ResponseType] = None,
+    grounding_status: Optional[GroundingStatusType] = None,
     document_warnings_present: bool = False,
     general_ai_leak_detected: bool = False,
     blocked_by_input_guard: bool = False,
@@ -321,10 +340,12 @@ def build_mode_telemetry(
     )
     payload: Dict[str, Any] = {
         "selected_mode": policy.policy_id,
+        "selected_knowledge_mode": to_selected_knowledge_mode(policy.mode),
         "canonical_mode": policy.mode,
         "policy_id": policy.policy_id,
         "trace_label": policy.trace_label,
         "retrieval_executed": bool(retrieval_executed),
+        "retrieval_performed": bool(retrieval_executed),
         "dense_search_executed": bool(dense_search_executed),
         "bm25_executed": bool(bm25_executed),
         "reranking_executed": bool(reranking_executed),
@@ -344,6 +365,8 @@ def build_mode_telemetry(
         "strategy": strategy,
         "citations_count": int(citations_count),
         "response_mode": response_mode,
+        "response_type": response_type,
+        "grounding_status": grounding_status,
         "document_warnings_present": bool(document_warnings_present),
         "general_ai_leak_detected": bool(general_ai_leak_detected),
         "blocked_by_input_guard": bool(blocked_by_input_guard),
@@ -429,6 +452,8 @@ def evaluate_mode_policy_compliance(telemetry: Dict[str, Any]) -> Dict[str, Any]
         "historical_citation_missing",
         "ambiguous_reference_clarification",
     )
+    is_casual_conversation_route = gen_route == "casual_conversation"
+    allow_skip_strict = is_historical_provenance_route or is_casual_conversation_route
 
     if not blocked:
         if policy.mode == "strict_document":
@@ -456,13 +481,13 @@ def evaluate_mode_policy_compliance(telemetry: Dict[str, Any]) -> Dict[str, Any]
                     "strict_post_insufficient_generation",
                     "Strict Docs violation: Insufficient evidence was followed by non-refusal generation.",
                 )
-            if not retrieval_exec and not is_historical_provenance_route:
+            if not retrieval_exec and not allow_skip_strict:
                 _add(
                     "critical",
                     "strict_retrieval_skipped",
                     "Strict Docs violation: Document retrieval did not execute.",
                 )
-            if not gate_exec and not is_historical_provenance_route:
+            if not gate_exec and not allow_skip_strict:
                 _add(
                     "warning",
                     "strict_evidence_gate_skipped",
@@ -471,7 +496,7 @@ def evaluate_mode_policy_compliance(telemetry: Dict[str, Any]) -> Dict[str, Any]
             if (
                 resp_mode == "DOCUMENT_GROUNDED"
                 and resp_fmt != "json"
-                and not is_historical_provenance_route
+                and not allow_skip_strict
                 and (not citations_enabled or citations_count == 0)
             ):
                 _add(
@@ -525,7 +550,7 @@ def evaluate_mode_policy_compliance(telemetry: Dict[str, Any]) -> Dict[str, Any]
                     "hybrid_general_ai_disabled",
                     "Hybrid violation: General AI knowledge was disabled in Hybrid mode.",
                 )
-            if has_docs is True and not retrieval_exec and not is_historical_provenance_route:
+            if has_docs is True and not retrieval_exec and not allow_skip_strict:
                 _add(
                     "critical",
                     "hybrid_retrieval_silently_skipped",

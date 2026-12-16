@@ -15,10 +15,11 @@ import { ChatMessage, CitationItem, GenerationConfig } from "@/lib/types";
 import { formatMessageTimestamp } from "@/lib/formatMessageTimestamp";
 import {
   FALLBACK_EXPLANATION_TEXT,
-  getSourceBadgeInfo,
+  getResponseTypeBadgeInfo,
   HYBRID_EXPLANATION_TEXT,
   isPostRetrievalGeneralFallback as checkIsGeneralFallback,
   resolveResponseAnswerSource,
+  resolveResponseType,
 } from "@/lib/provenance";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { RagvionLogo } from "./shared/RagvionLogo";
@@ -73,7 +74,8 @@ export const AssistantMessage = React.memo(
   const provenance = meta?.provenance || meta?.guardrails?.provenance || null;
 
   const resolvedAnswerSource = resolveResponseAnswerSource(meta);
-  const activeBadge = getSourceBadgeInfo(resolvedAnswerSource);
+  const resolvedResponseType = resolveResponseType(meta);
+  const activeBadge = getResponseTypeBadgeInfo(resolvedResponseType);
   const isPostRetrievalGeneralFallback = checkIsGeneralFallback(meta);
   const checkedDocNames = (provenance?.retrieved_document_references || [])
     .map((ref) => ref.filename)
@@ -182,6 +184,7 @@ export const AssistantMessage = React.memo(
           {activeBadge && !isStreaming && (
             <span
               className={`ragvion-section-reveal font-sans text-[10.5px] font-medium px-2 py-0.5 rounded-full border ${activeBadge.badgeClass}`}
+              data-response-type={resolvedResponseType || undefined}
               data-answer-source={resolvedAnswerSource || undefined}
               aria-label={`Answer source: ${activeBadge.label}`}
             >
@@ -230,7 +233,7 @@ export const AssistantMessage = React.memo(
             )}
           </div>
         )}
-        {!isStreaming && resolvedAnswerSource === "HYBRID" && (
+        {!isStreaming && (resolvedResponseType === "hybrid_grounded" || resolvedAnswerSource === "HYBRID") && (
           <div
             role="note"
             className="ragvion-banner-enter mb-3 rounded-xl border border-sky-500/20 bg-sky-500/[0.06] px-3.5 py-2 text-[11.5px] text-secondary leading-relaxed"

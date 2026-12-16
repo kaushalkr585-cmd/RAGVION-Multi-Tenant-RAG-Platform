@@ -443,8 +443,25 @@ class GroqLLMClient:
                 "I'm Ragvion, an AI assistant built to help you have natural conversations, "
                 "explore topics, and analyze uploaded documents with grounded citations."
             )
-        if any(k in low for k in ("hi", "hello", "hey", "how are you", "good morning", "good evening")):
-            return "Hey! I'm doing well — how can I help you today?"
+        if any(
+            k in low
+            for k in (
+                "hi",
+                "hello",
+                "hey",
+                "how are you",
+                "good morning",
+                "good afternoon",
+                "good evening",
+                "good night",
+                "good ragvion",
+                "nice ragvion",
+                "great ragvion",
+                "thank you",
+                "thanks",
+            )
+        ):
+            return "Hey! I'm here and ready to help — let me know what you'd like to explore or ask about."
         ctx = f" (continuing from: {history[-2].content[:60]})" if history and len(history) >= 2 else ""
         return f"[Offline Mock Groq Conversational Mode]{ctx}: Here is a general response regarding '{query}'."
 

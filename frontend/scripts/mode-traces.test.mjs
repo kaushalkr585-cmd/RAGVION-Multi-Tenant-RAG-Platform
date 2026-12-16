@@ -234,3 +234,47 @@ test("historical_citation_lookup passes trace compliance across Strict Docs, Hyb
   });
   assert.equal(evaluateTraceCompliance(histGeneral).status, "passed");
 });
+
+test("casual_conversation passes trace compliance under Strict Docs and Hybrid modes", () => {
+  const casualStrict = makeTrace("casual-strict", {
+    selected_mode: "strict_document",
+    effective_mode: "strict_document",
+    policy_id: "strict_docs",
+    retrieval_executed: false,
+    dense_search_executed: false,
+    bm25_executed: false,
+    reranking_executed: false,
+    document_context_injected: false,
+    evidence_gate_executed: false,
+    evidence_sufficiency: "not_applicable",
+    generation_route: "casual_conversation",
+    fallback_executed: false,
+    citations_enabled: false,
+    citations_count: 0,
+    response_mode: "GENERAL_KNOWLEDGE",
+    response_type: "general_conversation",
+    grounding_status: "not_required",
+  });
+  assert.equal(evaluateTraceCompliance(casualStrict).status, "passed");
+
+  const casualHybrid = makeTrace("casual-hybrid", {
+    selected_mode: "hybrid_knowledge",
+    effective_mode: "hybrid_knowledge",
+    policy_id: "hybrid",
+    retrieval_executed: false,
+    dense_search_executed: false,
+    bm25_executed: false,
+    reranking_executed: false,
+    document_context_injected: false,
+    evidence_gate_executed: false,
+    evidence_sufficiency: "not_applicable",
+    generation_route: "casual_conversation",
+    fallback_executed: false,
+    citations_enabled: false,
+    citations_count: 0,
+    response_mode: "GENERAL_KNOWLEDGE",
+    response_type: "general_conversation",
+    grounding_status: "not_required",
+  });
+  assert.equal(evaluateTraceCompliance(casualHybrid).status, "passed");
+});

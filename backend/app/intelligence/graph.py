@@ -15,6 +15,7 @@ from langgraph.graph import END, START, StateGraph
 from app.core.logging import get_logger
 from app.generation.groq_client import GroqLLMClient
 from app.generation.prompt_templates import (
+    CASUAL_CONVERSATION_SYSTEM_PROMPT,
     GENERAL_AI_MODE_SYSTEM_PROMPT,
     build_selected_context_query,
 )
@@ -39,6 +40,7 @@ from app.core.mode_policy import (
     resolve_mode_policy,
     sanitize_history_for_mode,
     strip_general_knowledge_from_strict_answer,
+    to_selected_knowledge_mode,
 )
 from app.intelligence.multi_retrieval import MultiQueryRetriever
 from app.intelligence.conversation_context import (
@@ -49,6 +51,7 @@ from app.intelligence.conversation_context import (
 )
 from app.intelligence.provenance import (
     has_general_knowledge_marker,
+    resolve_response_classification,
     resolve_response_mode,
     resolve_response_provenance,
     resolve_source_types,
@@ -63,7 +66,11 @@ from app.intelligence.response_intelligence import (
     build_format_directive,
     validate_or_repair_json,
 )
-from app.intelligence.router import QueryRouter, RouteDecision
+from app.intelligence.router import (
+    QueryRouter,
+    RouteDecision,
+    is_pure_casual_conversation,
+)
 from app.observability.langfuse import LangfuseObservabilityService
 from app.retrieval.hybrid import HybridRetriever
 from app.schemas.chat import (
@@ -146,6 +153,7 @@ class RAGGraphState(TypedDict):
     conversation_mode: str
     route_reason: Optional[str]
     skip_retrieval: bool
+    is_casual_conversation: bool
     explicit_doc_intent: bool
     allow_general_fallback: bool
     uses_conversation_context: bool
@@ -590,11 +598,16 @@ class RAGWorkflowOrchestrator:
             )
             else False
         )
+        is_casual = bool(
+            not state.get("force_rag", False)
+            and getattr(decision, "is_casual_conversation", False)
+        )
         return {
             "knowledge_mode": knowledge_mode,
             "conversation_mode": decision.mode,
             "route_reason": decision.reason,
             "skip_retrieval": skip_ret,
+            "is_casual_conversation": is_casual,
             "explicit_doc_intent": False if (not policy.retrieval_enabled and decision.reason != "historical_citation_lookup") else decision.explicit_doc_intent,
             "allow_general_fallback": False if not policy.general_ai_fallback_allowed else decision.allow_general_fallback,
             "uses_conversation_context": uses_ctx,
@@ -608,12 +621,21 @@ class RAGWorkflowOrchestrator:
         conv_id = state.get("conversation_id", "default")
         tid = state.get("trace_id")
         trace = list(state.get("execution_trace", []))
-        trace.append("generation:general_chat")
         generation_llm = state.get("generation_llm") or self.llm
         policy = resolve_mode_policy(
             state.get("knowledge_mode"), omitted_default="hybrid_knowledge"
         )
         knowledge_mode: KnowledgeModeType = policy.mode
+        is_casual = bool(
+            state.get("is_casual_conversation", False)
+            or is_pure_casual_conversation(query)
+        )
+        if not policy.general_ai_enabled and not is_casual:
+            return await self._node_unsupported_refusal(state)
+
+        trace.append(
+            "generation:casual_conversation" if is_casual else "generation:general_chat"
+        )
         response_history = (
             sanitize_history_for_mode(history, policy)
             if state.get("uses_conversation_context", False)
@@ -623,7 +645,9 @@ class RAGWorkflowOrchestrator:
             query, state.get("selected_context")
         )
         sys_override = (
-            GENERAL_AI_MODE_SYSTEM_PROMPT if knowledge_mode == "general_ai" else None
+            CASUAL_CONVERSATION_SYSTEM_PROMPT
+            if (is_casual and knowledge_mode != "general_ai")
+            else (GENERAL_AI_MODE_SYSTEM_PROMPT if knowledge_mode == "general_ai" else None)
         )
         intent_spec = analyze_response_intent(
             query,
@@ -677,31 +701,63 @@ class RAGWorkflowOrchestrator:
         )
         self.memory.set_last_mode(conv_id, "general_chat")
 
-        fallback_reason = state.get("route_reason") or "general_chat"
+        fallback_reason = (
+            "casual_conversation"
+            if is_casual
+            else (state.get("route_reason") or "general_chat")
+        )
+        gen_route = (
+            "casual_conversation"
+            if is_casual
+            else ("general_ai_direct" if knowledge_mode == "general_ai" else "hybrid_no_docs_general")
+        )
+        resp_type, ground_status, resp_mode = resolve_response_classification(
+            knowledge_mode=knowledge_mode,
+            conversation_mode="general_chat",
+            unsupported_question=False,
+            source_types=resolve_source_types(
+                conversation_mode="general_chat",
+                answer=answer,
+                verified_document_citations=[],
+                conversation_context_used=state.get("uses_conversation_context", False),
+                execution_trace=trace,
+            ),
+            verified_document_citations=[],
+            answer=answer,
+            evidence_available=False,
+            execution_trace=trace,
+            route_reason=state.get("route_reason"),
+            retrieval_performed=False,
+            is_casual_conversation=is_casual,
+        )
         append_knowledge_mode_trace(
             trace,
             knowledge_mode=knowledge_mode,
-            execution_path="general_ai_direct" if knowledge_mode == "general_ai" else "hybrid_no_docs_general",
+            execution_path=gen_route,
             validation_executed=False,
-            response_classification="GENERAL_KNOWLEDGE",
+            response_classification=resp_mode,
         )
         provenance = resolve_response_provenance(
-            answer_source="GENERAL_KNOWLEDGE",
+            answer_source=resp_mode,
             knowledge_mode=knowledge_mode,
             checked_chunks=[],
             evidence_available=False,
-            general_knowledge_used=True,
+            general_knowledge_used=not is_casual,
             fallback_reason=fallback_reason,
+            selected_knowledge_mode=to_selected_knowledge_mode(knowledge_mode),
+            response_type=resp_type,
+            grounding_status=ground_status,
+            retrieval_performed=False,
         )
         report = GuardrailReport(
             input_safe=state.get("input_safe", True),
             unsupported_question=False,
             is_grounded=True,
-            response_mode="GENERAL_KNOWLEDGE",
+            response_mode=resp_mode,
             hallucination_risk="low",
             grounding_score=1.0,
             violations=state.get("violations", []),
-            warnings=["mode:general_chat"],
+            warnings=["mode:casual_conversation"] if is_casual else ["mode:general_chat"],
             tenant_user_id=state.get("user_id", "default"),
             provenance=provenance,
         )
@@ -724,7 +780,7 @@ class RAGWorkflowOrchestrator:
             "evidence_gate_executed": False,
             "fallback_executed": False,
             "fallback_type": "none",
-            "generation_route": "general_ai_direct" if knowledge_mode == "general_ai" else "hybrid_no_docs_general",
+            "generation_route": gen_route,
             "response_format": intent_spec.format_kind,
             "general_ai_leak_detected": False,
         }
@@ -828,6 +884,10 @@ class RAGWorkflowOrchestrator:
             general_knowledge_used=True,
             fallback_reason=fallback_reason,
             evidence_assessment=assessment,
+            selected_knowledge_mode=to_selected_knowledge_mode(knowledge_mode),
+            response_type="general_ai",
+            grounding_status="not_required",
+            retrieval_performed=bool(state.get("retrieval_executed", False)),
         )
         report = GuardrailReport(
             input_safe=state.get("input_safe", True),
@@ -1236,6 +1296,10 @@ class RAGWorkflowOrchestrator:
             general_knowledge_used=False,
             fallback_reason=reason,
             evidence_assessment=state.get("evidence_assessment"),
+            selected_knowledge_mode=to_selected_knowledge_mode(knowledge_mode),
+            response_type="insufficient_evidence",
+            grounding_status="insufficient",
+            retrieval_performed=bool(state.get("retrieval_executed", False)),
         )
         report = GuardrailReport(
             input_safe=True,
@@ -1434,6 +1498,13 @@ class RAGWorkflowOrchestrator:
                 and not has_gen_marker
             )
         )
+        knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
+            state.get("knowledge_mode"), default="hybrid_knowledge"
+        )
+        retrieval_performed = bool(state.get("retrieval_executed", True))
+        strict_json_grounded = bool(
+            intent_spec.strict_json_only and output_val.is_grounded and len(chunks) > 0
+        )
         source_types = resolve_source_types(
             conversation_mode="rag",
             answer=answer,
@@ -1441,7 +1512,8 @@ class RAGWorkflowOrchestrator:
             conversation_context_used=state.get("uses_conversation_context", False),
             execution_trace=trace,
         )
-        response_mode = resolve_response_mode(
+        resp_type, ground_status, response_mode = resolve_response_classification(
+            knowledge_mode=knowledge_mode,
             conversation_mode="rag",
             unsupported_question=is_insufficient,
             source_types=source_types,
@@ -1449,10 +1521,12 @@ class RAGWorkflowOrchestrator:
             answer=answer,
             evidence_available=not is_insufficient,
             execution_trace=trace,
+            route_reason=state.get("route_reason"),
+            retrieval_performed=retrieval_performed,
+            strict_json_grounded=strict_json_grounded,
         )
-        knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
-            state.get("knowledge_mode"), default="hybrid_knowledge"
-        )
+        if response_mode == "INSUFFICIENT_EVIDENCE":
+            is_insufficient = True
         assessment = state.get("evidence_assessment")
         will_post_fallback = bool(
             is_insufficient
@@ -1482,6 +1556,10 @@ class RAGWorkflowOrchestrator:
             general_knowledge_used=response_mode in ("HYBRID", "GENERAL_KNOWLEDGE"),
             fallback_reason=fb_reason if response_mode != "DOCUMENT_GROUNDED" else None,
             evidence_assessment=assessment,
+            selected_knowledge_mode=to_selected_knowledge_mode(knowledge_mode),
+            response_type=resp_type,
+            grounding_status=ground_status,
+            retrieval_performed=retrieval_performed,
         )
         report = GuardrailReport(
             input_safe=state.get("input_safe", True),
@@ -1531,6 +1609,7 @@ class RAGWorkflowOrchestrator:
         input_state.setdefault("fallback_reason", None)
         input_state.setdefault("response_provenance", None)
         input_state.setdefault("conversation_mode", "rag")
+        input_state.setdefault("is_casual_conversation", False)
         input_state.setdefault("force_rag", False)
         input_state.setdefault("skip_follow_up_generation", False)
         input_state.setdefault("uses_conversation_context", False)
@@ -1606,6 +1685,9 @@ class RAGWorkflowOrchestrator:
         )
         rep = final_state.get("guardrail_report")
         resp_mode = rep.response_mode if rep is not None else None
+        prov_obj = final_state.get("response_provenance") or (
+            rep.provenance if rep is not None else None
+        )
         cits = final_state.get("citations") or []
         req_format = str(final_state.get("response_format") or "text")
         if req_format == "prose":
@@ -1633,6 +1715,8 @@ class RAGWorkflowOrchestrator:
             strategy=str(input_state.get("strategy", "hybrid")),
             citations_count=len(cits),
             response_mode=resp_mode,
+            response_type=prov_obj.response_type if prov_obj is not None else None,
+            grounding_status=prov_obj.grounding_status if prov_obj is not None else None,
             document_warnings_present=bool(resp_mode == "INSUFFICIENT_EVIDENCE"),
             general_ai_leak_detected=bool(final_state.get("general_ai_leak_detected", False)),
             blocked_by_input_guard=not bool(final_state.get("input_safe", True)),

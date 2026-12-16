@@ -198,6 +198,7 @@ export function evaluateTraceCompliance(trace: TraceRecord | null | undefined): 
     route === "historical_citation_lookup" ||
     route === "historical_citation_missing" ||
     route === "ambiguous_reference_clarification";
+  const isCasualConversationRoute = route === "casual_conversation";
 
   const missingKeys = REQUIRED_TELEMETRY_KEYS.filter(
     (k) => telemetry[k] === undefined || telemetry[k] === null
@@ -217,7 +218,7 @@ export function evaluateTraceCompliance(trace: TraceRecord | null | undefined): 
   }
 
   if (mode === "strict_document" && !blocked) {
-    if (!retrievalExec && !isHistoricalProvenanceRoute) {
+    if (!retrievalExec && !isHistoricalProvenanceRoute && !isCasualConversationRoute) {
       violations.push({
         code: "strict_docs_retrieval_skipped",
         severity: "critical",
@@ -244,7 +245,7 @@ export function evaluateTraceCompliance(trace: TraceRecord | null | undefined): 
         actual: route || respMode,
       });
     }
-    if (!evidenceGateExec && !isHistoricalProvenanceRoute) {
+    if (!evidenceGateExec && !isHistoricalProvenanceRoute && !isCasualConversationRoute) {
       violations.push({
         code: "strict_docs_evidence_gate_bypassed",
         severity: "critical",
@@ -314,7 +315,7 @@ export function evaluateTraceCompliance(trace: TraceRecord | null | undefined): 
       });
     }
   } else if (mode === "hybrid_knowledge" && !blocked) {
-    if (hasDocs === true && !retrievalExec && !isHistoricalProvenanceRoute) {
+    if (hasDocs === true && !retrievalExec && !isHistoricalProvenanceRoute && !isCasualConversationRoute) {
       violations.push({
         code: "hybrid_retrieval_skipped_with_docs",
         severity: "critical",
@@ -367,9 +368,9 @@ export function evaluateTraceCompliance(trace: TraceRecord | null | undefined): 
       expected: expectedRetrieval,
       actual: retrievalExec ? "Executed" : "Skipped",
       status:
-        (mode === "strict_document" && !blocked && !retrievalExec) ||
+        (mode === "strict_document" && !blocked && !isHistoricalProvenanceRoute && !isCasualConversationRoute && !retrievalExec) ||
         (mode === "general_ai" && retrievalExec) ||
-        (mode === "hybrid_knowledge" && hasDocs === true && !blocked && !retrievalExec)
+        (mode === "hybrid_knowledge" && hasDocs === true && !blocked && !isHistoricalProvenanceRoute && !isCasualConversationRoute && !retrievalExec)
           ? "critical"
           : "passed",
     },
@@ -406,7 +407,14 @@ export function evaluateTraceCompliance(trace: TraceRecord | null | undefined): 
       key: "evidence_gate_executed",
       expected: expectedGate,
       actual: evidenceGateExec ? `Executed (${evSuff})` : `Skipped (${evSuff})`,
-      status: mode === "strict_document" && !blocked && !evidenceGateExec ? "critical" : "passed",
+      status:
+        mode === "strict_document" &&
+        !blocked &&
+        !isHistoricalProvenanceRoute &&
+        !isCasualConversationRoute &&
+        !evidenceGateExec
+          ? "critical"
+          : "passed",
     },
     {
       aspect: "General AI Fallback",

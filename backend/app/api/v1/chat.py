@@ -38,6 +38,7 @@ from app.db.models import (
 from app.experiments.manager import ExperimentManager
 from app.generation.groq_client import GroqLLMClient
 from app.generation.prompt_templates import (
+    CASUAL_CONVERSATION_SYSTEM_PROMPT,
     GENERAL_AI_MODE_SYSTEM_PROMPT,
     build_selected_context_query,
 )
@@ -65,13 +66,16 @@ from app.core.mode_policy import (
     resolve_mode_policy,
     sanitize_history_for_mode,
     strip_general_knowledge_from_strict_answer,
+    to_selected_knowledge_mode,
 )
 from app.intelligence.provenance import (
     has_general_knowledge_marker,
+    resolve_response_classification,
     resolve_response_mode,
     resolve_response_provenance,
     resolve_source_types,
 )
+from app.intelligence.router import is_pure_casual_conversation
 from app.intelligence.conversation_context import (
     build_historical_provenance_payload,
     merge_structured_history,
@@ -815,39 +819,64 @@ def get_conversation_messages(
         message_query = message_query.offset(offset)
     rows = message_query.limit(limit).all()
     rows.reverse()
-    return [
-        MessageOut(
-            id=r.id,
-            conversation_id=r.conversation_id,
-            role=r.role,
-            content=r.content,
-            sources=r.sources_json or [],
-            citations=r.citations_json or [],
-            guardrails={
-                k: v
-                for k, v in (r.guardrails_json or {}).items()
-                if k not in ("execution_trace", "query_mode_used", "conversation_mode", "source_types", "generation_config", "knowledge_mode_used")
-            }
-            if r.guardrails_json
-            else None,
-            execution_trace=(r.guardrails_json or {}).get("execution_trace", []),
-            strategy_used=r.strategy_used,
-            query_mode_used=(r.guardrails_json or {}).get("query_mode_used"),
-            conversation_mode=(r.guardrails_json or {}).get("conversation_mode"),
-            source_types=(r.guardrails_json or {}).get("source_types")
-            or (["general_knowledge"] if (r.guardrails_json or {}).get("conversation_mode") == "general_chat" else []),
-            knowledge_mode_used=(r.guardrails_json or {}).get("knowledge_mode_used"),
-            provenance=(r.guardrails_json or {}).get("provenance"),
-            tokens_used=(r.prompt_tokens + r.completion_tokens)
-            if (r.prompt_tokens or r.completion_tokens)
-            else None,
-            latency_ms=r.latency_ms,
-            trace_id=r.trace_id,
-            generation_config=(r.guardrails_json or {}).get("generation_config"),
-            created_at=r.created_at.isoformat(),
+    messages_out: List[MessageOut] = []
+    for r in rows:
+        gjson = r.guardrails_json or {}
+        prov_raw = gjson.get("provenance")
+        prov_dict = prov_raw if isinstance(prov_raw, dict) else {}
+        km_used = gjson.get("knowledge_mode_used")
+        sel_km = prov_dict.get("selected_knowledge_mode") or (
+            to_selected_knowledge_mode(km_used) if km_used else None
         )
-        for r in rows
-    ]
+        messages_out.append(
+            MessageOut(
+                id=r.id,
+                conversation_id=r.conversation_id,
+                role=r.role,
+                content=r.content,
+                sources=r.sources_json or [],
+                citations=r.citations_json or [],
+                guardrails={
+                    k: v
+                    for k, v in gjson.items()
+                    if k
+                    not in (
+                        "execution_trace",
+                        "query_mode_used",
+                        "conversation_mode",
+                        "source_types",
+                        "generation_config",
+                        "knowledge_mode_used",
+                    )
+                }
+                if r.guardrails_json
+                else None,
+                execution_trace=gjson.get("execution_trace", []),
+                strategy_used=r.strategy_used,
+                query_mode_used=gjson.get("query_mode_used"),
+                conversation_mode=gjson.get("conversation_mode"),
+                source_types=gjson.get("source_types")
+                or (
+                    ["general_knowledge"]
+                    if gjson.get("conversation_mode") == "general_chat"
+                    else []
+                ),
+                knowledge_mode_used=km_used,
+                selected_knowledge_mode=sel_km,
+                response_type=prov_dict.get("response_type"),
+                grounding_status=prov_dict.get("grounding_status"),
+                retrieval_performed=prov_dict.get("retrieval_performed"),
+                provenance=prov_raw,
+                tokens_used=(r.prompt_tokens + r.completion_tokens)
+                if (r.prompt_tokens or r.completion_tokens)
+                else None,
+                latency_ms=r.latency_ms,
+                trace_id=r.trace_id,
+                generation_config=gjson.get("generation_config"),
+                created_at=r.created_at.isoformat(),
+            )
+        )
+    return messages_out
 
 
 @router.post(
@@ -1065,6 +1094,7 @@ async def chat_completions(
             generation_config=generation_config,
         )
 
+        prov_out = guardrail_report.provenance if guardrail_report else None
         return ChatResponse(
             answer=final_state["answer"],
             conversation_id=conv.id,
@@ -1075,7 +1105,19 @@ async def chat_completions(
             conversation_mode=conv_mode,  # type: ignore[arg-type]
             source_types=source_types,
             knowledge_mode_used=effective_knowledge_mode,
-            provenance=(guardrail_report.provenance if guardrail_report else None),
+            selected_knowledge_mode=(
+                prov_out.selected_knowledge_mode
+                if prov_out and prov_out.selected_knowledge_mode
+                else to_selected_knowledge_mode(effective_knowledge_mode)
+            ),
+            response_type=prov_out.response_type if prov_out else None,
+            grounding_status=prov_out.grounding_status if prov_out else None,
+            retrieval_performed=(
+                prov_out.retrieval_performed
+                if prov_out and prov_out.retrieval_performed is not None
+                else bool(final_state.get("retrieval_executed", False))
+            ),
+            provenance=prov_out,
             retrieval_count=len(sources),
             strategy_used=effective_strategy,
             query_mode_used=effective_query_mode,
@@ -1481,8 +1523,16 @@ async def chat_stream(
                 evidence_assessment: Optional[EvidenceAssessment] = None,
             ) -> AsyncIterator[str]:
                 nonlocal stage, llm_ms, fallback_executed, fallback_type, generation_route
-                if not policy.general_ai_enabled:
-                    # Strict Docs must never run General AI chat or fallback.
+                is_fallback = bool(fallback_reason)
+                is_casual_conv = bool(
+                    not is_fallback
+                    and (
+                        getattr(route_decision, "is_casual_conversation", False)
+                        or is_pure_casual_conversation(sanitized_query)
+                    )
+                )
+                if not policy.general_ai_enabled and not is_casual_conv:
+                    # Strict Docs must never run General AI chat or fallback for non-casual queries.
                     checked_doc_names = list(
                         dict.fromkeys(
                             c.filename
@@ -1498,16 +1548,19 @@ async def chat_stream(
                     ):
                         yield sse_evt
                     return
-                is_fallback = bool(fallback_reason)
                 fallback_executed = is_fallback
                 fallback_type = "general_ai_fallback" if is_fallback else "none"
                 generation_route = (
                     "hybrid_general_fallback"
                     if is_fallback
                     else (
-                        "general_ai_direct"
-                        if policy.mode == "general_ai"
-                        else "hybrid_no_docs_general"
+                        "casual_conversation"
+                        if is_casual_conv
+                        else (
+                            "general_ai_direct"
+                            if policy.mode == "general_ai"
+                            else "hybrid_no_docs_general"
+                        )
                     )
                 )
                 if fallback_reason:
@@ -1520,7 +1573,9 @@ async def chat_stream(
                 )
                 yield f"event: status\ndata: {json.dumps({'stage': stage, 'message': status_msg, 'request_id': request_id})}\n\n"
                 trace.append(
-                    "generation:general_fallback" if is_fallback else "generation:general_chat"
+                    "generation:general_fallback"
+                    if is_fallback
+                    else ("generation:casual_conversation" if is_casual_conv else "generation:general_chat")
                 )
                 t_gen0 = time.perf_counter()
                 generation_timings: Dict[str, float] = {}
@@ -1579,9 +1634,13 @@ async def chat_stream(
                             gg_sig = inspect.signature(llm.generate_general).parameters
                             if "system_prompt_override" in gg_sig:
                                 gg_kw["system_prompt_override"] = (
-                                    GENERAL_AI_MODE_SYSTEM_PROMPT
-                                    if effective_knowledge_mode == "general_ai"
-                                    else None
+                                    CASUAL_CONVERSATION_SYSTEM_PROMPT
+                                    if (is_casual_conv and effective_knowledge_mode != "general_ai")
+                                    else (
+                                        GENERAL_AI_MODE_SYSTEM_PROMPT
+                                        if effective_knowledge_mode == "general_ai"
+                                        else None
+                                    )
                                 )
                             if fmt_directive and "format_directive" in gg_sig:
                                 gg_kw["format_directive"] = fmt_directive
@@ -1626,9 +1685,13 @@ async def chat_stream(
                                 "history": gen_history,
                                 "timing_callback": lambda name, value: generation_timings.__setitem__(name, value),
                                 "system_prompt_override": (
-                                    GENERAL_AI_MODE_SYSTEM_PROMPT
-                                    if effective_knowledge_mode == "general_ai"
-                                    else None
+                                    CASUAL_CONVERSATION_SYSTEM_PROMPT
+                                    if (is_casual_conv and effective_knowledge_mode != "general_ai")
+                                    else (
+                                        GENERAL_AI_MODE_SYSTEM_PROMPT
+                                        if effective_knowledge_mode == "general_ai"
+                                        else None
+                                    )
                                 ),
                             }
                             ggs_sig = inspect.signature(llm.generate_general_stream).parameters
@@ -1716,14 +1779,35 @@ async def chat_stream(
                 exec_path = (
                     "hybrid_fallback"
                     if is_fallback
-                    else ("general_ai_direct" if effective_knowledge_mode == "general_ai" else "hybrid_no_docs_general")
+                    else (
+                        "casual_conversation"
+                        if is_casual_conv
+                        else (
+                            "general_ai_direct"
+                            if effective_knowledge_mode == "general_ai"
+                            else "hybrid_no_docs_general"
+                        )
+                    )
+                )
+                resp_type, ground_status, resp_mode = resolve_response_classification(
+                    knowledge_mode=effective_knowledge_mode,
+                    conversation_mode="general_chat",
+                    unsupported_question=False,
+                    source_types=source_types,
+                    verified_document_citations=[],
+                    answer=complete,
+                    evidence_available=False,
+                    execution_trace=trace,
+                    route_reason=route_decision.reason,
+                    retrieval_performed=False,
+                    is_casual_conversation=is_casual_conv,
                 )
                 append_knowledge_mode_trace(
                     trace,
                     knowledge_mode=effective_knowledge_mode,
                     execution_path=exec_path,
                     validation_executed=is_fallback,
-                    response_classification="GENERAL_KNOWLEDGE",
+                    response_classification=resp_mode,
                 )
                 trace.append(f"10.response_delivered:{dur:.1f}ms")
                 log_knowledge_mode_decision(
@@ -1736,27 +1820,37 @@ async def chat_stream(
                     evidence_sufficiency=(evidence_assessment.evidence_level if evidence_assessment is not None else "not_applicable"),
                     hybrid_fallback_triggered=is_fallback,
                     validation_executed=is_fallback,
-                    response_classification="GENERAL_KNOWLEDGE",
+                    response_classification=resp_mode,
                 )
                 provenance_obj = resolve_response_provenance(
-                    answer_source="GENERAL_KNOWLEDGE",
+                    answer_source=resp_mode,
                     knowledge_mode=effective_knowledge_mode,
                     checked_chunks=checked_chunks or [],
                     document_references=checked_doc_refs,
                     evidence_available=False,
-                    general_knowledge_used=True,
-                    fallback_reason=fallback_reason or route_decision.reason,
+                    general_knowledge_used=not is_casual_conv,
+                    fallback_reason=(
+                        "casual_conversation"
+                        if is_casual_conv
+                        else (fallback_reason or route_decision.reason)
+                    ),
                     evidence_assessment=evidence_assessment,
+                    selected_knowledge_mode=to_selected_knowledge_mode(effective_knowledge_mode),
+                    response_type=resp_type,
+                    grounding_status=ground_status,
+                    retrieval_performed=bool(is_fallback and retrieval_executed),
                 )
                 g_report = GuardrailReport(
                     input_safe=True,
                     unsupported_question=False,
                     is_grounded=not is_fallback,
-                    response_mode="GENERAL_KNOWLEDGE",
+                    response_mode=resp_mode,
                     hallucination_risk="low",
                     grounding_score=1.0,
                     warnings=[
-                        f"fallback:{fallback_reason}" if is_fallback else "mode:general_chat"
+                        f"fallback:{fallback_reason}"
+                        if is_fallback
+                        else ("mode:casual_conversation" if is_casual_conv else "mode:general_chat")
                     ],
                     tenant_user_id=active_user_id,
                     provenance=provenance_obj,
@@ -1825,7 +1919,9 @@ async def chat_stream(
                     has_workspace_documents=has_user_docs,
                     strategy=effective_strategy,
                     citations_count=0,
-                    response_mode="GENERAL_KNOWLEDGE",
+                    response_mode=resp_mode,
+                    response_type=resp_type,
+                    grounding_status=ground_status,
                     document_warnings_present=bool(policy.mode == "general_ai" and is_pure_insufficient_evidence_answer(complete)),
                 )
                 gen_compliance = workflow.observability.record_mode_telemetry(
@@ -1840,6 +1936,10 @@ async def chat_stream(
                         "conversation_mode": "general_chat",
                         "source_types": source_types,
                         "knowledge_mode_used": effective_knowledge_mode,
+                        "selected_knowledge_mode": provenance_obj.selected_knowledge_mode,
+                        "response_type": provenance_obj.response_type,
+                        "grounding_status": provenance_obj.grounding_status,
+                        "retrieval_performed": provenance_obj.retrieval_performed,
                         "provenance": provenance_obj.model_dump(),
                         "latency_ms": round(dur, 2),
                         "strategy": effective_strategy,
@@ -1991,6 +2091,8 @@ async def chat_stream(
                     strategy=effective_strategy,
                     citations_count=len(hist_citations_dicts),
                     response_mode=hist_resp_mode,
+                    response_type=hist_prov.response_type,
+                    grounding_status=hist_prov.grounding_status,
                     document_warnings_present=bool(
                         policy.mode == "general_ai"
                         and hist_resp_mode == "INSUFFICIENT_EVIDENCE"
@@ -2008,6 +2110,10 @@ async def chat_stream(
                         "conversation_mode": hist_conv_mode,
                         "source_types": hist_source_types,
                         "knowledge_mode_used": effective_knowledge_mode,
+                        "selected_knowledge_mode": hist_prov.selected_knowledge_mode,
+                        "response_type": hist_prov.response_type,
+                        "grounding_status": hist_prov.grounding_status,
+                        "retrieval_performed": False,
                         "provenance": hist_prov.model_dump(),
                         "latency_ms": round(dur, 2),
                         "strategy": effective_strategy,
@@ -2444,6 +2550,10 @@ async def chat_stream(
                     general_knowledge_used=False,
                     fallback_reason=gap_reason,
                     evidence_assessment=evidence_assessment,
+                    selected_knowledge_mode=to_selected_knowledge_mode(effective_knowledge_mode),
+                    response_type="insufficient_evidence",
+                    grounding_status="insufficient",
+                    retrieval_performed=retrieval_executed,
                 )
                 report = GuardrailReport(
                     input_safe=True,
@@ -2522,6 +2632,8 @@ async def chat_stream(
                     strategy=effective_strategy,
                     citations_count=0,
                     response_mode="INSUFFICIENT_EVIDENCE",
+                    response_type="insufficient_evidence",
+                    grounding_status="insufficient",
                     document_warnings_present=bool(policy.mode == "general_ai"),
                     general_ai_leak_detected=general_ai_leak_detected,
                 )
@@ -2536,7 +2648,7 @@ async def chat_stream(
                 async for event in _emit_response_delivery(
                     [
                         f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': [], 'citations': []})}\n\n",
-                        f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'execution_trace': trace, 'conversation_mode': gap_mode, 'source_types': source_types, 'knowledge_mode_used': effective_knowledge_mode, 'provenance': provenance_obj.model_dump(), 'mode_telemetry': gap_telemetry, 'policy_compliance': gap_compliance})}\n\n",
+                        f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'citations': [], 'guardrails': report.model_dump(), 'execution_trace': trace, 'conversation_mode': gap_mode, 'source_types': source_types, 'knowledge_mode_used': effective_knowledge_mode, 'selected_knowledge_mode': provenance_obj.selected_knowledge_mode, 'response_type': provenance_obj.response_type, 'grounding_status': provenance_obj.grounding_status, 'retrieval_performed': provenance_obj.retrieval_performed, 'provenance': provenance_obj.model_dump(), 'mode_telemetry': gap_telemetry, 'policy_compliance': gap_compliance})}\n\n",
                         "event: done\ndata: {}\n\n",
                     ],
                     sanitized_query,
@@ -2633,6 +2745,10 @@ async def chat_stream(
                     evidence_available=False,
                     general_knowledge_used=False,
                     fallback_reason=diag_code,
+                    selected_knowledge_mode=to_selected_knowledge_mode(effective_knowledge_mode),
+                    response_type="insufficient_evidence",
+                    grounding_status="insufficient",
+                    retrieval_performed=retrieval_executed,
                 )
                 report = GuardrailReport(
                     input_safe=True,
@@ -2693,6 +2809,8 @@ async def chat_stream(
                     strategy=effective_strategy,
                     citations_count=0,
                     response_mode="INSUFFICIENT_EVIDENCE",
+                    response_type="insufficient_evidence",
+                    grounding_status="insufficient",
                     document_warnings_present=bool(policy.mode == "general_ai"),
                 )
                 empty_compliance = workflow.observability.record_mode_telemetry(
@@ -2701,7 +2819,7 @@ async def chat_stream(
                 async for event in _emit_response_delivery(
                     [
                         f"event: sources\ndata: {json.dumps({'strategy': effective_strategy, 'sources': [], 'citations': []})}\n\n",
-                        f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'guardrails': report.model_dump(), 'knowledge_mode_used': effective_knowledge_mode, 'provenance': provenance_empty.model_dump(), 'execution_trace': trace, 'mode_telemetry': empty_telemetry, 'policy_compliance': empty_compliance})}\n\n",
+                        f"event: metadata\ndata: {json.dumps({'conversation_id': conv_id, 'trace_id': trace_id, 'request_id': request_id, 'latency_ms': round(dur, 2), 'citations': [], 'guardrails': report.model_dump(), 'knowledge_mode_used': effective_knowledge_mode, 'selected_knowledge_mode': provenance_empty.selected_knowledge_mode, 'response_type': provenance_empty.response_type, 'grounding_status': provenance_empty.grounding_status, 'retrieval_performed': provenance_empty.retrieval_performed, 'provenance': provenance_empty.model_dump(), 'execution_trace': trace, 'mode_telemetry': empty_telemetry, 'policy_compliance': empty_compliance})}\n\n",
                         "event: done\ndata: {}\n\n",
                     ],
                     sanitized_query,
@@ -3050,7 +3168,13 @@ async def chat_stream(
                 )
                 is_honest_insufficiency = False
 
-            response_mode = resolve_response_mode(
+            strict_json_grounded = bool(
+                intent_spec.strict_json_only
+                and output_val.is_grounded
+                and len(retrieved_chunks) > 0
+            )
+            resp_type, ground_status, response_mode = resolve_response_classification(
+                knowledge_mode=effective_knowledge_mode,
                 conversation_mode="general_chat" if hybrid_recovery_used else "rag",
                 unsupported_question=is_honest_insufficiency,
                 source_types=source_types,
@@ -3058,7 +3182,12 @@ async def chat_stream(
                 answer=complete_answer,
                 evidence_available=not is_honest_insufficiency and not hybrid_recovery_used,
                 execution_trace=trace,
+                route_reason=route_decision.reason,
+                retrieval_performed=retrieval_executed,
+                strict_json_grounded=strict_json_grounded,
             )
+            if response_mode == "INSUFFICIENT_EVIDENCE" and not hybrid_recovery_used:
+                is_honest_insufficiency = True
             effective_conv_mode = "general_chat" if response_mode == "GENERAL_KNOWLEDGE" else "rag"
             provenance_obj = resolve_response_provenance(
                 answer_source=response_mode,
@@ -3072,6 +3201,10 @@ async def chat_stream(
                     else ("post_generation_insufficient_evidence" if hybrid_recovery_used else None)
                 ),
                 evidence_assessment=evidence_assessment,
+                selected_knowledge_mode=to_selected_knowledge_mode(effective_knowledge_mode),
+                response_type=resp_type,
+                grounding_status=ground_status,
+                retrieval_performed=retrieval_executed,
             )
 
             guardrail_report = GuardrailReport(
@@ -3240,6 +3373,8 @@ async def chat_stream(
                 strategy=effective_strategy,
                 citations_count=len(citations_dicts),
                 response_mode=response_mode,
+                response_type=resp_type,
+                grounding_status=ground_status,
                 document_warnings_present=bool(
                     policy.mode == "general_ai" and response_mode == "INSUFFICIENT_EVIDENCE"
                 ),
@@ -3265,6 +3400,10 @@ async def chat_stream(
                     "conversation_mode": effective_conv_mode,
                     "source_types": source_types,
                     "knowledge_mode_used": effective_knowledge_mode,
+                    "selected_knowledge_mode": provenance_obj.selected_knowledge_mode,
+                    "response_type": provenance_obj.response_type,
+                    "grounding_status": provenance_obj.grounding_status,
+                    "retrieval_performed": provenance_obj.retrieval_performed,
                     "provenance": provenance_obj.model_dump(),
                     "latency_ms": round(duration_ms, 2),
                     "strategy": effective_strategy,

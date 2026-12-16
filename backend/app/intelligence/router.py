@@ -96,18 +96,34 @@ _EXPLICIT_USER_DOCUMENT_REFERENCE_PATTERN = re.compile(
 
 _GREETING_OR_CASUAL_PATTERN = re.compile(
     r"^\s*("
-    r"(?:hi+|hello+|hey+|yo+|hola|howdy|greetings)(?:\s+(?:there|everyone|guys|team|ragvion|assistant|friend|bot|buddy))?|"
-    r"good\s+(?:morning|afternoon|evening|night)|"
-    r"how\s+(?:are\s+you|are\s+u|is\s+it\s+going|r\s+u)(?:\s+(?:doing|today))?|"
+    r"(?:hi+|hello+|hey+|yo+|hola|howdy|greetings|gm)(?:\s+(?:there|everyone|guys|team|ragvion|assistant|friend|bot|buddy|ai))?|"
+    r"(?:good|nice|great|awesome|cool|welcome)(?:\s+(?:job|work))?\s+(?:ragvion|assistant|bot|friend|team)|"
+    r"ragvion[!.,?\s]*|"
+    r"(?:good\s+(?:morning|afternoon|evening|night)|morning|afternoon|evening)(?:\s+(?:there|everyone|guys|team|ragvion|assistant|ai))?|"
+    r"good\s+(?:one|job)|nice\s+one|well\s+done|"
+    r"how\s+(?:are\s+you|are\s+u|is\s+it\s+going|r\s+u)(?:\s+(?:doing|today|ragvion))?|"
     r"how(?:'s|\s+is)\s+(?:everything|your\s+day)|"
     r"what(?:'s|\s+is)\s+up|sup|"
     r"nice\s+to\s+meet\s+you|"
-    r"thanks(?:\s+a\s+lot)?|thank\s+you(?:\s+very\s+much)?|thx|"
+    r"thanks(?:\s+(?:a\s+lot|ragvion))?|thank\s+you(?:\s+(?:very\s+much|ragvion))?|thx|"
+    r"you(?:'re|\s+are)\s+(?:so\s+|very\s+|really\s+)?(?:helpful|awesome|great|amazing|cool)|"
     r"ok(?:ay)?|cool|great|awesome|got\s+it|"
     r"bye|goodbye|see\s+(?:you|ya)(?:\s+later)?"
     r")[!.,?\s]*$",
     flags=re.IGNORECASE,
 )
+
+
+def is_pure_casual_conversation(query: str) -> bool:
+    """Return True only when the full message is a casual greeting, courtesy, or closing."""
+    cleaned = (query or "").strip()
+    if not cleaned:
+        return False
+    if _EXPLICIT_DOC_PATTERN.search(_FORMAT_PHRASE_STRIP_RE.sub(" ", cleaned)):
+        return False
+    if _EXPLICIT_USER_DOCUMENT_REFERENCE_PATTERN.search(cleaned):
+        return False
+    return bool(_GREETING_OR_CASUAL_PATTERN.match(cleaned))
 
 _IDENTITY_PATTERN = re.compile(
     r"\b("
@@ -197,6 +213,7 @@ class RouteDecision:
     explicit_user_doc_reference: bool = False
     is_policy_or_specific_fact: bool = False
     is_open_domain_general: bool = False
+    is_casual_conversation: bool = False
 
 
 class QueryRouter:
@@ -303,11 +320,27 @@ class QueryRouter:
             and not has_general_knowledge_cue
         )
         is_open_general = bool(has_corpus_cue or has_general_knowledge_cue)
+        is_casual_greeting = is_pure_casual_conversation(cleaned)
+
+        # 0. Casual greetings & social courtesies ALWAYS route directly to conversational response
+        #    across all modes without unnecessary vector retrieval or false document-grounded claims.
+        if is_casual_greeting:
+            return RouteDecision(
+                mode="general_chat",
+                reason="greeting_casual_or_identity",
+                skip_retrieval=True,
+                explicit_doc_intent=False,
+                allow_general_fallback=False,
+                intent_category="general",
+                confidence=1.0,
+                uses_conversation_context=has_followup_cue,
+                is_casual_conversation=True,
+            )
 
         # 1. Explicit General AI Mode: ALWAYS bypass document retrieval & evidence validation,
         #    even when files are uploaded/selected or query mentions document keywords.
         if not policy.retrieval_enabled:
-            if _GREETING_OR_CASUAL_PATTERN.match(cleaned) or _IDENTITY_PATTERN.search(cleaned):
+            if _IDENTITY_PATTERN.search(cleaned) and not has_general_knowledge_cue:
                 return RouteDecision(
                     mode="general_chat",
                     reason="greeting_casual_or_identity",
@@ -318,6 +351,7 @@ class QueryRouter:
                     confidence=1.0,
                     uses_conversation_context=has_followup_cue,
                     is_open_domain_general=True,
+                    is_casual_conversation=True,
                 )
             return RouteDecision(
                 mode="general_chat",
@@ -332,7 +366,7 @@ class QueryRouter:
             )
 
         # 2. Strict Document Mode: ALWAYS run retrieval/reranking/evidence verification even with 0 documents
-        #    or casual queries, and NEVER permit General AI fallback or supplementation.
+        #    or general-world questions, and NEVER permit General AI fallback or supplementation.
         if not policy.general_ai_enabled:
             return RouteDecision(
                 mode="rag",
@@ -347,8 +381,8 @@ class QueryRouter:
                 is_policy_or_specific_fact=is_policy_fact,
             )
 
-        # 3. Hybrid Mode casual/greeting short-circuit (only when General AI is allowed)
-        if _GREETING_OR_CASUAL_PATTERN.match(cleaned) or _IDENTITY_PATTERN.search(cleaned):
+        # 3. Hybrid Mode identity short-circuit (only when General AI is allowed)
+        if _IDENTITY_PATTERN.search(cleaned):
             return RouteDecision(
                 mode="general_chat",
                 reason="greeting_casual_or_identity",
@@ -358,6 +392,7 @@ class QueryRouter:
                 intent_category="general",
                 confidence=1.0,
                 uses_conversation_context=has_followup_cue,
+                is_casual_conversation=True,
             )
 
         # 4. Hybrid Mode with no active workspace documents:

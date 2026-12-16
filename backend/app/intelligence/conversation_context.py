@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
+from app.core.mode_policy import to_selected_knowledge_mode
 from app.db.database import SessionLocal
 from app.db.models import DocumentRecord
 from app.schemas.chat import ChatMessage, RetrievedChunk
@@ -874,12 +875,17 @@ def build_historical_provenance_payload(
 ) -> Tuple[str, List[RetrievedChunk], List[CitationItem], GuardrailReport, ResponseProvenance, str, str]:
     """Build complete verified outputs for Path A (citation lookup) or Path D (clarification)."""
     answer = resolution.deterministic_answer or ""
+    selected_mode = to_selected_knowledge_mode(knowledge_mode)
     if resolution.reference_type == "ambiguous_reference":
         prov = ResponseProvenance(
             answer_source="DOCUMENT_GROUNDED" if knowledge_mode == "strict_document" else "HYBRID",
             knowledge_mode=knowledge_mode,
+            selected_knowledge_mode=selected_mode,
+            response_type="general_conversation",
+            grounding_status="not_required",
+            retrieval_performed=False,
             retrieved_document_references=[],
-            evidence_available=True,
+            evidence_available=False,
             general_knowledge_used=False,
             fallback_reason="ambiguous_reference_clarification",
         )
@@ -959,6 +965,10 @@ def build_historical_provenance_payload(
         prov = ResponseProvenance(
             answer_source="DOCUMENT_GROUNDED",
             knowledge_mode=knowledge_mode,
+            selected_knowledge_mode=selected_mode,
+            response_type="document_grounded",
+            grounding_status="grounded",
+            retrieval_performed=False,
             retrieved_document_references=refs,
             evidence_available=True,
             general_knowledge_used=False,
@@ -989,6 +999,10 @@ def build_historical_provenance_payload(
     prov = ResponseProvenance(
         answer_source=resp_mode,  # type: ignore[arg-type]
         knowledge_mode=knowledge_mode,
+        selected_knowledge_mode=selected_mode,
+        response_type="general_ai" if resp_mode == "GENERAL_KNOWLEDGE" else "insufficient_evidence",
+        grounding_status="not_required" if resp_mode == "GENERAL_KNOWLEDGE" else "insufficient",
+        retrieval_performed=False,
         retrieved_document_references=[],
         evidence_available=False,
         general_knowledge_used=(resp_mode == "GENERAL_KNOWLEDGE"),

@@ -2,6 +2,14 @@ export type RetrievalStrategy = "dense" | "bm25" | "hybrid" | "hybrid_rerank";
 export type QueryMode = "direct" | "rewrite" | "decompose" | "hyde" | "step_back" | "multi_query";
 export type ChunkingStrategy = "fixed" | "recursive" | "semantic" | "agentic";
 export type KnowledgeMode = "strict_document" | "hybrid_knowledge" | "general_ai";
+export type SelectedKnowledgeMode = "document_grounded" | "hybrid_ai" | "general_ai";
+export type ResponseType =
+  | "general_conversation"
+  | "document_grounded"
+  | "hybrid_grounded"
+  | "general_ai"
+  | "insufficient_evidence";
+export type GroundingStatus = "not_required" | "grounded" | "hybrid" | "insufficient";
 export type ResponseMode =
   | "DOCUMENT_GROUNDED"
   | "GENERAL_KNOWLEDGE"
@@ -176,6 +184,10 @@ export interface RetrievedDocumentReference {
 export interface ResponseProvenance {
   answer_source: ResponseMode;
   knowledge_mode: KnowledgeMode;
+  selected_knowledge_mode?: SelectedKnowledgeMode | null;
+  response_type?: ResponseType | null;
+  grounding_status?: GroundingStatus | null;
+  retrieval_performed?: boolean | null;
   retrieved_document_references: RetrievedDocumentReference[];
   evidence_available: boolean;
   general_knowledge_used: boolean;
@@ -206,6 +218,10 @@ export interface ChatResponse {
   conversation_mode?: "general_chat" | "rag";
   source_types?: Array<"document" | "general_knowledge" | "conversation_context">;
   knowledge_mode_used?: KnowledgeMode;
+  selected_knowledge_mode?: SelectedKnowledgeMode | null;
+  response_type?: ResponseType | null;
+  grounding_status?: GroundingStatus | null;
+  retrieval_performed?: boolean | null;
   provenance?: ResponseProvenance | null;
   retrieval_count: number;
   strategy_used: string;
@@ -396,6 +412,8 @@ export interface ModeTelemetry {
   citations_count?: number;
   response_format: string;
   response_mode?: string;
+  response_type?: ResponseType | string | null;
+  grounding_status?: GroundingStatus | string | null;
   total_latency?: number;
   total_latency_ms?: number;
   has_workspace_documents?: boolean | null;

@@ -12,6 +12,15 @@ ResponseModeType = Literal[
     "DOCUMENT_GROUNDED", "GENERAL_KNOWLEDGE", "HYBRID", "INSUFFICIENT_EVIDENCE"
 ]
 KnowledgeModeType = Literal["strict_document", "hybrid_knowledge", "general_ai"]
+SelectedKnowledgeModeType = Literal["document_grounded", "hybrid_ai", "general_ai"]
+ResponseType = Literal[
+    "general_conversation",
+    "document_grounded",
+    "hybrid_grounded",
+    "general_ai",
+    "insufficient_evidence",
+]
+GroundingStatusType = Literal["not_required", "grounded", "hybrid", "insufficient"]
 
 
 class CitationItem(BaseModel):
@@ -98,6 +107,10 @@ class ResponseProvenance(BaseModel):
 
     answer_source: ResponseModeType = Field(default="DOCUMENT_GROUNDED")
     knowledge_mode: KnowledgeModeType = Field(default="hybrid_knowledge")
+    selected_knowledge_mode: Optional[SelectedKnowledgeModeType] = Field(default=None)
+    response_type: Optional[ResponseType] = Field(default=None)
+    grounding_status: Optional[GroundingStatusType] = Field(default=None)
+    retrieval_performed: Optional[bool] = Field(default=None)
     retrieved_document_references: List[RetrievedDocumentReference] = Field(
         default_factory=list
     )
