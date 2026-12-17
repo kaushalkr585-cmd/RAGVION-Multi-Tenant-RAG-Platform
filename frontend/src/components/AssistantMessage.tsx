@@ -127,6 +127,7 @@ export const AssistantMessage = React.memo(
           <div className="text-ink" data-ask-selection-scope="chat-message">
             <MarkdownRenderer
               content={message.content}
+              responseFormat={meta?.response_format}
               citations={citations}
               onCitationClick={onCitationClick}
               activeCitationIndex={activeCitationIndex}
@@ -247,6 +248,7 @@ export const AssistantMessage = React.memo(
               <MarkdownRenderer
                 content={message.content}
                 isStreaming={isStreaming}
+                responseFormat={meta?.response_format}
                 citations={citations}
                 onCitationClick={onCitationClick}
                 activeCitationIndex={activeCitationIndex}

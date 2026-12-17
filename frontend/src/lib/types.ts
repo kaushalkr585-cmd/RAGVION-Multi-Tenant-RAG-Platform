@@ -10,6 +10,7 @@ export type ResponseType =
   | "general_ai"
   | "insufficient_evidence";
 export type GroundingStatus = "not_required" | "grounded" | "hybrid" | "insufficient";
+export type ResponseFormatKind = "markdown" | "json";
 export type ResponseMode =
   | "DOCUMENT_GROUNDED"
   | "GENERAL_KNOWLEDGE"
@@ -208,6 +209,20 @@ export interface GuardrailReport {
   provenance?: ResponseProvenance | null;
 }
 
+export interface ResponseQualitySummary {
+  relevance: number;
+  completeness: number;
+  readability: number;
+  groundedness: number;
+  formatting: number;
+  code_correctness?: number | null;
+  overall_score: number;
+  passed: boolean;
+  intent: string;
+  format: ResponseFormatKind;
+  issues?: string[];
+}
+
 export interface ChatResponse {
   answer: string;
   conversation_id: string;
@@ -222,6 +237,10 @@ export interface ChatResponse {
   response_type?: ResponseType | null;
   grounding_status?: GroundingStatus | null;
   retrieval_performed?: boolean | null;
+  response_format?: ResponseFormatKind | null;
+  response_intent?: string | null;
+  quality_evaluation?: ResponseQualitySummary | null;
+  normalized_content?: string | null;
   provenance?: ResponseProvenance | null;
   retrieval_count: number;
   strategy_used: string;

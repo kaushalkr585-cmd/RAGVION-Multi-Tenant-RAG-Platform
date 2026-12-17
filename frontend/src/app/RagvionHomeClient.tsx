@@ -232,6 +232,9 @@ function mapPersistedMessages(messages: any[]): ChatThreadItem[] {
       grounding_status: message.grounding_status || message.provenance?.grounding_status || null,
       retrieval_performed:
         message.retrieval_performed ?? message.provenance?.retrieval_performed ?? null,
+      response_format: message.response_format || null,
+      response_intent: message.response_intent || null,
+      quality_evaluation: message.quality_evaluation || null,
       provenance: message.provenance || message.guardrails?.provenance || null,
       retrieval_count: (message.sources || []).length,
       strategy_used: message.strategy_used || "hybrid",
@@ -2622,7 +2625,10 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
 
           if (!controller.signal.aborted && pendingGuestMeta) {
             const meta = pendingGuestMeta;
-            const fullAnswer = streamer.getFullText();
+            const fullAnswer =
+              typeof meta.normalized_content === "string" && meta.normalized_content.trim()
+                ? meta.normalized_content
+                : streamer.getFullText();
             const execTrace: string[] = meta.execution_trace || ["mode:ephemeral_guest"];
             const latencyMs: number = Number(meta.latency_ms || 0);
 
@@ -2709,6 +2715,9 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                           meta.grounding_status || meta.provenance?.grounding_status || null,
                         retrieval_performed:
                           meta.retrieval_performed ?? meta.provenance?.retrieval_performed ?? null,
+                        response_format: meta.response_format || null,
+                        response_intent: meta.response_intent || null,
+                        quality_evaluation: meta.quality_evaluation || null,
                         provenance: meta.provenance || meta.guardrails?.provenance || null,
                         retrieval_count: latestSources.length,
                         strategy_used: meta.strategy || strategy,
@@ -2784,7 +2793,10 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
 
             if (!controller.signal.aborted && pendingAuthMeta) {
               const meta = pendingAuthMeta;
-              const fullAnswer = streamer.getFullText();
+              const fullAnswer =
+                typeof meta.normalized_content === "string" && meta.normalized_content.trim()
+                  ? meta.normalized_content
+                  : streamer.getFullText();
               updateThreadMessages(targetConvId, (current) =>
                 current.map((m) =>
                   m.id === assistantMsgId
@@ -2808,6 +2820,9 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                             meta.grounding_status || meta.provenance?.grounding_status || null,
                           retrieval_performed:
                             meta.retrieval_performed ?? meta.provenance?.retrieval_performed ?? null,
+                          response_format: meta.response_format || null,
+                          response_intent: meta.response_intent || null,
+                          quality_evaluation: meta.quality_evaluation || null,
                           provenance: meta.provenance || meta.guardrails?.provenance || null,
                           retrieval_count: latestSources.length,
                           strategy_used: meta.strategy || strategy,

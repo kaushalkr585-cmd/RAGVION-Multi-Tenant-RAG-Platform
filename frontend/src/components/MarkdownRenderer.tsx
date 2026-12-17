@@ -7,7 +7,8 @@ import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import rehypeHighlight from "rehype-highlight";
 import { Copy, Check } from "@/components/icons";
-import { CitationItem } from "@/lib/types";
+import { normalizeRenderedContent } from "@/lib/markdownResponse";
+import { CitationItem, ResponseFormatKind } from "@/lib/types";
 
 const CITATION_PATTERN = /(?:【(?:Source\s+)?(\d+)】|\[(?:Source\s+)?(\d+)\])/g;
 const TABLE_HTML_TAG_PATTERN = /<\/?(?:ul|ol|li|br|strong|b|em|i|code|p)\b/i;
@@ -17,74 +18,11 @@ const REHYPE_PLUGINS = [rehypeKatex, rehypeHighlight];
 interface MarkdownRendererProps {
   content: string;
   isStreaming?: boolean;
+  responseFormat?: ResponseFormatKind | null;
   citations?: CitationItem[];
   onCitationClick?: (citation: CitationItem) => void;
   activeCitationIndex?: number | null;
   className?: string;
-}
-
-/**
- * Stabilize incomplete trailing Markdown constructs (unclosed code fences, partial table rows,
- * and unclosed display math) while streaming so AST parsing never flickers or flashes errors.
- * When isStreaming is false, returns text untouched so final output matches persisted output 100%.
- */
-function stabilizeStreamingMarkdown(raw: string, isStreaming: boolean): string {
-  if (!isStreaming || !raw) return raw;
-
-  const endsWithNewline = raw.endsWith("\n");
-  const lines = raw.split("\n");
-
-  let inFence = false;
-  let fenceMarker = "```";
-  for (const line of lines) {
-    const m = /^(\s*)(`{3,}|~{3,})/.exec(line);
-    if (!m) continue;
-    const token = m[2];
-    if (!inFence) {
-      inFence = true;
-      fenceMarker = token[0].repeat(token.length);
-    } else if (token[0] === fenceMarker[0] && token.length >= fenceMarker.length && line.trim() === token) {
-      inFence = false;
-    }
-  }
-
-  let out = raw;
-
-  // 1. If inside an unclosed code fence, close it cleanly so <pre> syntax highlighting stays steady
-  if (inFence) {
-    return `${out}${endsWithNewline ? "" : "\n"}${fenceMarker}`;
-  }
-
-  // 2. If trailing line is an unfinished table row (started with `|` without trailing `\n`),
-  // hold that incomplete row briefly until newline finishes it so table columns don't jump mid-cell.
-  if (!endsWithNewline && lines.length >= 2) {
-    const lastLine = lines[lines.length - 1];
-    const prevLine = lines[lines.length - 2];
-    const looksLikeTableTail = lastLine.trimStart().startsWith("|");
-    const hasTableAbove = prevLine.trimStart().startsWith("|");
-    if (looksLikeTableTail && hasTableAbove) {
-      out = lines.slice(0, -1).join("\n");
-    }
-  }
-
-  // 3. Avoid flashing raw KaTeX parse errors on unclosed trailing $$ display math blocks
-  const nonCodeParts = out.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~)/g);
-  const lastPartIdx = nonCodeParts.length - 1;
-  if (lastPartIdx >= 0 && lastPartIdx % 2 === 0) {
-    const proseTail = nonCodeParts[lastPartIdx];
-    const ddMatches = proseTail.match(/\$\$/g);
-    if (ddMatches && ddMatches.length % 2 === 1) {
-      const lastOpenIdx = proseTail.lastIndexOf("$$");
-      if (lastOpenIdx !== -1) {
-        const incompleteMath = proseTail.slice(lastOpenIdx + 2).trim();
-        nonCodeParts[lastPartIdx] =
-          proseTail.slice(0, lastOpenIdx) + (incompleteMath ? `\`${incompleteMath}\`` : "");
-        out = nonCodeParts.join("");
-      }
-    }
-  }
-
-  return out;
 }
 
 const ENTITY_MAP: Record<string, string> = {
@@ -549,15 +487,19 @@ function createCitationTextRenderer(
 export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   content,
   isStreaming = false,
+  responseFormat = null,
   citations = [],
   onCitationClick,
   activeCitationIndex,
   className = "",
 }: MarkdownRendererProps) {
-  const processedText = useMemo(
-    () => preprocessMarkdown(stabilizeStreamingMarkdown(content, isStreaming)),
-    [content, isStreaming]
-  );
+  const processedText = useMemo(() => {
+    const normalized = normalizeRenderedContent(content, responseFormat, isStreaming);
+    if (normalized.format === "json") {
+      return normalized.content;
+    }
+    return preprocessMarkdown(normalized.content);
+  }, [content, responseFormat, isStreaming]);
 
   const renderTextWithCitations = useMemo(
     () => createCitationTextRenderer(citations, activeCitationIndex, onCitationClick),

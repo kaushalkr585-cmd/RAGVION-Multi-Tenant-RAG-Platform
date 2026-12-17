@@ -82,10 +82,16 @@ from app.intelligence.conversation_context import (
     resolve_conversation_context,
 )
 from app.intelligence.query_transform import detect_comparison_or_compound_query
+from app.evaluation.response_quality import ResponseQualityEvaluator
 from app.intelligence.response_intelligence import (
     analyze_response_intent,
     build_format_directive,
+    resolve_response_intent_with_llm,
     validate_or_repair_json,
+)
+from app.intelligence.response_normalizer import (
+    UnexpectedJsonStreamGuard,
+    normalize_response,
 )
 from app.services.evidence_verification import (
     build_comparison_generation_query,
@@ -330,6 +336,9 @@ def _persist_chat_exchange(
     provenance: Optional[Dict[str, Any]] = None,
     replace_message_id: Optional[str] = None,
     generation_config: Optional[Dict[str, Any]] = None,
+    response_format: Optional[str] = None,
+    response_intent: Optional[str] = None,
+    quality_evaluation: Optional[Dict[str, Any]] = None,
 ) -> None:
     prompt_toks = max(1, len(user_message) // 4)
     comp_toks = max(1, len(assistant_message) // 4)
@@ -344,6 +353,12 @@ def _persist_chat_exchange(
         g_payload["provenance"] = provenance
     if generation_config is not None:
         g_payload["generation_config"] = generation_config
+    if response_format is not None:
+        g_payload["response_format"] = response_format
+    if response_intent is not None:
+        g_payload["response_intent"] = response_intent
+    if quality_evaluation is not None:
+        g_payload["quality_evaluation"] = quality_evaluation
     exchange_time = datetime.now(timezone.utc)
 
     if replace_message_id:
@@ -847,6 +862,9 @@ def get_conversation_messages(
                         "source_types",
                         "generation_config",
                         "knowledge_mode_used",
+                        "response_format",
+                        "response_intent",
+                        "quality_evaluation",
                     )
                 }
                 if r.guardrails_json
@@ -866,6 +884,9 @@ def get_conversation_messages(
                 response_type=prov_dict.get("response_type"),
                 grounding_status=prov_dict.get("grounding_status"),
                 retrieval_performed=prov_dict.get("retrieval_performed"),
+                response_format=gjson.get("response_format"),
+                response_intent=gjson.get("response_intent"),
+                quality_evaluation=gjson.get("quality_evaluation"),
                 provenance=prov_raw,
                 tokens_used=(r.prompt_tokens + r.completion_tokens)
                 if (r.prompt_tokens or r.completion_tokens)
@@ -1092,6 +1113,9 @@ async def chat_completions(
             ),
             replace_message_id=request.replace_message_id,
             generation_config=generation_config,
+            response_format=final_state.get("response_contract_format"),
+            response_intent=final_state.get("response_intent"),
+            quality_evaluation=final_state.get("quality_evaluation"),
         )
 
         prov_out = guardrail_report.provenance if guardrail_report else None
@@ -1117,6 +1141,9 @@ async def chat_completions(
                 if prov_out and prov_out.retrieval_performed is not None
                 else bool(final_state.get("retrieval_executed", False))
             ),
+            response_format=final_state.get("response_contract_format"),
+            response_intent=final_state.get("response_intent"),
+            quality_evaluation=final_state.get("quality_evaluation"),
             provenance=prov_out,
             retrieval_count=len(sources),
             strategy_used=effective_strategy,
@@ -1505,9 +1532,10 @@ async def chat_stream(
             history_for_generation = sanitize_history_for_mode(
                 history_for_generation, policy
             )
-            intent_spec = analyze_response_intent(
+            intent_spec = await resolve_response_intent_with_llm(
                 sanitized_query,
                 [{"role": getattr(m, "role", ""), "content": getattr(m, "content", "")} for m in history_for_generation],
+                llm_client=llm,
             )
             fmt_directive = build_format_directive(intent_spec, knowledge_mode=effective_knowledge_mode)
             trace.append(
@@ -1659,9 +1687,18 @@ async def chat_stream(
                         validated_text = json_res.normalized_text if json_res.is_valid else raw_json
                         if json_res.is_valid:
                             trace.append("json_validated:valid")
-                        gen_parts.append(validated_text)
-                        gen_chars = len(validated_text)
-                        yield f"event: token\ndata: {json.dumps({'delta': validated_text})}\n\n"
+                        json_contract_resp = normalize_response(
+                            validated_text,
+                            intent_spec,
+                            query=sanitized_query,
+                            sources=[],
+                            citations=[],
+                        )
+                        emitted_json_text = json_contract_resp.content
+                        gen_parts.append(emitted_json_text)
+                        gen_chars = len(emitted_json_text)
+                        streamed_any_tokens = bool(emitted_json_text.strip())
+                        yield f"event: token\ndata: {json.dumps({'delta': emitted_json_text})}\n\n"
                     else:
                         if is_fallback:
                             fbs_kw: Dict[str, Any] = {
@@ -1702,6 +1739,8 @@ async def chat_stream(
                             if "max_tokens" in ggs_sig:
                                 ggs_kw["max_tokens"] = intent_spec.recommended_max_tokens
                             token_iter = llm.generate_general_stream(**ggs_kw)
+                        gen_stream_guard = UnexpectedJsonStreamGuard(enabled=True)
+                        streamed_any_tokens = False
                         async for tok in strip_citations_from_stream(token_iter):
                             if await http_request.is_disconnected():
                                 generation_span.status = "cancelled"
@@ -1710,7 +1749,11 @@ async def chat_stream(
                                 return
                             gen_parts.append(tok)
                             gen_chars += len(tok)
-                            yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
+                            emit_chunk = gen_stream_guard.feed(tok)
+                            if emit_chunk:
+                                if emit_chunk.strip():
+                                    streamed_any_tokens = True
+                                yield f"event: token\ndata: {json.dumps({'delta': emit_chunk})}\n\n"
                             if (
                                 followup_task is None
                                 and gen_chars >= 260
@@ -1724,6 +1767,11 @@ async def chat_stream(
                                         llm_client=llm,
                                     )
                                 )
+                        leftover = gen_stream_guard.drain_buffered()
+                        if leftover and not gen_stream_guard.buffering:
+                            if leftover.strip():
+                                streamed_any_tokens = True
+                            yield f"event: token\ndata: {json.dumps({'delta': leftover})}\n\n"
                     generation_span.output_data = {
                         "completion_characters": gen_chars
                     }
@@ -1733,7 +1781,19 @@ async def chat_stream(
                     f"prompt={generation_timings.get('prompt_construction_ms', 0.0):.1f}ms:"
                     f"ttft={generation_timings.get('llm_ttft_ms', 0.0):.1f}ms:llm_total={llm_ms:.1f}ms"
                 )
-                complete = "".join(gen_parts) if intent_spec.strict_json_only else sanitize_non_document_citations("".join(gen_parts))
+                raw_complete = "".join(gen_parts) if intent_spec.strict_json_only else sanitize_non_document_citations("".join(gen_parts))
+                gen_assistant_resp = normalize_response(
+                    raw_complete,
+                    intent_spec,
+                    query=sanitized_query,
+                    sources=[],
+                    citations=[],
+                )
+                complete = gen_assistant_resp.content
+                if gen_assistant_resp.metadata.get("normalized"):
+                    trace.append(f"response_normalized:{gen_assistant_resp.metadata.get('normalization_reason', 'ok')}")
+                if not streamed_any_tokens and complete:
+                    yield f"event: token\ndata: {json.dumps({'delta': complete})}\n\n"
                 source_types = resolve_source_types(
                     conversation_mode="general_chat",
                     answer=complete,
@@ -1862,6 +1922,17 @@ async def chat_stream(
                     trace_id=trace_id,
                     latency_ms=dur,
                 )
+                gen_quality = ResponseQualityEvaluator().evaluate_response(
+                    query=sanitized_query,
+                    content=complete,
+                    response_format=gen_assistant_resp.format,
+                    intent_spec=intent_spec,
+                    knowledge_mode=effective_knowledge_mode,
+                    citations_count=0,
+                    is_insufficient_evidence=False,
+                    response_type=resp_type,
+                    general_ai_leak_detected=False,
+                )
                 with SessionLocal() as bg_db:
                     c_row = (
                         bg_db.query(Conversation)
@@ -1888,6 +1959,9 @@ async def chat_stream(
                             provenance=provenance_obj.model_dump(),
                             replace_message_id=request.replace_message_id,
                             generation_config=generation_config,
+                            response_format=gen_assistant_resp.format,
+                            response_intent=gen_assistant_resp.intent,
+                            quality_evaluation=gen_quality.model_dump(),
                         )
                 logger.info(
                     f"[llm-route request_id={request_id}] mode=general_chat retrieval_triggered={not route_decision.skip_retrieval} "
@@ -1940,6 +2014,10 @@ async def chat_stream(
                         "response_type": provenance_obj.response_type,
                         "grounding_status": provenance_obj.grounding_status,
                         "retrieval_performed": provenance_obj.retrieval_performed,
+                        "response_format": gen_assistant_resp.format,
+                        "response_intent": gen_assistant_resp.intent,
+                        "quality_evaluation": gen_quality.model_dump(),
+                        "normalized_content": complete if gen_assistant_resp.metadata.get("normalized") else None,
                         "provenance": provenance_obj.model_dump(),
                         "latency_ms": round(dur, 2),
                         "strategy": effective_strategy,
@@ -3013,9 +3091,18 @@ async def chat_stream(
                     validated_json = json_res.normalized_text if json_res.is_valid else raw_json
                     if json_res.is_valid:
                         trace.append("json_validated:valid")
-                    full_answer_parts.append(validated_json)
-                    rag_chars = len(validated_json)
-                    yield f"event: token\ndata: {json.dumps({'delta': validated_json})}\n\n"
+                    rag_json_contract = normalize_response(
+                        validated_json,
+                        intent_spec,
+                        query=sanitized_query,
+                        sources=retrieved_chunks,
+                        citations=[],
+                    )
+                    emitted_rag_json = rag_json_contract.content
+                    full_answer_parts.append(emitted_rag_json)
+                    rag_chars = len(emitted_rag_json)
+                    rag_streamed_any = bool(emitted_rag_json.strip())
+                    yield f"event: token\ndata: {json.dumps({'delta': emitted_rag_json})}\n\n"
                 else:
                     stream_kwargs: Dict[str, Any] = {
                         "query": generation_prompt_query,
@@ -3034,6 +3121,8 @@ async def chat_stream(
                         stream_kwargs["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
                     if "max_tokens" in sig_params:
                         stream_kwargs["max_tokens"] = intent_spec.recommended_max_tokens
+                    rag_stream_guard = UnexpectedJsonStreamGuard(enabled=True)
+                    rag_streamed_any = False
                     async for token in llm.generate_stream(**stream_kwargs):
                         if await http_request.is_disconnected():
                             generation_span.status = "cancelled"
@@ -3045,7 +3134,11 @@ async def chat_stream(
                             return
                         full_answer_parts.append(token)
                         rag_chars += len(token)
-                        yield f"event: token\ndata: {json.dumps({'delta': token})}\n\n"
+                        emit_tok = rag_stream_guard.feed(token)
+                        if emit_tok:
+                            if emit_tok.strip():
+                                rag_streamed_any = True
+                            yield f"event: token\ndata: {json.dumps({'delta': emit_tok})}\n\n"
                         if (
                             rag_followup_task is None
                             and rag_chars >= 260
@@ -3059,6 +3152,11 @@ async def chat_stream(
                                     llm_client=llm,
                                 )
                             )
+                    rag_leftover = rag_stream_guard.drain_buffered()
+                    if rag_leftover and not rag_stream_guard.buffering:
+                        if rag_leftover.strip():
+                            rag_streamed_any = True
+                        yield f"event: token\ndata: {json.dumps({'delta': rag_leftover})}\n\n"
                 generation_span.output_data = {
                     "completion_characters": rag_chars
                 }
@@ -3156,6 +3254,8 @@ async def chat_stream(
                     if await http_request.is_disconnected():
                         return
                     full_answer_parts.append(tok)
+                    if tok.strip():
+                        rag_streamed_any = True
                     yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
                 complete_answer = sanitize_non_document_citations("".join(full_answer_parts))
                 citations = []
@@ -3244,6 +3344,19 @@ async def chat_stream(
                     )
                 except Exception:
                     follow_ups = []
+            rag_assistant_resp = normalize_response(
+                complete_answer,
+                intent_spec,
+                query=sanitized_query,
+                sources=[] if hybrid_recovery_used else retrieved_chunks,
+                citations=citations,
+            )
+            complete_answer = rag_assistant_resp.content
+            if rag_assistant_resp.metadata.get("normalized"):
+                trace.append(f"response_normalized:{rag_assistant_resp.metadata.get('normalization_reason', 'ok')}")
+            if not rag_streamed_any and complete_answer:
+                yield f"event: token\ndata: {json.dumps({'delta': complete_answer})}\n\n"
+
             workflow.memory.add_turn(
                 conversation_id=conv_id,
                 user_message=sanitized_query,
@@ -3282,6 +3395,17 @@ async def chat_stream(
             sources_dicts = [] if hybrid_recovery_used else [c.model_dump() for c in retrieved_chunks]
             citations_dicts = [cit.model_dump() for cit in citations]
 
+            rag_quality = ResponseQualityEvaluator().evaluate_response(
+                query=sanitized_query,
+                content=complete_answer,
+                response_format=rag_assistant_resp.format,
+                intent_spec=intent_spec,
+                knowledge_mode=effective_knowledge_mode,
+                citations_count=len(citations_dicts),
+                is_insufficient_evidence=is_honest_insufficiency,
+                response_type=resp_type,
+                general_ai_leak_detected=general_ai_leak_detected,
+            )
             with SessionLocal() as bg_db:
                 c_row = (
                     bg_db.query(Conversation).filter(Conversation.id == conv_id).first()
@@ -3306,6 +3430,9 @@ async def chat_stream(
                         provenance=provenance_obj.model_dump(),
                         replace_message_id=request.replace_message_id,
                         generation_config=generation_config,
+                        response_format=rag_assistant_resp.format,
+                        response_intent=rag_assistant_resp.intent,
+                        quality_evaluation=rag_quality.model_dump(),
                     )
 
             log_knowledge_mode_decision(
@@ -3404,6 +3531,10 @@ async def chat_stream(
                     "response_type": provenance_obj.response_type,
                     "grounding_status": provenance_obj.grounding_status,
                     "retrieval_performed": provenance_obj.retrieval_performed,
+                    "response_format": rag_assistant_resp.format,
+                    "response_intent": rag_assistant_resp.intent,
+                    "quality_evaluation": rag_quality.model_dump(),
+                    "normalized_content": complete_answer if rag_assistant_resp.metadata.get("normalized") else None,
                     "provenance": provenance_obj.model_dump(),
                     "latency_ms": round(duration_ms, 2),
                     "strategy": effective_strategy,

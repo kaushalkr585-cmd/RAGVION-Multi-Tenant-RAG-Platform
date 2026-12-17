@@ -25,6 +25,17 @@ QueryModeType = Literal[
 ]
 ConversationModeType = Literal["general_chat", "rag"]
 SourceType = Literal["document", "general_knowledge", "conversation_context"]
+ResponseFormatType = Literal["markdown", "json"]
+ResponseIntentCategory = Literal[
+    "explanation",
+    "teaching",
+    "summarization",
+    "comparison",
+    "code_generation",
+    "question_answering",
+    "explicit_json",
+    "casual_conversation",
+]
 
 
 class RetrievedChunk(BaseModel):
@@ -51,6 +62,32 @@ class RetrievedChunk(BaseModel):
     retrieval_method: Optional[str] = Field(
         default="dense",
         description="Method that produced or finalized the score: 'dense', 'bm25', 'rrf', or 'cross_encoder'",
+    )
+
+
+class AssistantResponse(BaseModel):
+    """Standardized response contract separating user-facing content from internal orchestration state."""
+
+    content: str = Field(..., description="Validated user-facing content rendered in the UI")
+    format: ResponseFormatType = Field(
+        default="markdown",
+        description="Explicit presentation format: 'markdown' or 'json'",
+    )
+    intent: str = Field(
+        default="question_answering",
+        description="Classified conversational intent guiding structure and tone",
+    )
+    sources: List[RetrievedChunk] = Field(
+        default_factory=list,
+        description="Retrieved source passages supporting the answer",
+    )
+    citations: List[CitationItem] = Field(
+        default_factory=list,
+        description="Verified source citations referenced inside content",
+    )
+    metadata: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Internal normalization, provenance, and quality metadata (never raw-rendered to user)",
     )
 
 
@@ -235,6 +272,18 @@ class ChatResponse(BaseModel):
         default=None,
         description="Whether document retrieval actually executed during generation",
     )
+    response_format: Optional[ResponseFormatType] = Field(
+        default=None,
+        description="Validated presentation format ('markdown' or 'json')",
+    )
+    response_intent: Optional[str] = Field(
+        default=None,
+        description="Detected user intent category",
+    )
+    quality_evaluation: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Independent response-quality evaluation summary",
+    )
     provenance: Optional[ResponseProvenance] = Field(
         default=None,
         description="Structured provenance metadata identifying answer source, checked documents, evidence availability, and fallback reason.",
@@ -336,6 +385,9 @@ class MessageOut(BaseModel):
     response_type: Optional[ResponseType] = None
     grounding_status: Optional[GroundingStatusType] = None
     retrieval_performed: Optional[bool] = None
+    response_format: Optional[ResponseFormatType] = None
+    response_intent: Optional[str] = None
+    quality_evaluation: Optional[Dict[str, Any]] = None
     provenance: Optional[ResponseProvenance] = None
     tokens_used: Optional[int] = None
     latency_ms: Optional[float] = None

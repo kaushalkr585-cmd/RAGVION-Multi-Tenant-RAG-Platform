@@ -106,10 +106,16 @@ from app.intelligence.conversation_context import (
     build_historical_provenance_payload,
     resolve_conversation_context,
 )
+from app.evaluation.response_quality import ResponseQualityEvaluator
 from app.intelligence.response_intelligence import (
     analyze_response_intent,
     build_format_directive,
+    resolve_response_intent_with_llm,
     validate_or_repair_json,
+)
+from app.intelligence.response_normalizer import (
+    UnexpectedJsonStreamGuard,
+    normalize_response,
 )
 from app.intelligence.query_transform import (
     QueryTransformer,
@@ -840,9 +846,10 @@ async def guest_chat_stream(
                 knowledge_mode=effective_knowledge_mode,
                 resolution=conv_resolution,
             )
-            intent_spec = analyze_response_intent(
+            intent_spec = await resolve_response_intent_with_llm(
                 sanitized_query,
                 [{"role": getattr(m, "role", ""), "content": getattr(m, "content", "")} for m in (sanitized_history if route_decision.uses_conversation_context else [])],
+                llm_client=llm,
             )
             fmt_directive = build_format_directive(intent_spec, knowledge_mode=effective_knowledge_mode)
             for res_evt in conv_resolution.trace_events:
@@ -983,8 +990,17 @@ async def guest_chat_stream(
                     validated_text = json_res.normalized_text if json_res.is_valid else raw_json
                     if json_res.is_valid:
                         trace_steps.append("json_validated:valid")
-                    gen_parts.append(validated_text)
-                    yield f"event: token\ndata: {json.dumps({'delta': validated_text})}\n\n"
+                    guest_json_contract = normalize_response(
+                        validated_text,
+                        intent_spec,
+                        query=sanitized_query,
+                        sources=[],
+                        citations=[],
+                    )
+                    emitted_guest_json = guest_json_contract.content
+                    gen_parts.append(emitted_guest_json)
+                    guest_streamed_any = bool(emitted_guest_json.strip())
+                    yield f"event: token\ndata: {json.dumps({'delta': emitted_guest_json})}\n\n"
                 else:
                     if is_fallback:
                         g_fbs_kw: Dict[str, Any] = {
@@ -1023,13 +1039,36 @@ async def guest_chat_stream(
                         if "max_tokens" in g_ggs_sig:
                             g_ggs_kw["max_tokens"] = intent_spec.recommended_max_tokens
                         token_iter = llm.generate_general_stream(**g_ggs_kw)
+                    guest_gen_guard = UnexpectedJsonStreamGuard(enabled=True)
+                    guest_streamed_any = False
                     async for tok in strip_citations_from_stream(token_iter):
                         if await http_request.is_disconnected():
                             return
                         gen_parts.append(tok)
-                        yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
+                        emit_tok = guest_gen_guard.feed(tok)
+                        if emit_tok:
+                            if emit_tok.strip():
+                                guest_streamed_any = True
+                            yield f"event: token\ndata: {json.dumps({'delta': emit_tok})}\n\n"
+                    guest_leftover = guest_gen_guard.drain_buffered()
+                    if guest_leftover and not guest_gen_guard.buffering:
+                        if guest_leftover.strip():
+                            guest_streamed_any = True
+                        yield f"event: token\ndata: {json.dumps({'delta': guest_leftover})}\n\n"
                 llm_ms = (time.perf_counter() - t_gen0) * 1000.0
-                complete = "".join(gen_parts) if intent_spec.strict_json_only else sanitize_non_document_citations("".join(gen_parts))
+                raw_complete = "".join(gen_parts) if intent_spec.strict_json_only else sanitize_non_document_citations("".join(gen_parts))
+                guest_gen_resp = normalize_response(
+                    raw_complete,
+                    intent_spec,
+                    query=sanitized_query,
+                    sources=[],
+                    citations=[],
+                )
+                complete = guest_gen_resp.content
+                if guest_gen_resp.metadata.get("normalized"):
+                    trace_steps.append(f"response_normalized:{guest_gen_resp.metadata.get('normalization_reason', 'ok')}")
+                if not guest_streamed_any and complete:
+                    yield f"event: token\ndata: {json.dumps({'delta': complete})}\n\n"
                 source_types = resolve_source_types(
                     conversation_mode="general_chat",
                     answer=complete,
@@ -1156,9 +1195,20 @@ async def guest_chat_stream(
                     grounding_status=ground_status,
                     document_warnings_present=bool(policy.mode == "general_ai" and is_pure_insufficient_evidence_answer(complete)),
                 )
+                guest_gen_quality = ResponseQualityEvaluator().evaluate_response(
+                    query=sanitized_query,
+                    content=complete,
+                    response_format=guest_gen_resp.format,
+                    intent_spec=intent_spec,
+                    knowledge_mode=effective_knowledge_mode,
+                    citations_count=0,
+                    is_insufficient_evidence=False,
+                    response_type=resp_type,
+                    general_ai_leak_detected=False,
+                )
                 gen_comp = evaluate_mode_policy_compliance(gen_tele)
                 yield f"event: sources\ndata: {json.dumps({'strategy': request.strategy, 'sources': [], 'citations': []})}\n\n"
-                yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': 'general_chat', 'source_types': source_types, 'knowledge_mode_used': effective_knowledge_mode, 'selected_knowledge_mode': provenance_obj.selected_knowledge_mode, 'response_type': provenance_obj.response_type, 'grounding_status': provenance_obj.grounding_status, 'retrieval_performed': provenance_obj.retrieval_performed, 'provenance': provenance_obj.model_dump(), 'strategy': request.strategy, 'query_mode': request.query_mode, 'citations': [], 'guardrails': g_report.model_dump(), 'suggested_follow_ups': follow_ups, 'execution_trace': trace_steps, 'mode_telemetry': gen_tele, 'policy_compliance': gen_comp})}\n\n"
+                yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': 'general_chat', 'source_types': source_types, 'knowledge_mode_used': effective_knowledge_mode, 'selected_knowledge_mode': provenance_obj.selected_knowledge_mode, 'response_type': provenance_obj.response_type, 'grounding_status': provenance_obj.grounding_status, 'retrieval_performed': provenance_obj.retrieval_performed, 'response_format': guest_gen_resp.format, 'response_intent': guest_gen_resp.intent, 'quality_evaluation': guest_gen_quality.model_dump(), 'normalized_content': complete if guest_gen_resp.metadata.get('normalized') else None, 'provenance': provenance_obj.model_dump(), 'strategy': request.strategy, 'query_mode': request.query_mode, 'citations': [], 'guardrails': g_report.model_dump(), 'suggested_follow_ups': follow_ups, 'execution_trace': trace_steps, 'mode_telemetry': gen_tele, 'policy_compliance': gen_comp})}\n\n"
                 yield "event: done\ndata: {}\n\n"
 
             async def _finish_guest_historical_provenance() -> AsyncIterator[str]:
@@ -1937,8 +1987,17 @@ async def guest_chat_stream(
                 validated_json = json_res.normalized_text if json_res.is_valid else raw_json
                 if json_res.is_valid:
                     trace_steps.append("json_validated:valid")
-                parts.append(validated_json)
-                yield f"event: token\ndata: {json.dumps({'delta': validated_json})}\n\n"
+                guest_rag_json_contract = normalize_response(
+                    validated_json,
+                    intent_spec,
+                    query=sanitized_query,
+                    sources=retrieved_chunks,
+                    citations=[],
+                )
+                emitted_guest_rag_json = guest_rag_json_contract.content
+                parts.append(emitted_guest_rag_json)
+                guest_rag_streamed_any = bool(emitted_guest_rag_json.strip())
+                yield f"event: token\ndata: {json.dumps({'delta': emitted_guest_rag_json})}\n\n"
             else:
                 guest_stream_kwargs: Dict[str, Any] = {
                     "query": guest_generation_query,
@@ -1957,11 +2016,22 @@ async def guest_chat_stream(
                 if "max_tokens" in guest_sig_params:
                     guest_stream_kwargs["max_tokens"] = intent_spec.recommended_max_tokens
 
+                guest_rag_guard = UnexpectedJsonStreamGuard(enabled=True)
+                guest_rag_streamed_any = False
                 async for token in llm.generate_stream(**guest_stream_kwargs):
                     if await http_request.is_disconnected():
                         return
                     parts.append(token)
-                    yield f"event: token\ndata: {json.dumps({'delta': token})}\n\n"
+                    emit_tok = guest_rag_guard.feed(token)
+                    if emit_tok:
+                        if emit_tok.strip():
+                            guest_rag_streamed_any = True
+                        yield f"event: token\ndata: {json.dumps({'delta': emit_tok})}\n\n"
+                guest_rag_leftover = guest_rag_guard.drain_buffered()
+                if guest_rag_leftover and not guest_rag_guard.buffering:
+                    if guest_rag_leftover.strip():
+                        guest_rag_streamed_any = True
+                    yield f"event: token\ndata: {json.dumps({'delta': guest_rag_leftover})}\n\n"
             llm_ms = (time.perf_counter() - t_llm0) * 1000.0
             trace_steps.append(f"8.llm_generation_completed:{llm_ms:.1f}ms")
             _GUEST_LAST_MODE[gid] = "rag"
@@ -2031,6 +2101,8 @@ async def guest_chat_stream(
                     if await http_request.is_disconnected():
                         return
                     parts.append(tok)
+                    if tok.strip():
+                        guest_rag_streamed_any = True
                     yield f"event: token\ndata: {json.dumps({'delta': tok})}\n\n"
                 complete = sanitize_non_document_citations("".join(parts))
                 citations = []
@@ -2107,8 +2179,32 @@ async def guest_chat_stream(
                 response_classification=response_mode,
             )
             trace_steps.append(f"10.response_delivered:{dur:.1f}ms")
+            guest_rag_resp = normalize_response(
+                complete,
+                intent_spec,
+                query=sanitized_query,
+                sources=[] if hybrid_recovery_used else retrieved_chunks,
+                citations=citations,
+            )
+            complete = guest_rag_resp.content
+            if guest_rag_resp.metadata.get("normalized"):
+                trace_steps.append(f"response_normalized:{guest_rag_resp.metadata.get('normalization_reason', 'ok')}")
+            if not guest_rag_streamed_any and complete:
+                yield f"event: token\ndata: {json.dumps({'delta': complete})}\n\n"
+
             sources_dicts = [] if hybrid_recovery_used else [c.model_dump() for c in retrieved_chunks]
             citations_dicts = [cit.model_dump() for cit in citations]
+            guest_rag_quality = ResponseQualityEvaluator().evaluate_response(
+                query=sanitized_query,
+                content=complete,
+                response_format=guest_rag_resp.format,
+                intent_spec=intent_spec,
+                knowledge_mode=effective_knowledge_mode,
+                citations_count=len(citations_dicts),
+                is_insufficient_evidence=is_honest_insufficiency,
+                response_type=resp_type,
+                general_ai_leak_detected=general_ai_leak_detected,
+            )
 
             log_knowledge_mode_decision(
                 request_id=request_id,
@@ -2186,7 +2282,7 @@ async def guest_chat_stream(
             rag_comp = evaluate_mode_policy_compliance(rag_tele)
 
             yield f"event: sources\ndata: {json.dumps({'strategy': request.strategy, 'sources': sources_dicts, 'citations': citations_dicts})}\n\n"
-            yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': effective_guest_conv_mode, 'source_types': source_types, 'knowledge_mode_used': effective_knowledge_mode, 'selected_knowledge_mode': provenance_obj.selected_knowledge_mode, 'response_type': provenance_obj.response_type, 'grounding_status': provenance_obj.grounding_status, 'retrieval_performed': provenance_obj.retrieval_performed, 'provenance': provenance_obj.model_dump(), 'strategy': request.strategy, 'query_mode': request.query_mode, 'citations': citations_dicts, 'guardrails': guard_report.model_dump(), 'execution_trace': trace_steps, 'mode_telemetry': rag_tele, 'policy_compliance': rag_comp})}\n\n"
+            yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': effective_guest_conv_mode, 'source_types': source_types, 'knowledge_mode_used': effective_knowledge_mode, 'selected_knowledge_mode': provenance_obj.selected_knowledge_mode, 'response_type': provenance_obj.response_type, 'grounding_status': provenance_obj.grounding_status, 'retrieval_performed': provenance_obj.retrieval_performed, 'response_format': guest_rag_resp.format, 'response_intent': guest_rag_resp.intent, 'quality_evaluation': guest_rag_quality.model_dump(), 'normalized_content': complete if guest_rag_resp.metadata.get('normalized') else None, 'provenance': provenance_obj.model_dump(), 'strategy': request.strategy, 'query_mode': request.query_mode, 'citations': citations_dicts, 'guardrails': guard_report.model_dump(), 'execution_trace': trace_steps, 'mode_telemetry': rag_tele, 'policy_compliance': rag_comp})}\n\n"
             yield "event: done\ndata: {}\n\n"
         except asyncio.CancelledError:
             logger.info(

@@ -60,12 +60,15 @@ from app.intelligence.query_transform import (
     QueryTransformer,
     detect_comparison_or_compound_query,
 )
+from app.evaluation.response_quality import ResponseQualityEvaluator
 from app.intelligence.response_intelligence import (
     ResponseIntentSpec,
     analyze_response_intent,
     build_format_directive,
+    resolve_response_intent_with_llm,
     validate_or_repair_json,
 )
+from app.intelligence.response_normalizer import normalize_response
 from app.intelligence.router import (
     QueryRouter,
     RouteDecision,
@@ -176,6 +179,9 @@ class RAGGraphState(TypedDict):
     fallback_type: str
     generation_route: str
     response_format: str
+    response_contract_format: str
+    response_intent: str
+    quality_evaluation: Optional[Dict[str, Any]]
     general_ai_leak_detected: bool
     mode_telemetry: Optional[Dict[str, Any]]
     policy_compliance: Optional[Dict[str, Any]]
@@ -649,9 +655,10 @@ class RAGWorkflowOrchestrator:
             if (is_casual and knowledge_mode != "general_ai")
             else (GENERAL_AI_MODE_SYSTEM_PROMPT if knowledge_mode == "general_ai" else None)
         )
-        intent_spec = analyze_response_intent(
+        intent_spec = await resolve_response_intent_with_llm(
             query,
             [{"role": getattr(m, "role", ""), "content": getattr(m, "content", "")} for m in response_history],
+            llm_client=generation_llm,
         )
         fmt_directive = build_format_directive(intent_spec, knowledge_mode=knowledge_mode)
         gen_kwargs: Dict[str, Any] = {
@@ -686,6 +693,17 @@ class RAGWorkflowOrchestrator:
                 trace.append("json_validated:valid")
         else:
             answer = sanitize_non_document_citations(answer)
+
+        assistant_resp = normalize_response(
+            answer,
+            intent_spec,
+            query=query,
+            sources=[],
+            citations=[],
+        )
+        answer = assistant_resp.content
+        if assistant_resp.metadata.get("normalized"):
+            trace.append(f"response_normalized:{assistant_resp.metadata.get('normalization_reason', 'ok')}")
 
         follow_ups: List[str] = []
         if not state.get("skip_follow_up_generation", False):
@@ -761,6 +779,17 @@ class RAGWorkflowOrchestrator:
             tenant_user_id=state.get("user_id", "default"),
             provenance=provenance,
         )
+        quality_report = ResponseQualityEvaluator().evaluate_response(
+            query=query,
+            content=answer,
+            response_format=assistant_resp.format,
+            intent_spec=intent_spec,
+            knowledge_mode=knowledge_mode,
+            citations_count=0,
+            is_insufficient_evidence=False,
+            response_type=resp_type,
+            general_ai_leak_detected=False,
+        )
         return {
             "answer": answer,
             "conversation_mode": "general_chat",
@@ -782,6 +811,9 @@ class RAGWorkflowOrchestrator:
             "fallback_type": "none",
             "generation_route": gen_route,
             "response_format": intent_spec.format_kind,
+            "response_contract_format": assistant_resp.format,
+            "response_intent": assistant_resp.intent,
+            "quality_evaluation": quality_report.model_dump(),
             "general_ai_leak_detected": False,
         }
 
@@ -816,9 +848,10 @@ class RAGWorkflowOrchestrator:
         candidate_filenames = state.get("candidate_filenames") or []
         checked_chunks = state.get("checked_chunks") or []
         assessment = state.get("evidence_assessment")
-        intent_spec = analyze_response_intent(
+        intent_spec = await resolve_response_intent_with_llm(
             query,
             [{"role": getattr(m, "role", ""), "content": getattr(m, "content", "")} for m in response_history],
+            llm_client=generation_llm,
         )
         fmt_directive = build_format_directive(intent_spec, knowledge_mode=knowledge_mode)
         fb_kwargs: Dict[str, Any] = {
@@ -854,6 +887,17 @@ class RAGWorkflowOrchestrator:
                 trace.append("json_validated:valid")
         else:
             answer = sanitize_non_document_citations(answer)
+
+        assistant_resp = normalize_response(
+            answer,
+            intent_spec,
+            query=query,
+            sources=[],
+            citations=[],
+        )
+        answer = assistant_resp.content
+        if assistant_resp.metadata.get("normalized"):
+            trace.append(f"response_normalized:{assistant_resp.metadata.get('normalization_reason', 'ok')}")
 
         follow_ups: List[str] = []
         if not state.get("skip_follow_up_generation", False):
@@ -901,6 +945,17 @@ class RAGWorkflowOrchestrator:
             tenant_user_id=state.get("user_id", "default"),
             provenance=provenance,
         )
+        quality_report = ResponseQualityEvaluator().evaluate_response(
+            query=query,
+            content=answer,
+            response_format=assistant_resp.format,
+            intent_spec=intent_spec,
+            knowledge_mode=knowledge_mode,
+            citations_count=0,
+            is_insufficient_evidence=False,
+            response_type="general_ai",
+            general_ai_leak_detected=False,
+        )
         return {
             "answer": answer,
             "conversation_mode": "general_chat",
@@ -917,6 +972,9 @@ class RAGWorkflowOrchestrator:
             "fallback_type": "general_ai",
             "generation_route": "hybrid_general_fallback",
             "response_format": intent_spec.format_kind,
+            "response_contract_format": assistant_resp.format,
+            "response_intent": assistant_resp.intent,
+            "quality_evaluation": quality_report.model_dump(),
             "general_ai_leak_detected": False,
         }
 
@@ -1379,9 +1437,10 @@ class RAGWorkflowOrchestrator:
         if use_hybrid_prompt:
             trace.append("generation:hybrid_synthesis")
 
-        intent_spec = analyze_response_intent(
+        intent_spec = await resolve_response_intent_with_llm(
             query,
             [{"role": getattr(m, "role", ""), "content": getattr(m, "content", "")} for m in response_history],
+            llm_client=generation_llm,
         )
         fmt_directive = build_format_directive(intent_spec, knowledge_mode=knowledge_mode)
         gen_kwargs: Dict[str, Any] = {
@@ -1418,6 +1477,17 @@ class RAGWorkflowOrchestrator:
             if json_res.is_valid:
                 answer = json_res.normalized_text
                 trace.append("json_validated:valid")
+
+        assistant_resp = normalize_response(
+            answer,
+            intent_spec,
+            query=query,
+            sources=chunks,
+            citations=[],
+        )
+        answer = assistant_resp.content
+        if assistant_resp.metadata.get("normalized"):
+            trace.append(f"response_normalized:{assistant_resp.metadata.get('normalization_reason', 'ok')}")
 
         leaked_general = False
         if not policy.general_ai_enabled:
@@ -1458,6 +1528,8 @@ class RAGWorkflowOrchestrator:
                 else ("strict_document_grounded" if not policy.general_ai_enabled else "hybrid_document_grounded")
             ),
             "response_format": intent_spec.format_kind,
+            "response_contract_format": assistant_resp.format,
+            "response_intent": assistant_resp.intent,
             "general_ai_leak_detected": leaked_general,
         }
 
@@ -1582,6 +1654,17 @@ class RAGWorkflowOrchestrator:
             response_mode=response_mode,
         )
 
+        quality_report = ResponseQualityEvaluator().evaluate_response(
+            query=query,
+            content=answer,
+            response_format=str(state.get("response_contract_format") or ("json" if intent_spec.strict_json_only else "markdown")),  # type: ignore[arg-type]
+            intent_spec=intent_spec,
+            knowledge_mode=knowledge_mode,
+            citations_count=len(citations),
+            is_insufficient_evidence=is_insufficient,
+            response_type=resp_type,
+            general_ai_leak_detected=bool(state.get("general_ai_leak_detected", False)),
+        )
         return {
             "citations": citations,
             "guardrail_report": report,
@@ -1590,6 +1673,9 @@ class RAGWorkflowOrchestrator:
             "unsupported_reason": fb_reason or ("insufficient_document_evidence" if is_insufficient else None),
             "fallback_reason": fb_reason if response_mode != "DOCUMENT_GROUNDED" else None,
             "execution_trace": trace,
+            "response_contract_format": str(state.get("response_contract_format") or ("json" if intent_spec.strict_json_only else "markdown")),
+            "response_intent": str(state.get("response_intent") or intent_spec.intent_category),
+            "quality_evaluation": quality_report.model_dump(),
         }
 
     async def ainvoke(self, input_state: Dict[str, Any]) -> RAGGraphState:
@@ -1629,6 +1715,9 @@ class RAGWorkflowOrchestrator:
         input_state.setdefault("fallback_type", "none")
         input_state.setdefault("generation_route", "unknown")
         input_state.setdefault("response_format", "text")
+        input_state.setdefault("response_contract_format", "markdown")
+        input_state.setdefault("response_intent", "question_answering")
+        input_state.setdefault("quality_evaluation", None)
         input_state.setdefault("general_ai_leak_detected", False)
         input_state.setdefault("mode_telemetry", None)
         input_state.setdefault("policy_compliance", None)
