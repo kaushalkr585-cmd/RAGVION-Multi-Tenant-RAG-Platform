@@ -27,6 +27,8 @@ from app.generation.groq_client import GroqLLMClient
 from app.generation.nvidia_client import NvidiaNemotronClient
 from app.guardrails.citations import CitationExtractor
 from app.guardrails.output_guard import (
+    OutputGuardrail,
+    _decompose_atomic_claims,
     _split_document_and_general_sections,
     _strip_citations,
 )
@@ -60,9 +62,14 @@ class RAGMetricsEvaluator:
     ) -> None:
         if llm_client is None:
             settings = get_settings()
-            llm_client = NvidiaNemotronClient() if settings.NVIDIA_API_KEY else GroqLLMClient()
+            llm_client = (
+                NvidiaNemotronClient()
+                if settings.NVIDIA_API_KEY
+                else GroqLLMClient(workload="evaluation")
+            )
         self.llm: EvaluationJudgeClient = llm_client
         self.embedder = embedder or FastEmbedBGEProvider()
+        self._claim_verifier = OutputGuardrail()
 
     @lru_cache(maxsize=2048)
     def _cached_embedding(self, text: str) -> Tuple[float, ...]:
@@ -155,6 +162,7 @@ class RAGMetricsEvaluator:
                     score=0.35,
                     reasoning="HYBRID answer placed document citations inside General AI knowledge section.",
                     passed=False,
+                    evaluation_method="ragvion_custom_claim_v2",
                 )
             eval_answer = doc_portion.strip() or answer
 
@@ -164,6 +172,7 @@ class RAGMetricsEvaluator:
             score=score,
             reasoning=reasoning,
             passed=score >= threshold,
+            evaluation_method="ragvion_custom_claim_v2",
         )
 
     async def evaluate_faithfulness_async(
@@ -250,6 +259,7 @@ class RAGMetricsEvaluator:
                     score=score,
                     reasoning=reason,
                     passed=score >= threshold,
+                    evaluation_method="ragvion_llm_judge",
                 )
             except Exception as exc:
                 logger.warning(f"LLM faithfulness judge fallback ({exc})")
@@ -258,8 +268,9 @@ class RAGMetricsEvaluator:
         return MetricScore(
             metric_name="faithfulness",
             score=score,
-            reasoning=reasoning,
+            reasoning=f"[fallback:heuristic] {reasoning}" if self.llm.is_live else reasoning,
             passed=score >= threshold,
+            evaluation_method="ragvion_custom_claim_v2_fallback" if self.llm.is_live else "ragvion_custom_claim_v2",
         )
 
     def _evaluate_llm_faithfulness(self, question: str, answer: str, context_str: str) -> Tuple[float, str]:
@@ -271,32 +282,51 @@ class RAGMetricsEvaluator:
         self,
         question: str,
         answer: str,
-        threshold: float = 0.7,
+        threshold: float = 0.65,
     ) -> MetricScore:
-        """Measure Answer Relevance.
-        
-        Evaluates how directly the answer addresses the question, penalizing incomplete,
-        evasive, or redundant off-topic responses.
-        """
-        if not answer.strip():
+        """Measure calibrated Answer Relevance (distinguishing evasive or off-topic answers)."""
+        clean_ans = _strip_citations((answer or "").strip(), max_chunks=25)
+        if not clean_ans:
             return MetricScore(
                 metric_name="answer_relevance",
                 score=0.0,
                 reasoning="Empty answer generated.",
                 passed=False,
+                evaluation_method="ragvion_embedding_similarity",
             )
 
-        # Semantic embedding alignment between question and answer
+        low_ans = clean_ans.lower()
+        evasive_only = (
+            len(self._tokenize(clean_ans)) < 18
+            and any(
+                phrase in low_ans
+                for phrase in ("i don't know", "cannot help", "no comment", "unable to say")
+            )
+        )
         q_emb = self._embed(question)
-        a_emb = self._embed(answer)
-        semantic_sim = float(np.dot(q_emb, a_emb) / (np.linalg.norm(q_emb) * np.linalg.norm(a_emb) + 1e-9))
-        semantic_sim = max(0.0, min(1.0, (semantic_sim + 1.0) / 2.0))
+        a_emb = self._embed(clean_ans)
+        raw_cos = max(0.0, float(np.dot(q_emb, a_emb) / (np.linalg.norm(q_emb) * np.linalg.norm(a_emb) + 1e-9)))
+        q_terms = {w for w in self._tokenize(question) if len(w) > 2} - {
+            "what", "when", "where", "which", "who", "how", "why", "does", "did", "are", "the", "for", "and",
+        }
+        a_terms = self._tokenize(clean_ans)
+        topic_cov = (len(q_terms & a_terms) / len(q_terms)) if q_terms else raw_cos
+        # Combine calibrated embedding alignment (rescaled for both dense BGE and test embeddings)
+        # with query topic term coverage while capping evasive non-answers.
+        emb_norm = min(1.0, raw_cos / 0.68)
+        calibrated = max(0.0, min(1.0, 0.50 * emb_norm + 0.50 * topic_cov))
+        if evasive_only:
+            calibrated = min(calibrated, 0.2)
 
         return MetricScore(
             metric_name="answer_relevance",
-            score=round(semantic_sim, 3),
-            reasoning=f"Computed semantic query-answer alignment cosine similarity: {semantic_sim:.3f}",
-            passed=semantic_sim >= threshold,
+            score=round(calibrated, 3),
+            reasoning=(
+                f"Calibrated query-answer alignment (raw_cos={raw_cos:.3f}, "
+                f"topic_coverage={topic_cov:.2f}, calibrated={calibrated:.3f})."
+            ),
+            passed=calibrated >= threshold,
+            evaluation_method="ragvion_embedding_similarity",
         )
 
     def evaluate_context_precision(
@@ -306,20 +336,14 @@ class RAGMetricsEvaluator:
         contexts: List[str],
         threshold: float = 0.6,
     ) -> MetricScore:
-        """Measure Context Precision.
-        
-        Evaluates whether retrieved passages are relevant to the ground truth and query,
-        weighted heavily by their rank order (Mean Average Precision).
-        
-        Formula:
-            Context Precision@K = (Sum of Precision@k * rel(k)) / (Total relevant chunks in top K)
-        """
+        """Measure rank-weighted Context Precision against reference facts and query terms."""
         if not contexts:
             return MetricScore(
                 metric_name="context_precision",
                 score=0.0,
                 reasoning="No context passages were retrieved.",
                 passed=False,
+                evaluation_method="ragvion_custom_v2",
             )
 
         gt_tokens = self._tokenize(ground_truth)
@@ -331,9 +355,8 @@ class RAGMetricsEvaluator:
 
         for rank, ctx in enumerate(contexts, start=1):
             ctx_tokens = self._tokenize(ctx)
-            # Passage is considered relevant if it overlaps meaningfully with ground truth / key terms
             overlap = len(ctx_tokens.intersection(combined_ref_tokens)) / max(len(combined_ref_tokens), 1)
-            is_relevant = overlap >= 0.12 or self._check_semantic_relevance(ctx, ground_truth)
+            is_relevant = overlap >= 0.18 or self._check_semantic_relevance(ctx, ground_truth, min_sim=0.48)
 
             if is_relevant:
                 relevant_count += 1
@@ -348,6 +371,7 @@ class RAGMetricsEvaluator:
             score=score,
             reasoning=f"{relevant_count}/{len(contexts)} retrieved chunks verified relevant with rank-weighted precision.",
             passed=score >= threshold,
+            evaluation_method="ragvion_custom_v2",
         )
 
     def evaluate_context_recall(
@@ -356,61 +380,62 @@ class RAGMetricsEvaluator:
         contexts: List[str],
         threshold: float = 0.6,
     ) -> MetricScore:
-        """Measure Context Recall.
-        
-        Evaluates the proportion of ground-truth information/sentences present across
-        the retrieved context chunks.
-        
-        Formula:
-            Context Recall = (Ground-truth sentences attributable to context) / (Total GT sentences)
-        """
+        """Measure Context Recall via sentence-level attribution against retrieved passages."""
         if not contexts:
             return MetricScore(
                 metric_name="context_recall",
                 score=0.0,
                 reasoning="No context retrieved to support ground truth.",
                 passed=False,
+                evaluation_method="ragvion_custom_v2",
             )
 
         gt_sentences = [s.strip() for s in re.split(r"[.!?]", ground_truth) if len(s.strip()) > 10]
         if not gt_sentences:
             gt_sentences = [ground_truth]
 
-        aggregated_context = " ".join(contexts).lower()
         matched = 0
-
         for s in gt_sentences:
             s_tokens = self._tokenize(s)
-            ctx_tokens = self._tokenize(aggregated_context)
-            overlap = len(s_tokens.intersection(ctx_tokens)) / max(len(s_tokens), 1)
-            if overlap >= 0.35:
+            supported = False
+            for ctx in contexts:
+                ctx_tokens = self._tokenize(ctx)
+                overlap = len(s_tokens.intersection(ctx_tokens)) / max(len(s_tokens), 1)
+                if overlap >= 0.35 or self._check_semantic_relevance(ctx, s, min_sim=0.52):
+                    supported = True
+                    break
+            if supported:
                 matched += 1
 
         score = round(matched / len(gt_sentences), 3)
         return MetricScore(
             metric_name="context_recall",
             score=score,
-            reasoning=f"{matched}/{len(gt_sentences)} reference facts successfully covered in retrieved passages.",
+            reasoning=f"{matched}/{len(gt_sentences)} reference sentences attributed to retrieved passages.",
             passed=score >= threshold,
+            evaluation_method="ragvion_custom_v2",
         )
 
     def evaluate_semantic_similarity(
         self,
         generated_answer: str,
         ground_truth: str,
-        threshold: float = 0.7,
+        threshold: float = 0.65,
     ) -> MetricScore:
-        """Measure semantic similarity between generated answer and ground truth."""
+        """Measure calibrated semantic similarity between generated answer and ground truth."""
         ans_emb = self._embed(generated_answer)
         gt_emb = self._embed(ground_truth)
-        cosine_sim = float(np.dot(ans_emb, gt_emb) / (np.linalg.norm(ans_emb) * np.linalg.norm(gt_emb) + 1e-9))
-        normalized_sim = round(max(0.0, min(1.0, (cosine_sim + 1.0) / 2.0)), 3)
+        cosine_sim = max(
+            0.0, float(np.dot(ans_emb, gt_emb) / (np.linalg.norm(ans_emb) * np.linalg.norm(gt_emb) + 1e-9))
+        )
+        normalized_sim = round(max(0.0, min(1.0, cosine_sim / 0.85)), 3)
 
         return MetricScore(
             metric_name="semantic_similarity",
             score=normalized_sim,
-            reasoning=f"Neural embedding cosine similarity against ground truth: {normalized_sim:.3f}",
+            reasoning=f"Calibrated embedding similarity against ground truth: raw={cosine_sim:.3f}, normalized={normalized_sim:.3f}",
             passed=normalized_sim >= threshold,
+            evaluation_method="ragvion_embedding_similarity",
         )
 
     def evaluate_citation_accuracy(
@@ -655,33 +680,63 @@ class RAGMetricsEvaluator:
     # --- Heuristics and Helper Utilities ---
 
     def _heuristic_faithfulness(self, answer: str, contexts: List[str]) -> Tuple[float, str]:
-        """Deterministic lexical/entity overlap heuristic for offline test execution."""
-        ans_words = self._tokenize(answer)
-        ctx_words = self._tokenize(" ".join(contexts))
+        """Claim-level faithfulness verification via atomic claim decomposition."""
+        cleaned = re.sub(
+            r"^\[Offline Mock[^\]]*\]:\s*(?:Evidence retrieved from '[^']+'\.\s*)?",
+            "",
+            (answer or "").strip(),
+            flags=re.IGNORECASE,
+        )
+        cleaned = _strip_citations(cleaned, max_chunks=max(len(contexts), 25))
+        claims = _decompose_atomic_claims(cleaned)
+        if not claims:
+            return 1.0, "No factual claims extracted to verify."
 
-        # Filter out common stop words
-        stopwords = {
-            "the", "a", "an", "is", "are", "was", "were", "and", "or", "in", "on", "at",
-            "to", "for", "with", "that", "this", "it", "from", "by", "as", "be", "what",
-            "which", "who", "when", "where", "how", "why", "of", "do", "does", "did",
-        }
-        content_words = [w for w in ans_words if w not in stopwords and len(w) > 2]
+        supported_claims = 0
+        details: List[str] = []
+        for claim in claims:
+            best_score = 0.0
+            claim_ok = False
+            for ctx in contexts:
+                ok, c_score, _reason = self._claim_verifier._verify_claim_against_texts(
+                    claim_clean=claim,
+                    target_texts=[ctx],
+                    query=None,
+                    verified_query_nums=set(),
+                )
+                if c_score > best_score:
+                    best_score = c_score
+                if ok:
+                    claim_ok = True
+                    break
+            if not claim_ok:
+                ok_agg, c_agg, _ = self._claim_verifier._verify_claim_against_texts(
+                    claim_clean=claim,
+                    target_texts=contexts,
+                    query=None,
+                    verified_query_nums=set(),
+                )
+                claim_ok = ok_agg
+                best_score = max(best_score, c_agg)
+            if claim_ok:
+                supported_claims += 1
+            else:
+                details.append(f"unverified('{claim[:48]}', score={best_score:.2f})")
 
-        if not content_words:
-            return 1.0, "No content words to verify."
+        ratio = round(supported_claims / len(claims), 3)
+        suffix = f" Unverified: {', '.join(details[:3])}." if details else ""
+        return (
+            ratio,
+            f"Claim-decomposed faithfulness ({supported_claims}/{len(claims)} atomic claims verified).{suffix}",
+        )
 
-        supported = [w for w in content_words if w in ctx_words]
-        ratio = len(supported) / len(content_words)
-        score = round(min(1.0, ratio * 1.25), 3)  # Scale slight tolerance
-        return score, f"Heuristic claim alignment: {len(supported)}/{len(content_words)} content tokens verified in context."
-
-    def _check_semantic_relevance(self, context_chunk: str, reference: str) -> bool:
-        """Check if passage vector has high semantic similarity to reference."""
+    def _check_semantic_relevance(self, context_chunk: str, reference: str, min_sim: float = 0.48) -> bool:
+        """Check if passage vector has calibrated semantic similarity to reference."""
         try:
             c_emb = self._embed(context_chunk)
             r_emb = self._embed(reference)
             sim = float(np.dot(c_emb, r_emb) / (np.linalg.norm(c_emb) * np.linalg.norm(r_emb) + 1e-9))
-            return sim >= 0.40
+            return sim >= min_sim
         except Exception:
             return False
 

@@ -279,16 +279,13 @@ def test_document_suggestions_tenant_and_workspace_isolation(client: TestClient)
     assert up_a1.status_code == 201
     doc_a1 = up_a1.json()["document_id"]
 
-    # Tenant B trying to inspect Tenant A's workspace_id and document_id gets empty state (zero leakage)
+    # Tenant B trying to inspect Tenant A's workspace_id and document_id is strictly rejected (404 workspace isolation)
     leak_attempt = base.post(
         "/api/v1/documents/suggestions",
         headers=headers_b,
         json={"workspace_id": ws_a1, "document_ids": [doc_a1], "count": 4},
     )
-    assert leak_attempt.status_code == 200
-    assert leak_attempt.json()["state"] == "empty"
-    assert leak_attempt.json()["document_count"] == 0
-    assert leak_attempt.json()["suggestions"] == []
+    assert leak_attempt.status_code == 404
 
     # Same user's empty second workspace ws_a2 must not receive ws_a1 suggestions
     ws_a2_res = base.post(
@@ -303,20 +300,24 @@ def test_document_suggestions_tenant_and_workspace_isolation(client: TestClient)
 
 def test_guest_document_suggestions_isolation_and_lifecycle(client: TestClient) -> None:
     """Guest suggestions stay strictly scoped per guest session ID and reset on delete."""
+    from tests.helpers import create_guest_session
+
     clear_suggestion_cache()
     spy_llm = _SpySuggestionLLM()
     app.dependency_overrides[get_llm_client] = lambda: spy_llm
 
-    guest_a = "guest_sug_alpha123"
-    guest_b = "guest_sug_beta456"
+    client_a = TestClient(client.app)
+    client_b = TestClient(client.app)
+    guest_a, _ = create_guest_session(client_a)
+    guest_b, _ = create_guest_session(client_b)
 
     # Empty initially
-    res0 = client.post("/api/v1/guest/documents/suggestions", json={"guest_session_id": guest_a})
+    res0 = client_a.post("/api/v1/guest/documents/suggestions", json={"guest_session_id": guest_a})
     assert res0.status_code == 200
     assert res0.json()["state"] == "empty"
 
     # Upload guest doc
-    up = client.post(
+    up = client_a.post(
         f"/api/v1/guest/documents/upload?guest_session_id={guest_a}&strategy=recursive",
         files={"file": ("guest_notes.txt", io.BytesIO(b"Hybrid BM25 plus vector search achieves higher recall."), "text/plain")},
     )
@@ -324,7 +325,7 @@ def test_guest_document_suggestions_isolation_and_lifecycle(client: TestClient) 
     guest_doc_id = up.json()["document_id"]
 
     # Ready + cached
-    res1 = client.post(
+    res1 = client_a.post(
         "/api/v1/guest/documents/suggestions",
         json={"guest_session_id": guest_a, "document_ids": [guest_doc_id]},
     )
@@ -333,7 +334,7 @@ def test_guest_document_suggestions_isolation_and_lifecycle(client: TestClient) 
     assert res1.json()["cached"] is False
     assert spy_llm.calls == 1
 
-    res2 = client.post(
+    res2 = client_a.post(
         "/api/v1/guest/documents/suggestions",
         json={"guest_session_id": guest_a, "document_ids": [guest_doc_id]},
     )
@@ -342,7 +343,7 @@ def test_guest_document_suggestions_isolation_and_lifecycle(client: TestClient) 
     assert spy_llm.calls == 1
 
     # Guest B cannot access Guest A's document suggestions
-    cross_guest = client.post(
+    cross_guest = client_b.post(
         "/api/v1/guest/documents/suggestions",
         json={"guest_session_id": guest_b, "document_ids": [guest_doc_id]},
     )
@@ -351,12 +352,12 @@ def test_guest_document_suggestions_isolation_and_lifecycle(client: TestClient) 
     assert cross_guest.json()["suggestions"] == []
 
     # Deleting removes doc and returns Guest A immediately to EMPTY
-    del_res = client.delete(
+    del_res = client_a.delete(
         f"/api/v1/guest/documents/{guest_doc_id}?guest_session_id={guest_a}"
     )
     assert del_res.status_code == 200
 
-    res3 = client.post(
+    res3 = client_a.post(
         "/api/v1/guest/documents/suggestions",
         json={"guest_session_id": guest_a},
     )

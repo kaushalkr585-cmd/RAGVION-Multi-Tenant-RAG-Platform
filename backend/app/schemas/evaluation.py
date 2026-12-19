@@ -58,6 +58,10 @@ class MetricScore(BaseModel):
     score: float = Field(..., ge=0.0, le=1.0, description="Normalized metric score between 0.0 and 1.0")
     reasoning: Optional[str] = Field(default=None, description="LLM judge reasoning / step-by-step audit trail")
     passed: bool = Field(default=True, description="Whether the score meets the acceptance threshold")
+    evaluation_method: str = Field(
+        default="ragvion_custom_v2",
+        description="Explicit evaluation engine provenance (e.g. ragvion_custom_claim_v2, ragvion_llm_judge, ragvion_embedding_similarity; distinct from upstream ragas).",
+    )
 
 
 class SampleEvaluationResult(BaseModel):

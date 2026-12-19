@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime, timezone
 import logging
 from threading import Lock
+import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from app.schemas.evaluation import (
@@ -587,6 +588,42 @@ class RunControlRegistry:
         self._lock = Lock()
         self._runs: Dict[str, _RunControlState] = {}
         self._worker_wakeups: Set[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+        self._last_db_sync: Dict[str, float] = {}
+
+    def sync_from_db(
+        self,
+        run_id: str,
+        *,
+        epoch: Optional[int] = None,
+        force: bool = False,
+    ) -> None:
+        """Synchronize cross-process pause/cancel signals written by another worker/API process."""
+        now_m = time.monotonic()
+        with self._lock:
+            if not force and (now_m - self._last_db_sync.get(run_id, 0.0)) < 0.25:
+                return
+            self._last_db_sync[run_id] = now_m
+        try:
+            from app.db.database import SessionLocal
+            from app.db.models import EvaluationRunRecord
+
+            with SessionLocal() as db:
+                row = (
+                    db.query(EvaluationRunRecord.status, EvaluationRunRecord.lifecycle_epoch)
+                    .filter(EvaluationRunRecord.id == run_id)
+                    .first()
+                )
+            if not row:
+                return
+            db_status, db_epoch = str(row[0] or ""), int(row[1] or 1)
+            if epoch is not None and db_epoch != epoch:
+                return
+            if db_status in {"cancelling", "cancellation_requested", "cancelled"}:
+                self.request_cancel(run_id, epoch=db_epoch)
+            elif db_status in {"pausing", "paused"}:
+                self.request_pause(run_id, epoch=db_epoch)
+        except Exception:
+            pass
 
     def _get_or_create(self, run_id: str) -> _RunControlState:
         state = self._runs.get(run_id)
@@ -694,6 +731,11 @@ class RunControlRegistry:
     def is_cancelled(self, run_id: str, *, epoch: Optional[int] = None) -> bool:
         with self._lock:
             state = self._runs.get(run_id)
+            if state is not None and (epoch is None or epoch == state.epoch) and state.cancel_requested:
+                return True
+        self.sync_from_db(run_id, epoch=epoch)
+        with self._lock:
+            state = self._runs.get(run_id)
             if state is None:
                 return False
             if epoch is not None and epoch != state.epoch:
@@ -701,6 +743,11 @@ class RunControlRegistry:
             return bool(state.cancel_requested)
 
     def is_pause_requested(self, run_id: str, *, epoch: Optional[int] = None) -> bool:
+        with self._lock:
+            state = self._runs.get(run_id)
+            if state is not None and (epoch is None or epoch == state.epoch) and state.pause_requested:
+                return True
+        self.sync_from_db(run_id, epoch=epoch)
         with self._lock:
             state = self._runs.get(run_id)
             if state is None:

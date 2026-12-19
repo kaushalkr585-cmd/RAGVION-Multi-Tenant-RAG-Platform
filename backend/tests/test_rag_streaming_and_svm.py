@@ -101,7 +101,9 @@ def test_svm_pdf_upload_streaming_and_citations(client: TestClient) -> None:
 
 def test_guest_streaming_with_svm_pdf_zero_persistence(client: TestClient) -> None:
     """Verify Guest streaming RAG emits status/token/citations on temp SVM PDF with zero DB persistence."""
-    gid = "guest_svmtest123456"
+    from tests.helpers import create_guest_session
+
+    gid, _ = create_guest_session(client)
     up = client.post(
         f"/api/v1/guest/documents/upload?guest_session_id={gid}",
         files={"file": ("SVM_Kernels.pdf", _build_svm_kernels_pdf(), "application/pdf")},

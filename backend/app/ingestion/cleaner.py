@@ -73,16 +73,16 @@ class TextCleaner:
         if not text:
             return ""
 
-        # Step 1: Remove lone UTF-16 surrogates and replacement characters early
-        cleaned = cls.CORRUPT_GLYPH_PATTERN.sub("", text)
-
-        # Step 2: Normalize Unicode representation to Compatibility Decomposition + Canonical Composition (NFKC)
-        # Converts full-width characters, non-standard symbols, and composite glyphs
-        cleaned = unicodedata.normalize("NFKC", cleaned)
-
-        # Step 3: Replace common ligatures, PDF symbol bullets, and non-standard punctuation
+        # Step 1: Replace common ligatures and PDF symbol/Wingdings bullets BEFORE stripping PUA glyphs
+        cleaned = text
         for ligature, replacement in cls.LIGATURE_MAP.items():
             cleaned = cleaned.replace(ligature, replacement)
+
+        # Step 2: Remove remaining lone UTF-16 surrogates, private-use glyphs, and replacement chars
+        cleaned = cls.CORRUPT_GLYPH_PATTERN.sub("", cleaned)
+
+        # Step 3: Normalize Unicode representation to NFKC
+        cleaned = unicodedata.normalize("NFKC", cleaned)
 
         # Step 4: Normalize exotic Unicode spaces to standard ASCII spaces
         cleaned = cls.UNICODE_SPACE_PATTERN.sub(" ", cleaned)

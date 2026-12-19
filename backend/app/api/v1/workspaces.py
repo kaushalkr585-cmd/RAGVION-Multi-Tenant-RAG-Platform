@@ -58,25 +58,27 @@ async def list_workspaces(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> List[WorkspaceItem]:
+    from sqlalchemy import func
+
     workspaces = (
         db.query(Workspace)
         .filter(Workspace.owner_id == current_user.id, Workspace.is_deleted.is_(False))
         .order_by(Workspace.created_at.asc())
         .all()
     )
-    items: List[WorkspaceItem] = []
-    for ws in workspaces:
-        doc_count = (
-            db.query(DocumentRecord)
-            .filter(
-                DocumentRecord.owner_id == current_user.id,
-                DocumentRecord.workspace_id == ws.id,
-                DocumentRecord.is_deleted.is_(False),
-            )
-            .count()
+    if not workspaces:
+        return []
+    counts_rows = (
+        db.query(DocumentRecord.workspace_id, func.count(DocumentRecord.id))
+        .filter(
+            DocumentRecord.owner_id == current_user.id,
+            DocumentRecord.is_deleted.is_(False),
         )
-        items.append(_to_workspace_item(ws, doc_count))
-    return items
+        .group_by(DocumentRecord.workspace_id)
+        .all()
+    )
+    counts_by_ws = {ws_id: int(cnt or 0) for ws_id, cnt in counts_rows}
+    return [_to_workspace_item(ws, counts_by_ws.get(ws.id, 0)) for ws in workspaces]
 
 
 @router.post("", response_model=WorkspaceItem, status_code=status.HTTP_201_CREATED, summary="Create workspace")
@@ -92,6 +94,7 @@ async def create_workspace(
         config_json=payload.config_json,
     )
     db.add(ws)
+    db.flush()
     record_audit_event(
         db,
         action="workspace.create",

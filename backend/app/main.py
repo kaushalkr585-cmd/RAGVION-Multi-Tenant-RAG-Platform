@@ -38,6 +38,53 @@ from app.retrieval.sparse_bm25 import sync_bm25_index_from_db
 _perf_logger = get_logger("app.perf")
 
 
+class SecurityHeadersMiddleware:
+    """Emit HSTS, strict API CSP, clickjacking, and MIME-sniffing protections."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        settings = get_settings()
+        req_headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        forwarded_proto = (req_headers.get(b"x-forwarded-proto") or b"").decode("latin1").lower()
+        is_https = scope.get("scheme") == "https" or forwarded_proto == "https" or settings.APP_ENV == "production"
+        is_docs_route = (scope.get("path") or "") in {"/docs", "/redoc", "/openapi.json"}
+
+        async def send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("X-Frame-Options", "DENY")
+                headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+                headers.setdefault(
+                    "Permissions-Policy",
+                    "camera=(), microphone=(), geolocation=()",
+                )
+                if is_docs_route:
+                    headers.setdefault(
+                        "Content-Security-Policy",
+                        "default-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; frame-ancestors 'none'; base-uri 'self'",
+                    )
+                else:
+                    headers.setdefault(
+                        "Content-Security-Policy",
+                        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                    )
+                if is_https:
+                    headers.setdefault(
+                        "Strict-Transport-Security",
+                        "max-age=31536000; includeSubDomains",
+                    )
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
 class ServerTimingMiddleware:
     """Zero-buffering ASGI middleware emitting Server-Timing and X-Request-ID headers."""
 
@@ -215,9 +262,18 @@ def create_app() -> FastAPI:
         allow_origins=allowed_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-User-Id", "X-Requested-With"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Idempotency-Key",
+            "X-User-Id",
+            "X-Requested-With",
+            "X-Guest-CSRF",
+            "X-CSRF-Token",
+        ],
     )
     app.add_middleware(GZipMiddleware, minimum_size=512)
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(ServerTimingMiddleware)
 
     # Register custom domain exception handler

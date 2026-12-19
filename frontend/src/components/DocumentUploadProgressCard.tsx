@@ -1,9 +1,11 @@
 "use client";
 
-import React from "react";
+import React, { useState } from "react";
 import {
   AlertCircle,
   Check,
+  ChevronDown,
+  ChevronUp,
   File,
   FileCode2,
   FileSpreadsheet,
@@ -14,6 +16,7 @@ import {
 } from "@/components/icons";
 import { ManagedDocument, UploadTransferItem } from "@/lib/types";
 import {
+  BatchProgressSummary,
   derivePipelineView,
   formatDocumentTypeLabel,
   formatUploadBytes,
@@ -163,7 +166,7 @@ export function UploadTransferCard({
       <div className="h-1.5 w-full rounded-full bg-[var(--surface-stone)] overflow-hidden">
         <div
           className={`h-full rounded-full transition-[width] duration-150 ease-out ${
-            isError ? "bg-red-500" : isCancelled ? "bg-neutral-500" : "bg-blue-500"
+            isError ? "bg-red-500" : isCancelled ? "bg-neutral-500" : "bg-[var(--accent-primary)]"
           }`}
           style={{ width: `${Math.max(item.phase === "uploading" ? 2 : 100, item.uploadPercentage)}%` }}
         />
@@ -210,7 +213,7 @@ export function DocumentProcessingCard({
       ? "bg-red-500"
       : doc.status === "cancelled"
       ? "bg-neutral-500"
-      : "bg-blue-500";
+      : "bg-[var(--accent-primary)]";
 
   const pctTextClass =
     doc.status === "completed"
@@ -278,6 +281,22 @@ export function DocumentProcessingCard({
         </div>
       </div>
 
+      {/* Optional Phase 1 -> Phase 2 Transition Indicator */}
+      {doc.uploadCompleted && !view.isTerminal && doc.currentStage !== "downloading" && (
+        <div className="space-y-1 pb-1.5 border-b border-[var(--border-subtle)]">
+          <div className="flex items-center justify-between gap-2 text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">
+            <span className="inline-flex items-center gap-1">
+              <Check className="w-3 h-3" />
+              Upload completed
+            </span>
+            <span className="tabular-nums">100%</span>
+          </div>
+          <div className="h-1 w-full rounded-full bg-emerald-500/20 overflow-hidden">
+            <div className="h-full w-full rounded-full bg-emerald-500" />
+          </div>
+        </div>
+      )}
+
       {/* Stage Headline & Percentage */}
       <div className="flex items-center justify-between gap-2 text-[12px]">
         <span
@@ -289,16 +308,20 @@ export function DocumentProcessingCard({
           {view.headline}
         </span>
         <span className={`tabular-nums font-medium shrink-0 ${pctTextClass}`}>
-          {view.progressPct}%
+          {view.progressIndeterminate ? "In progress" : `${view.progressPct}%`}
         </span>
       </div>
 
       {/* Progress Bar */}
       <div className="h-1.5 w-full rounded-full bg-[var(--surface-stone)] overflow-hidden">
-        <div
-          className={`h-full rounded-full transition-[width] duration-300 ease-out ${barClass}`}
-          style={{ width: `${Math.max(doc.status === "queued" ? 5 : 4, view.progressPct)}%` }}
-        />
+        {view.progressIndeterminate ? (
+          <div className="h-full w-2/5 rounded-full bg-[var(--accent-primary)] animate-pulse" />
+        ) : (
+          <div
+            className={`h-full rounded-full transition-[width] duration-300 ease-out ${barClass}`}
+            style={{ width: `${Math.max(doc.status === "queued" ? 5 : 4, view.progressPct)}%` }}
+          />
+        )}
       </div>
 
       {/* Real Backend Pipeline Timeline */}
@@ -357,6 +380,91 @@ export function DocumentProcessingCard({
           );
         })}
       </div>
+    </div>
+  );
+}
+
+export function UploadBatchSummary({
+  summary,
+  title = "Upload & Ingestion Progress",
+  onDismissCompleted,
+  defaultExpanded = true,
+  children,
+}: {
+  summary: BatchProgressSummary;
+  title?: string;
+  onDismissCompleted?: () => void;
+  defaultExpanded?: boolean;
+  children?: React.ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const activeCount = summary.uploading + summary.processing + summary.pending;
+  const allDone = summary.total > 0 && activeCount === 0;
+
+  return (
+    <div className="rounded-xl border border-[var(--border-subtle)] bg-paper/80 overflow-hidden">
+      <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-stone)]/40">
+        <button
+          type="button"
+          onClick={() => setExpanded((prev) => !prev)}
+          className="flex items-center gap-2 min-w-0 text-left cursor-pointer"
+          aria-expanded={expanded}
+        >
+          {expanded ? (
+            <ChevronUp className="w-3.5 h-3.5 text-muted shrink-0" />
+          ) : (
+            <ChevronDown className="w-3.5 h-3.5 text-muted shrink-0" />
+          )}
+          <span className="text-[12.5px] font-semibold text-ink truncate">{title}</span>
+          <span className="text-[11px] text-muted tabular-nums shrink-0">
+            {summary.completed}/{summary.total} ready
+            {activeCount > 0 ? ` · ${activeCount} active` : ""}
+            {summary.failed > 0 ? ` · ${summary.failed} failed` : ""}
+          </span>
+        </button>
+
+        <div className="flex items-center gap-2.5 shrink-0">
+          <span
+            className={`text-[11.5px] font-medium tabular-nums ${
+              allDone && summary.failed === 0
+                ? "text-emerald-700 dark:text-emerald-400"
+                : summary.failed > 0 && activeCount === 0
+                ? "text-red-600 dark:text-red-400"
+                : "text-blue-600 dark:text-blue-400"
+            }`}
+          >
+            {summary.hasIndeterminate && activeCount > 0 ? "In progress" : `${summary.overallPct}%`}
+          </span>
+          {summary.completed > 0 && onDismissCompleted && (
+            <button
+              type="button"
+              onClick={onDismissCompleted}
+              className="text-[11px] font-medium text-muted hover:text-ink transition-colors cursor-pointer"
+            >
+              Clear done
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="h-1 w-full bg-[var(--surface-stone)] overflow-hidden">
+        {summary.hasIndeterminate && activeCount > 0 ? (
+          <div className="h-full w-1/2 rounded-full bg-[var(--accent-primary)] animate-pulse" />
+        ) : (
+          <div
+            className={`h-full transition-[width] duration-300 ease-out ${
+              allDone && summary.failed === 0
+                ? "bg-emerald-500"
+                : summary.failed > 0 && activeCount === 0
+                ? "bg-red-500"
+                : "bg-[var(--accent-primary)]"
+            }`}
+            style={{ width: `${Math.max(activeCount > 0 ? 4 : 0, summary.overallPct)}%` }}
+          />
+        )}
+      </div>
+
+      {expanded && children && <div className="p-3 space-y-2.5">{children}</div>}
     </div>
   );
 }

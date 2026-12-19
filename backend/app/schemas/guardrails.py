@@ -4,7 +4,7 @@ Defines structured schemas for clickable inline citations, input validation repo
 relevance gating outcomes, and output hallucination risk assessments.
 """
 
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -68,6 +68,21 @@ class OutputValidationResult(BaseModel):
     )
     claim_attribution_warnings: List[str] = Field(
         default_factory=list, description="Warnings when cited sentences lack support in the target chunk"
+    )
+    claim_verdicts: List[Dict[str, Any]] = Field(
+        default_factory=list, description="Per-claim entailment verification verdicts and matched sources"
+    )
+    unsupported_claims: List[str] = Field(
+        default_factory=list, description="Atomic claims in document-grounded text lacking chunk entailment"
+    )
+    suppressed_citation_indices: List[int] = Field(
+        default_factory=list, description="Citation indices suppressed because no entailed claim supported them"
+    )
+    support_classification: Literal[
+        "fully_supported", "partially_supported", "unsupported", "not_applicable"
+    ] = Field(
+        default="fully_supported",
+        description="Claim-level grounding classification across the document-attributed response",
     )
     unverified_numbers: List[str] = Field(
         default_factory=list, description="Numbers present in document claims that were absent from retrieved passages"

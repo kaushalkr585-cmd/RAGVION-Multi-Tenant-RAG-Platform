@@ -33,6 +33,7 @@ from app.schemas.document import (
     IngestionResponse,
     TextChunk,
 )
+from app.services.ingestion_progress import publish_document_progress
 
 logger = get_logger(__name__)
 
@@ -46,7 +47,13 @@ def sanitize_filename(filename: str) -> str:
     return cleaned[:180] or "document.bin"
 
 
-def resolve_user_workspace(db: Session, owner_id: str, workspace_id: Optional[str]) -> str:
+def resolve_user_workspace(
+    db: Session,
+    owner_id: str,
+    workspace_id: Optional[str],
+    *,
+    strict: bool = False,
+) -> str:
     """Resolve explicit workspace_id (verifying ownership) or user's first active workspace."""
     if workspace_id:
         ws = (
@@ -60,6 +67,13 @@ def resolve_user_workspace(db: Session, owner_id: str, workspace_id: Optional[st
         )
         if ws:
             return ws.id
+        if strict:
+            from fastapi import HTTPException, status
+
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Workspace not found.",
+            )
     ws = (
         db.query(Workspace)
         .filter(Workspace.owner_id == owner_id, Workspace.is_deleted.is_(False))
@@ -178,6 +192,56 @@ def ensure_document_bm25_synced(
             metadata={
                 **(r.metadata_json or {}),
                 "filename": (r.metadata_json or {}).get("filename") or doc_row.filename,
+                "user_id": r.owner_id,
+                "workspace_id": r.workspace_id,
+            },
+        )
+        for r in rows
+    ]
+    bm25_index.index_chunks(upserts)
+
+
+def ensure_documents_bm25_synced_batch(
+    db: Session,
+    doc_rows: List[DocumentRecord],
+    bm25_index: BM25Index,
+) -> None:
+    """Batch-hydrate missing completed documents into BM25 with a single SQL query (avoids N+1)."""
+    missing_docs = [
+        d
+        for d in doc_rows
+        if d.status == "completed"
+        and not d.is_deleted
+        and (d.chunk_count or 0) > 0
+        and not bm25_index.has_document(d.id)
+    ]
+    if not missing_docs:
+        return
+    missing_by_id = {d.id: d for d in missing_docs}
+    owner_ids = list({d.owner_id for d in missing_docs})
+    rows = (
+        db.query(DocumentChunkRecord)
+        .filter(
+            DocumentChunkRecord.document_id.in_(list(missing_by_id.keys())),
+            DocumentChunkRecord.owner_id.in_(owner_ids),
+        )
+        .order_by(DocumentChunkRecord.document_id.asc(), DocumentChunkRecord.chunk_index.asc())
+        .all()
+    )
+    if not rows:
+        return
+    upserts = [
+        TextChunk(
+            chunk_id=r.id,
+            document_id=r.document_id,
+            text=r.text,
+            chunk_index=r.chunk_index,
+            page_number=r.page_number,
+            char_count=r.char_count,
+            metadata={
+                **(r.metadata_json or {}),
+                "filename": (r.metadata_json or {}).get("filename")
+                or (missing_by_id[r.document_id].filename if r.document_id in missing_by_id else ""),
                 "user_id": r.owner_id,
                 "workspace_id": r.workspace_id,
             },
@@ -475,17 +539,25 @@ def purge_document_vectors_and_chunks(
     owner_id: str,
     vector_store: QdrantVectorStore,
     bm25_index: BM25Index,
+    *,
+    strict: bool = True,
 ) -> None:
-    """Remove all prior vector points, BM25 entries, and SQL chunk rows for a document."""
+    """Remove all prior vector points, BM25 entries, and SQL chunk rows atomically."""
     try:
         vector_store.delete_by_document(document_id=doc_id, user_id=owner_id)
     except Exception as q_exc:
-        logger.warning(f"Warning purging vectors for doc '{doc_id}': {q_exc}")
+        if strict:
+            logger.error(f"Strict vector purge failed for doc '{doc_id}': {q_exc}")
+            raise
+        logger.warning(f"Best-effort warning purging vectors for doc '{doc_id}': {q_exc}")
 
     try:
-        bm25_index.delete_by_document(document_id=doc_id)
+        bm25_index.delete_by_document(document_id=doc_id, user_id=owner_id)
     except Exception as bm_exc:
-        logger.warning(f"Warning purging BM25 entries for doc '{doc_id}': {bm_exc}")
+        if strict:
+            logger.error(f"Strict BM25 purge failed for doc '{doc_id}': {bm_exc}")
+            raise
+        logger.warning(f"Best-effort warning purging BM25 entries for doc '{doc_id}': {bm_exc}")
 
     db.query(DocumentChunkRecord).filter(
         DocumentChunkRecord.document_id == doc_id,
@@ -634,6 +706,25 @@ def process_document_lifecycle(
                     job_row.lease_expires_at = None
             db.commit()
 
+            publish_document_progress(
+                scope_key=f"user:{doc_row.owner_id}",
+                document_id=doc_row.id,
+                filename=doc_row.filename,
+                user_id=doc_row.owner_id,
+                workspace_id=doc_row.workspace_id,
+                phase="ingestion",
+                status=doc_row.status,
+                stage=stage,
+                progress=resolved_pct,
+                total_chunks=resolved_total if resolved_total > 0 else None,
+                processed_chunks=resolved_processed if resolved_total > 0 else None,
+                message=(
+                    f"Generating embeddings ({resolved_processed}/{resolved_total} chunks)..."
+                    if stage == "embedding_generation" and resolved_total > 0
+                    else None
+                ),
+            )
+
         try:
             # Resolve file path on disk
             target_file_path = file_path or doc_row.storage_path
@@ -663,14 +754,17 @@ def process_document_lifecycle(
                 f"[ingestion job={log_job_id}] Extracting document='{doc_row.id}' user='{doc_row.owner_id}' file='{doc_row.filename}'"
             )
 
-            # Purge any stale vectors/chunks from prior attempts before writing new state
-            purge_document_vectors_and_chunks(
-                db=db,
-                doc_id=doc_row.id,
-                owner_id=doc_row.owner_id,
-                vector_store=vector_store,
-                bm25_index=bm25_index,
-            )
+            # Non-destructive re-ingestion: keep prior Qdrant/BM25/SQL chunks intact until
+            # parsing, chunking, and embedding all succeed completely.
+            prior_chunk_ids = {
+                row[0]
+                for row in db.query(DocumentChunkRecord.id)
+                .filter(
+                    DocumentChunkRecord.document_id == doc_row.id,
+                    DocumentChunkRecord.owner_id == doc_row.owner_id,
+                )
+                .all()
+            }
 
             def _on_stage_change(stage_name: str, total_pages: Optional[int]) -> None:
                 if total_pages is not None and total_pages != doc_row.total_pages:
@@ -823,6 +917,10 @@ def process_document_lifecycle(
                         processed_chunks=total_chunk_count,
                     )
 
+                new_chunk_ids = {chunk.chunk_id for chunk in chunks}
+                stale_chunk_ids = list(prior_chunk_ids - new_chunk_ids)
+
+                bm25_index.delete_by_document(document_id=doc_row.id, user_id=doc_row.owner_id)
                 bm25_index.index_chunks(chunks=chunks)
                 # Ensure zero duplicate primary keys on SQL chunk persistence
                 db.query(DocumentChunkRecord).filter(
@@ -844,27 +942,47 @@ def process_document_lifecycle(
                         )
                     )
                 db.flush()
+                if stale_chunk_ids and hasattr(vector_store, "delete_chunk_ids"):
+                    vector_store.delete_chunk_ids(
+                        document_id=doc_row.id,
+                        user_id=doc_row.owner_id,
+                        chunk_ids=stale_chunk_ids,
+                    )
             except DocumentIngestionCancelled:
                 db.rollback()
                 raise
             except Exception as index_exc:
-                logger.error(
-                    f"[ingestion job={log_job_id}] Indexing failed partway; cleaning up partial vectors/chunks: {index_exc}"
-                )
                 db.rollback()
-                try:
-                    purge_document_vectors_and_chunks(
-                        db=db,
-                        doc_id=doc_row.id,
-                        owner_id=doc_row.owner_id,
-                        vector_store=vector_store,
-                        bm25_index=bm25_index,
+                if not prior_chunk_ids:
+                    logger.error(
+                        f"[ingestion job={log_job_id}] Initial indexing failed partway; cleaning up partial vectors/chunks: {index_exc}"
                     )
-                except Exception as cleanup_exc:
-                    logger.warning(f"[ingestion job={log_job_id}] Partial cleanup warning: {cleanup_exc}")
+                    try:
+                        purge_document_vectors_and_chunks(
+                            db=db,
+                            doc_id=doc_row.id,
+                            owner_id=doc_row.owner_id,
+                            vector_store=vector_store,
+                            bm25_index=bm25_index,
+                            strict=False,
+                        )
+                    except Exception as cleanup_exc:
+                        logger.warning(f"[ingestion job={log_job_id}] Partial cleanup warning: {cleanup_exc}")
+                else:
+                    logger.error(
+                        f"[ingestion job={log_job_id}] Re-ingestion indexing failed; preserving {len(prior_chunk_ids)} prior chunks: {index_exc}"
+                    )
                 raise
 
             _check_not_cancelled()
+            _sync_progress(
+                "finalizing",
+                doc_status="processing",
+                progress_pct=95,
+                total_chunks=total_chunk_count,
+                processed_chunks=total_chunk_count,
+                embedding_status="completed",
+            )
             _sync_progress(
                 "ready",
                 doc_status="completed",
@@ -904,6 +1022,7 @@ def process_document_lifecycle(
                     owner_id=doc_row.owner_id,
                     vector_store=vector_store,
                     bm25_index=bm25_index,
+                    strict=False,
                 )
             except Exception:
                 pass
@@ -919,6 +1038,19 @@ def process_document_lifecycle(
                 job_row.lease_expires_at = None
                 job_row.completed_at = _utcnow()
             db.commit()
+            publish_document_progress(
+                scope_key=f"user:{doc_row.owner_id}",
+                document_id=doc_row.id,
+                filename=doc_row.filename,
+                user_id=doc_row.owner_id,
+                workspace_id=doc_row.workspace_id,
+                phase="ingestion",
+                status="cancelled",
+                stage="cancelled",
+                progress=int(getattr(doc_row, "progress_pct", 0) or 0),
+                message="Ingestion cancelled by user.",
+                error_details="Ingestion cancelled by user.",
+            )
             return None, "Ingestion cancelled by user."
 
         except Exception as exc:
@@ -935,6 +1067,19 @@ def process_document_lifecycle(
                 job_row.error_message = str(exc)
                 job_row.lease_expires_at = None
             db.commit()
+            publish_document_progress(
+                scope_key=f"user:{doc_row.owner_id}",
+                document_id=doc_row.id,
+                filename=doc_row.filename,
+                user_id=doc_row.owner_id,
+                workspace_id=doc_row.workspace_id,
+                phase="ingestion",
+                status="failed",
+                stage="failed",
+                progress=int(getattr(doc_row, "progress_pct", 0) or 0),
+                message=str(exc),
+                error_details=str(exc),
+            )
             if raise_on_error:
                 raise
             return None, str(exc)

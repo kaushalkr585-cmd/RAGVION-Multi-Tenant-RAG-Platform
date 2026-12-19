@@ -599,8 +599,10 @@ def test_retrieval_failure_handled_gracefully(client: TestClient) -> None:
 
 def test_guest_mode_grounded_suggestions_to_chat_e2e(client: TestClient) -> None:
     """Guest upload 2 docs -> grounded suggestions -> click suggestion via /guest/chat/stream -> verified citations."""
+    from tests.helpers import create_guest_session
+
     clear_suggestion_cache()
-    gid = "guest_e2e_evidence_01"
+    gid, _ = create_guest_session(client)
 
     up1 = client.post(
         f"/api/v1/guest/documents/upload?guest_session_id={gid}",

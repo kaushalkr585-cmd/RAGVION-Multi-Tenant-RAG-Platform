@@ -179,8 +179,15 @@ def _build_account_state(user: User, db: Session) -> UserAccountState:
         db.commit()
         db.refresh(drive_row)
 
+    raw_accent = getattr(prefs_row, "accent_color", None)
+    accent_val = (
+        str(raw_accent).strip().upper()
+        if isinstance(raw_accent, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", raw_accent.strip())
+        else "#F1F1F1"
+    )
     prefs = RagvionPreferences(
         theme=prefs_row.theme if prefs_row.theme in ("light", "dark") else "light",
+        accent_color=accent_val,
         default_retrieval_strategy=prefs_row.default_retrieval_strategy,
         default_query_mode=prefs_row.default_query_mode,
         default_chunking_strategy=prefs_row.default_chunking_strategy,
@@ -325,6 +332,7 @@ async def update_preferences(
         db.add(prefs_row)
 
     prefs_row.theme = prefs.theme
+    prefs_row.accent_color = prefs.accent_color
     prefs_row.default_retrieval_strategy = prefs.default_retrieval_strategy
     prefs_row.default_query_mode = prefs.default_query_mode
     prefs_row.default_chunking_strategy = prefs.default_chunking_strategy
@@ -345,16 +353,22 @@ async def upload_user_avatar(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> UserAccountState:
-    data = await file.read()
+    buf = bytearray()
+    while True:
+        chunk = await file.read(256 * 1024)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > MAX_AVATAR_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Profile picture must be 5 MB or smaller.",
+            )
+    data = bytes(buf)
     if not data:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded image file is empty.",
-        )
-    if len(data) > MAX_AVATAR_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Profile picture must be 5 MB or smaller.",
         )
 
     ext = _detect_image_extension(data, file.content_type)

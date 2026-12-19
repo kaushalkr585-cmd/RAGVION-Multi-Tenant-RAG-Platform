@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Loader2, LogIn, UserPlus, AlertCircle, CheckCircle2, Eye, EyeOff } from "@/components/icons";
 import { AuthShell } from "@/components/AuthShell";
-import { authGetGoogleUrl, authLogin, authRegister } from "@/lib/api";
+import { authGetGoogleUrl, authLogin, authRegister, sanitizeRedirectPath } from "@/lib/api";
 
 interface UnifiedAuthViewProps {
   initialMode?: "login" | "register";
@@ -19,7 +19,7 @@ export function UnifiedAuthView({ initialMode }: UnifiedAuthViewProps) {
     rawMode === "register" || initialMode === "register" ? "register" : "login";
 
   const rawNext = params.get("next") || "/";
-  const nextUrl = rawNext.startsWith("/") ? rawNext : "/";
+  const nextUrl = sanitizeRedirectPath(rawNext, "/");
 
   const [mode, setMode] = useState<"login" | "register">(resolvedInitial);
   const [name, setName] = useState("");
@@ -31,7 +31,7 @@ export function UnifiedAuthView({ initialMode }: UnifiedAuthViewProps) {
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [verificationToken, setVerificationToken] = useState<string | null>(null);
+  const [registrationSuccess, setRegistrationSuccess] = useState(false);
 
   const switchMode = (nextMode: "login" | "register") => {
     setMode(nextMode);
@@ -83,12 +83,11 @@ export function UnifiedAuthView({ initialMode }: UnifiedAuthViewProps) {
       }
       setLoading(true);
       try {
-        const res = await authRegister({ name, email, password });
-        if (res.verification_token_preview) {
-          setVerificationToken(res.verification_token_preview);
-        } else {
+        await authRegister({ name, email, password });
+        setRegistrationSuccess(true);
+        setTimeout(() => {
           router.replace(nextUrl);
-        }
+        }, 600);
       } catch (err: any) {
         setError(err.message || "Registration failed.");
       } finally {
@@ -120,31 +119,20 @@ export function UnifiedAuthView({ initialMode }: UnifiedAuthViewProps) {
     }
   };
 
-  if (verificationToken) {
+  if (registrationSuccess) {
     return (
       <AuthShell
-        title="Verify your email"
-        subtitle="Your account & default workspace are ready."
+        title="Welcome to RAGVION"
+        subtitle="Redirecting to your workspace..."
       >
-        <div className="space-y-4 text-center">
+        <div className="py-4 space-y-4 text-center">
           <CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto" />
-          <p className="text-sm text-ink m-0">
-            Account created for <strong>{email}</strong>. Verify your email or enter Ragvion now.
+          <p className="text-sm font-medium text-ink m-0">
+            Account created successfully. Welcome to RAGVION!
           </p>
-          <div className="flex flex-col gap-2.5 pt-2">
-            <Link
-              href={`/auth/verify-email?token=${encodeURIComponent(verificationToken)}`}
-              className="w-full h-11 rounded-xl bg-obsidian text-alabaster text-sm font-semibold flex items-center justify-center"
-            >
-              Verify Email Address
-            </Link>
-            <button
-              type="button"
-              onClick={() => router.replace(nextUrl)}
-              className="w-full h-10 rounded-xl border border-black/15 dark:border-white/15 text-xs font-medium text-ink cursor-pointer"
-            >
-              Continue to Ragvion
-            </button>
+          <div className="flex items-center justify-center gap-2 text-xs text-muted">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            <span>Opening your dashboard...</span>
           </div>
         </div>
       </AuthShell>
@@ -373,7 +361,7 @@ export function UnifiedAuthView({ initialMode }: UnifiedAuthViewProps) {
           <button
             type="submit"
             disabled={loading || googleLoading}
-            className="w-full h-11 rounded-xl bg-obsidian hover:opacity-90 text-alabaster text-sm font-semibold flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
+            className="ragvion-accent-btn w-full h-11 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
           >
             {loading ? (
               <Loader2 className="w-4 h-4 animate-spin" />

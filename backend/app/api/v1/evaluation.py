@@ -1,6 +1,7 @@
 """RAG Evaluation, Custom Datasets, and Historical Benchmark Runs (DB-Persisted)."""
 
 import asyncio
+import anyio
 from datetime import datetime, timezone
 import inspect
 import json
@@ -11,7 +12,7 @@ import time
 import threading
 from typing import Any, AsyncIterator, Dict, List, Optional, Set
 from uuid import uuid4
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import or_, update
@@ -20,7 +21,7 @@ from sqlalchemy.orm import Session, object_session
 
 from app.api.deps import get_metrics_evaluator
 from app.core.config import get_settings
-from app.core.security import get_current_user
+from app.core.security import get_current_user, get_current_user_detached
 from app.db.database import SessionLocal, get_db
 from app.db.models import (
     EvaluationCaseRecord,
@@ -134,14 +135,21 @@ class EvaluationRunSummaryOut(BaseModel):
 
 _RUN_LOCKS_GUARD = threading.Lock()
 _RUN_MUTATION_LOCKS: Dict[str, threading.Lock] = {}
+_MAX_RUN_LOCKS = 512
 
 
 def _get_run_lock(run_id: str) -> threading.Lock:
     with _RUN_LOCKS_GUARD:
-        lock = _RUN_MUTATION_LOCKS.get(run_id)
+        lock = _RUN_MUTATION_LOCKS.pop(run_id, None)
         if lock is None:
             lock = threading.Lock()
-            _RUN_MUTATION_LOCKS[run_id] = lock
+        _RUN_MUTATION_LOCKS[run_id] = lock
+        if len(_RUN_MUTATION_LOCKS) > _MAX_RUN_LOCKS:
+            for old_key in list(_RUN_MUTATION_LOCKS.keys()):
+                if len(_RUN_MUTATION_LOCKS) <= _MAX_RUN_LOCKS:
+                    break
+                if old_key != run_id and not _RUN_MUTATION_LOCKS[old_key].locked():
+                    _RUN_MUTATION_LOCKS.pop(old_key, None)
         return lock
 
 
@@ -2081,18 +2089,44 @@ async def get_evaluation_run(
 @router.get("/runs/{run_id}/stream", summary="Stream real-time evaluation progress via Server-Sent Events")
 async def stream_evaluation_run(
     run_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    http_request: Request,
+    current_user: User = Depends(get_current_user_detached),
 ) -> StreamingResponse:
-    row = db.query(EvaluationRunRecord).filter(
-        EvaluationRunRecord.id == run_id,
-        EvaluationRunRecord.owner_id == current_user.id,
-    ).first()
-    if not row:
+    owner_id = current_user.id
+
+    def _load_initial() -> Optional[Dict[str, Any]]:
+        with SessionLocal() as db:
+            row = (
+                db.query(EvaluationRunRecord)
+                .filter(
+                    EvaluationRunRecord.id == run_id,
+                    EvaluationRunRecord.owner_id == owner_id,
+                )
+                .first()
+            )
+            if not row:
+                return None
+            return _lightweight_stream_payload(row)
+
+    initial_payload = await anyio.to_thread.run_sync(_load_initial)
+    if not initial_payload:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evaluation run not found.")
 
-    initial_payload = _lightweight_stream_payload(row)
-    owner_id = current_user.id
+    idle_timeout_s = float(get_settings().SSE_EVAL_IDLE_TIMEOUT_SECONDS)
+
+    def _poll_snapshot() -> Optional[Dict[str, Any]]:
+        with SessionLocal() as poll_db:
+            latest = (
+                poll_db.query(EvaluationRunRecord)
+                .filter(
+                    EvaluationRunRecord.id == run_id,
+                    EvaluationRunRecord.owner_id == owner_id,
+                )
+                .first()
+            )
+            if not latest:
+                return None
+            return _lightweight_stream_payload(latest)
 
     async def event_stream() -> AsyncIterator[str]:
         queue = run_control.subscribe(run_id)
@@ -2114,37 +2148,34 @@ async def stream_evaluation_run(
 
             last_sig = json.dumps(initial_payload, sort_keys=True)
             last_keepalive = time.monotonic()
+            last_progress_at = time.monotonic()
 
             while True:
+                if await http_request.is_disconnected():
+                    return
+
                 pushed: Optional[Dict[str, Any]] = None
                 try:
-                    pushed = await asyncio.wait_for(queue.get(), timeout=0.65)
+                    pushed = await asyncio.wait_for(queue.get(), timeout=3.0)
                 except asyncio.TimeoutError:
                     pushed = None
 
                 if pushed is None:
-                    with SessionLocal() as poll_db:
-                        latest = (
-                            poll_db.query(EvaluationRunRecord)
-                            .filter(
-                                EvaluationRunRecord.id == run_id,
-                                EvaluationRunRecord.owner_id == owner_id,
-                            )
-                            .first()
-                        )
-                        if not latest:
-                            return
-                        pushed = _lightweight_stream_payload(latest)
+                    pushed = await anyio.to_thread.run_sync(_poll_snapshot)
+                    if not pushed:
+                        return
 
                 sig = json.dumps(pushed, sort_keys=True)
                 st = str(pushed.get("status") or "")
+                now_m = time.monotonic()
                 if sig != last_sig:
                     last_sig = sig
+                    last_progress_at = now_m
                     yield _format_evt("progress", pushed)
-                    last_keepalive = time.monotonic()
-                elif time.monotonic() - last_keepalive >= 10.0:
+                    last_keepalive = now_m
+                elif now_m - last_keepalive >= 10.0:
                     yield ": keepalive\n\n"
-                    last_keepalive = time.monotonic()
+                    last_keepalive = now_m
 
                 if st in TERMINAL_RUN_STATUSES or st == "paused":
                     term_evt = (
@@ -2153,6 +2184,17 @@ async def stream_evaluation_run(
                         else ("cancelled" if st == "cancelled" else ("failed" if st == "failed" else "complete"))
                     )
                     yield _format_evt(term_evt, pushed)
+                    return
+
+                if (now_m - last_progress_at) >= idle_timeout_s:
+                    yield _format_evt(
+                        "error",
+                        {
+                            "error": "Evaluation progress stream idle timeout exceeded.",
+                            "run_id": run_id,
+                            "status": st,
+                        },
+                    )
                     return
         finally:
             run_control.unsubscribe(run_id, queue)

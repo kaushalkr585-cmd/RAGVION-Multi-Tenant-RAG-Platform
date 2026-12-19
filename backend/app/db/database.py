@@ -49,11 +49,35 @@ def _build_engine():
 
         return engine
 
+    connect_args: dict[str, object] = {}
+    if db_url.startswith(("postgresql", "postgres://")):
+        connect_args.update(
+            {
+                "connect_timeout": 10,
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 5,
+            }
+        )
+        explicit_ssl = (settings.DB_SSL_MODE or "").strip()
+        if explicit_ssl and "sslmode=" not in db_url:
+            connect_args["sslmode"] = explicit_ssl
+        elif (
+            settings.APP_ENV == "production"
+            and ".rds.amazonaws.com" in db_url.lower()
+            and "sslmode=" not in db_url
+        ):
+            connect_args["sslmode"] = "require"
+
     return create_engine(
         db_url,
         pool_pre_ping=True,
-        pool_size=5,
-        max_overflow=10,
+        pool_size=settings.DB_POOL_SIZE,
+        max_overflow=settings.DB_MAX_OVERFLOW,
+        pool_timeout=settings.DB_POOL_TIMEOUT_SECONDS,
+        pool_recycle=settings.DB_POOL_RECYCLE_SECONDS,
+        connect_args=connect_args,
         future=True,
     )
 
@@ -63,118 +87,21 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, futu
 
 
 def init_db() -> None:
-    """Create all tables and missing composite indexes if not already created."""
+    """Ensure tables exist for clean/testing databases; production schema evolution is strictly Alembic-managed."""
     from sqlalchemy import inspect as sa_inspect
     from app.db import models  # noqa: F401
 
+    settings = get_settings()
+    if settings.APP_ENV == "production":
+        # Never perform runtime schema mutation DDL in production startup; require `alembic upgrade head`.
+        inspector = sa_inspect(engine)
+        if not inspector.has_table("users"):
+            raise RuntimeError(
+                "Database schema is not initialized in production. Run `alembic upgrade head` before starting the server."
+            )
+        return
+
     Base.metadata.create_all(bind=engine)
-    inspector = sa_inspect(engine)
-    if inspector.has_table("evaluation_runs"):
-        from sqlalchemy import text as sa_text
-
-        existing_eval_cols = {c["name"] for c in inspector.get_columns("evaluation_runs")}
-        col_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name != "sqlite" else "DATETIME"
-        additive_cols = [
-            ("worker_id", "VARCHAR(128)"),
-            ("heartbeat_at", col_type),
-            ("started_at", col_type),
-            ("paused_at", col_type),
-            ("resumed_at", col_type),
-            ("active_started_at", col_type),
-            ("accumulated_active_ms", "DOUBLE PRECISION DEFAULT 0.0" if engine.dialect.name != "sqlite" else "FLOAT DEFAULT 0.0"),
-            ("accumulated_paused_ms", "DOUBLE PRECISION DEFAULT 0.0" if engine.dialect.name != "sqlite" else "FLOAT DEFAULT 0.0"),
-            ("lifecycle_epoch", "INTEGER NOT NULL DEFAULT 1"),
-            ("last_transition_source", "VARCHAR(48)"),
-            ("last_transition_reason", "TEXT"),
-            ("cancel_requested_at", col_type),
-            ("cancelled_at", col_type),
-            ("completed_at", col_type),
-            ("updated_at", col_type),
-        ]
-        with engine.begin() as conn:
-            for col_name, sql_type in additive_cols:
-                if col_name not in existing_eval_cols:
-                    try:
-                        conn.execute(
-                            sa_text(f"ALTER TABLE evaluation_runs ADD COLUMN {col_name} {sql_type}")
-                        )
-                    except Exception:
-                        pass
-            if "updated_at" not in existing_eval_cols:
-                try:
-                    conn.execute(
-                        sa_text("UPDATE evaluation_runs SET updated_at = created_at WHERE updated_at IS NULL")
-                    )
-                except Exception:
-                    pass
-    if inspector.has_table("documents"):
-        from sqlalchemy import text as sa_text
-
-        existing_doc_cols = {c["name"] for c in inspector.get_columns("documents")}
-        ts_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name != "sqlite" else "DATETIME"
-        doc_additive_cols = [
-            ("current_stage", "VARCHAR(64) DEFAULT 'uploaded'"),
-            ("total_chunks", "INTEGER NOT NULL DEFAULT 0"),
-            ("processed_chunks", "INTEGER NOT NULL DEFAULT 0"),
-            ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
-            ("idempotency_key", "VARCHAR(128)"),
-            ("started_at", ts_type),
-            ("completed_at", ts_type),
-        ]
-        with engine.begin() as conn:
-            for col_name, sql_type in doc_additive_cols:
-                if col_name not in existing_doc_cols:
-                    try:
-                        conn.execute(sa_text(f"ALTER TABLE documents ADD COLUMN {col_name} {sql_type}"))
-                    except Exception:
-                        pass
-            try:
-                conn.execute(
-                    sa_text("CREATE INDEX IF NOT EXISTS ix_documents_idempotency_key ON documents (idempotency_key)")
-                )
-            except Exception:
-                pass
-    if inspector.has_table("user_preferences"):
-        from sqlalchemy import text as sa_text
-
-        existing_pref_cols = {c["name"] for c in inspector.get_columns("user_preferences")}
-        if "knowledge_mode" not in existing_pref_cols:
-            with engine.begin() as conn:
-                try:
-                    conn.execute(
-                        sa_text(
-                            "ALTER TABLE user_preferences ADD COLUMN knowledge_mode VARCHAR(32) NOT NULL DEFAULT 'hybrid_knowledge'"
-                        )
-                    )
-                except Exception:
-                    pass
-    if inspector.has_table("trace_logs"):
-        from sqlalchemy import text as sa_text
-
-        existing_trace_cols = {c["name"] for c in inspector.get_columns("trace_logs")}
-        with engine.begin() as conn:
-            if "metadata_json" not in existing_trace_cols:
-                try:
-                    conn.execute(sa_text("ALTER TABLE trace_logs ADD COLUMN metadata_json JSON NOT NULL DEFAULT '{}'"))
-                except Exception:
-                    pass
-            if "tags_json" not in existing_trace_cols:
-                try:
-                    conn.execute(sa_text("ALTER TABLE trace_logs ADD COLUMN tags_json JSON NOT NULL DEFAULT '[]'"))
-                except Exception:
-                    pass
-    inspector = sa_inspect(engine)
-    for table in Base.metadata.tables.values():
-        try:
-            existing_cols = {c["name"] for c in inspector.get_columns(table.name)}
-        except Exception:
-            continue
-        for idx in table.indexes:
-            if all(col.name in existing_cols for col in idx.columns):
-                try:
-                    idx.create(bind=engine, checkfirst=True)
-                except Exception:
-                    pass
 
 
 def get_db() -> Generator[Session, None, None]:

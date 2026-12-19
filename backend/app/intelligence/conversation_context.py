@@ -180,16 +180,54 @@ def _extract_attr(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+def _coerce_citation_dict(raw: Dict[str, Any], default_index: int) -> Optional[CitationItem]:
+    """Coerce full or partial serialized citation dictionaries without silent data loss."""
+    try:
+        return CitationItem.model_validate(raw)
+    except Exception:
+        pass
+    filename = str(raw.get("filename") or "").strip()
+    if not filename:
+        return None
+    raw_idx = raw.get("citation_index") or raw.get("index") or default_index
+    try:
+        cit_idx = max(1, int(raw_idx))
+    except (TypeError, ValueError):
+        cit_idx = default_index
+    raw_page = raw.get("page_number")
+    page_num: Optional[int] = None
+    if raw_page is not None:
+        try:
+            parsed_page = int(raw_page)
+            if parsed_page > 0:
+                page_num = parsed_page
+        except (TypeError, ValueError):
+            page_num = None
+    try:
+        score_val = float(raw.get("score") if raw.get("score") is not None else 0.85)
+    except (TypeError, ValueError):
+        score_val = 0.85
+    return CitationItem(
+        citation_index=cit_idx,
+        chunk_id=str(raw.get("chunk_id") or f"hist-chunk-{cit_idx}"),
+        document_id=str(raw.get("document_id") or "historical-doc"),
+        filename=filename,
+        page_number=page_num,
+        quote_snippet=str(raw.get("quote_snippet") or raw.get("text") or ""),
+        score=score_val,
+        retrieval_method=str(raw.get("retrieval_method") or "historical_citation"),
+    )
+
+
 def _normalize_citations(raw_items: Any) -> List[CitationItem]:
     items: List[CitationItem] = []
-    for raw in raw_items or []:
+    for pos, raw in enumerate(raw_items or [], start=1):
         if isinstance(raw, CitationItem):
             items.append(raw)
         elif isinstance(raw, dict):
-            try:
-                items.append(CitationItem.model_validate(raw))
-            except Exception:
-                continue
+            coerced = _coerce_citation_dict(raw, default_index=pos)
+            if coerced is not None:
+                items.append(coerced)
     return items
 
 

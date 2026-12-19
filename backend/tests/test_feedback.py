@@ -139,7 +139,9 @@ def test_positive_feedback_does_not_schedule_negative_notification(client, monke
 
 def test_anonymous_feedback_persists_without_user_identity(client, monkeypatch):
     from app.api.v1 import guest
+    from tests.helpers import create_guest_session
 
+    gid, _ = create_guest_session(client)
     scheduled = []
     monkeypatch.setattr(
         guest, "deliver_feedback_notification", lambda key: scheduled.append(key)
@@ -147,7 +149,7 @@ def test_anonymous_feedback_persists_without_user_identity(client, monkeypatch):
     response = client.post(
         "/api/v1/guest/feedback",
         json={
-            "guest_session_id": "guest_1234567890abcdef",
+            "guest_session_id": gid,
             "response_id": "guestresp_123456",
             "original_question": "Anonymous question",
             "response_content": "Anonymous answer",
@@ -169,10 +171,12 @@ def test_anonymous_feedback_persists_without_user_identity(client, monkeypatch):
 
 def test_anonymous_duplicate_is_scoped_to_guest_session(client, monkeypatch):
     from app.api.v1 import guest
+    from tests.helpers import create_guest_session
 
+    gid, _ = create_guest_session(client)
     monkeypatch.setattr(guest, "deliver_feedback_notification", lambda _: None)
     payload = {
-        "guest_session_id": "guest_1234567890abcdef",
+        "guest_session_id": gid,
         "response_id": "guestresp_654321",
         "original_question": "Q",
         "response_content": "A",

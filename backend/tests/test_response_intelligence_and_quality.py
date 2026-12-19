@@ -632,11 +632,14 @@ def test_end_to_end_streaming_persistence_and_fallback_scenarios() -> None:
                 assert meta_hybrid["response_type"] == "hybrid_grounded"
                 assert meta_hybrid["response_format"] == "markdown"
 
+            from tests.helpers import create_guest_session
+
+            gid, _ = create_guest_session(client)
             res_guest = client.post(
                 "/api/v1/guest/chat/stream",
                 json={
                     "message": pydantic_prompt,
-                    "guest_session_id": "guest-response-quality-test",
+                    "guest_session_id": gid,
                     "knowledge_mode": "general_ai",
                 },
             )

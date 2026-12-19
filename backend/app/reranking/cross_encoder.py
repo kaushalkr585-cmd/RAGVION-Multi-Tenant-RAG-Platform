@@ -114,79 +114,71 @@ class CrossEncoderReranker(BaseReranker):
         matches = sum(1 for t in t_tokens if t in q_tokens)
         return float(matches) / math.sqrt(len(t_tokens) + 1.0)
 
+    def _calibrate_score(self, raw_score: float) -> float:
+        """Map raw cross-encoder logit or heuristic overlap score monotonically into (0, 1]."""
+        if self._fallback_mode:
+            if raw_score <= 0.0:
+                return 0.0
+            return float(raw_score / (raw_score + 0.5))
+        clamped = max(-20.0, min(20.0, float(raw_score)))
+        return float(1.0 / (1.0 + math.exp(-clamped)))
+
+    def score_candidates(
+        self, query: str, chunks: List[RetrievedChunk]
+    ) -> List[tuple[float, float, RetrievedChunk]]:
+        """Score all candidate chunks returning (raw_score, calibrated_score, chunk)."""
+        if not chunks:
+            return []
+        self._ensure_loaded()
+        if self._fallback_mode or self._model is None:
+            raw_scores = [self._heuristic_rerank_score(query, chunk.text) for chunk in chunks]
+        else:
+            pairs = [[query, chunk.text] for chunk in chunks]
+            raw_out = self._predict_scores(pairs)
+            if not hasattr(raw_out, "__iter__"):
+                raw_out = [raw_out]
+            raw_scores = [float(s) for s in raw_out]
+
+        return [
+            (float(raw), self._calibrate_score(float(raw)), chunk)
+            for raw, chunk in zip(raw_scores, chunks)
+        ]
+
     def rerank(
         self,
         query: str,
         chunks: List[RetrievedChunk],
         top_k: int = 4,
     ) -> List[RetrievedChunk]:
-        """Rerank candidate passages with full cross-attention scoring.
-        
-        Args:
-            query: User search query.
-            chunks: Candidate passages from dense/sparse/hybrid retrieval.
-            top_k: Maximum number of top passages to retain.
-            
-        Returns:
-            Passages re-ordered descending by cross-encoder relevance score.
-        """
+        """Rerank candidate passages with calibrated cross-attention scoring."""
         if not chunks:
             return []
 
-        self._ensure_loaded()
+        scored = self.score_candidates(query=query, chunks=chunks)
+        scored.sort(key=lambda x: (x[1], x[0], -(x[2].original_rank or 9999)), reverse=True)
 
-        # If in fallback mode or model unavailable, apply heuristic overlap scoring
-        if self._fallback_mode or self._model is None:
-            scored_candidates = []
-            for chunk in chunks:
-                score = self._heuristic_rerank_score(query, chunk.text)
-                scored_candidates.append((score, chunk))
-            scored_candidates.sort(key=lambda x: x[0], reverse=True)
-            
-            reranked: List[RetrievedChunk] = []
-            for score, chunk in scored_candidates[:top_k]:
-                reranked.append(
-                    RetrievedChunk(
-                        chunk_id=chunk.chunk_id,
-                        document_id=chunk.document_id,
-                        text=chunk.text,
-                        score=round(score, 4),
-                        dense_score=chunk.dense_score,
-                        filename=chunk.filename,
-                        page_number=chunk.page_number,
-                        chunk_index=chunk.chunk_index,
-                        retrieval_method="cross_encoder",
-                    )
-                )
-            return reranked
-
-        # Full neural CrossEncoder inference
-        pairs = [[query, chunk.text] for chunk in chunks]
-        raw_scores = self._predict_scores(pairs)
-
-        # Handle single float vs numpy array outputs
-        if not hasattr(raw_scores, "__iter__"):
-            raw_scores = [raw_scores]
-
-        scored_candidates = [
-            (float(score), chunk) for score, chunk in zip(raw_scores, chunks)
-        ]
-        scored_candidates.sort(key=lambda x: x[0], reverse=True)
-
+        method_label = (
+            "heuristic_overlap"
+            if (self._fallback_mode or self._model is None)
+            else "cross_encoder"
+        )
         reranked_chunks: List[RetrievedChunk] = []
-        for score, chunk in scored_candidates[:top_k]:
+        for rank_idx, (raw_score, cal_score, chunk) in enumerate(scored[:top_k], start=1):
             reranked_chunks.append(
                 RetrievedChunk(
                     chunk_id=chunk.chunk_id,
                     document_id=chunk.document_id,
                     text=chunk.text,
-                    score=round(score, 4),
+                    score=round(cal_score, 4),
                     dense_score=chunk.dense_score,
                     filename=chunk.filename,
                     page_number=chunk.page_number,
                     chunk_index=chunk.chunk_index,
-                    retrieval_method="cross_encoder",
+                    retrieval_method=method_label,
+                    original_rank=chunk.original_rank,
+                    rrf_score=chunk.rrf_score,
+                    rerank_score=round(cal_score, 4),
+                    final_rank=rank_idx,
                 )
             )
-
         return reranked_chunks

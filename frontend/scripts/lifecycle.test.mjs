@@ -30,7 +30,8 @@ globalThis.window = {
 const apiSource = await readFile(new URL("../src/lib/api.ts", import.meta.url), "utf8");
 const patchedApiSource = apiSource
   .replace('import { reconcileEvaluationSnapshot } from "./evaluationSync";', "const reconcileEvaluationSnapshot = (p, s) => s;")
-  .replace('import { normalizeKnowledgeMode } from "./knowledgeMode";', "const normalizeKnowledgeMode = (m) => m;");
+  .replace('import { normalizeKnowledgeMode } from "./knowledgeMode";', "const normalizeKnowledgeMode = (m) => m;")
+  .replace('import { type IngestionProgressEvent, parseSseProgressChunk } from "./uploadProgress";', "type IngestionProgressEvent = Record<string, unknown>; const parseSseProgressChunk = (b: string) => ({ events: [] as IngestionProgressEvent[], remainder: b });");
 const compiledApi = ts.transpileModule(patchedApiSource, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText;

@@ -16,7 +16,8 @@ import random
 import re
 import time
 from threading import Lock
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional
+import weakref
 from groq import AsyncGroq
 from app.core.config import get_settings
 from app.core.errors import LLMInferenceError
@@ -48,15 +49,28 @@ PREFERRED_CHAT_MODELS = (
     "allam-2-7b",
 )
 
-_GROQ_SEMAPHORE: Optional[asyncio.Semaphore] = None
+_GROQ_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
 _GROQ_PACING_LOCK = Lock()
 _GROQ_NEXT_REQUEST_AT = 0.0
 _GROQ_COOLDOWN_UNTIL = 0.0
+
+_EVAL_GROQ_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+_EVAL_GROQ_PACING_LOCK = Lock()
+_EVAL_GROQ_NEXT_REQUEST_AT = 0.0
+_EVAL_GROQ_COOLDOWN_UNTIL = 0.0
 MAX_GROQ_RETRY_AFTER_SECONDS = 300.0
+MAX_INTERACTIVE_RETRY_SLEEP_SECONDS = 15.0
 
 
-def get_groq_cooldown_remaining() -> float:
-    """Return the current provider-directed cooldown, if any."""
+def _normalize_workload(workload: str = "interactive") -> Literal["interactive", "evaluation"]:
+    return "evaluation" if str(workload).strip().lower() == "evaluation" else "interactive"
+
+
+def get_groq_cooldown_remaining(workload: str = "interactive") -> float:
+    """Return the current provider-directed cooldown for the requested workload."""
+    if _normalize_workload(workload) == "evaluation":
+        with _EVAL_GROQ_PACING_LOCK:
+            return max(0.0, _EVAL_GROQ_COOLDOWN_UNTIL - time.monotonic())
     with _GROQ_PACING_LOCK:
         return max(0.0, _GROQ_COOLDOWN_UNTIL - time.monotonic())
 
@@ -83,12 +97,41 @@ async def _wait_for_groq_request_slot() -> None:
             return
 
 
-def _get_groq_semaphore() -> asyncio.Semaphore:
-    """Return a shared semaphore for all Groq requests in this process."""
-    global _GROQ_SEMAPHORE
-    if _GROQ_SEMAPHORE is None:
-        _GROQ_SEMAPHORE = asyncio.Semaphore(get_settings().GROQ_MAX_CONCURRENT_REQUESTS)
-    return _GROQ_SEMAPHORE
+async def _wait_for_eval_groq_request_slot() -> None:
+    """Apply isolated evaluation workload pacing and cooldown separate from interactive chat."""
+    global _EVAL_GROQ_NEXT_REQUEST_AT
+    interval = get_settings().GROQ_MIN_REQUEST_INTERVAL_SECONDS
+    while True:
+        now = time.monotonic()
+        with _EVAL_GROQ_PACING_LOCK:
+            start_at = max(now, _EVAL_GROQ_NEXT_REQUEST_AT, _EVAL_GROQ_COOLDOWN_UNTIL)
+            _EVAL_GROQ_NEXT_REQUEST_AT = start_at + interval
+        delay = start_at - now
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        with _EVAL_GROQ_PACING_LOCK:
+            remaining_cooldown = _EVAL_GROQ_COOLDOWN_UNTIL - time.monotonic()
+        if remaining_cooldown <= 0:
+            return
+
+
+def _get_groq_semaphore(workload: str = "interactive") -> asyncio.Semaphore:
+    """Return a loop-scoped, workload-isolated semaphore so evaluation traffic never starves interactive chat."""
+    settings = get_settings()
+    loop = asyncio.get_running_loop()
+    if _normalize_workload(workload) == "evaluation":
+        sem = _EVAL_GROQ_SEMAPHORES.get(loop)
+        if sem is None:
+            cap = max(1, min(settings.GROQ_MAX_CONCURRENT_REQUESTS, settings.EVALUATION_MAX_CONCURRENCY))
+            sem = asyncio.Semaphore(cap)
+            _EVAL_GROQ_SEMAPHORES[loop] = sem
+        return sem
+    sem = _GROQ_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(settings.GROQ_MAX_CONCURRENT_REQUESTS)
+        _GROQ_SEMAPHORES[loop] = sem
+    return sem
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -134,10 +177,14 @@ def _is_retryable_provider_error(exc: Exception) -> bool:
     return any(token in name or token in message for token in ("timeout", "connectionerror", "connecterror"))
 
 
-def _register_groq_cooldown(delay: float) -> None:
-    """Pause all concurrent requests after a provider throttle response."""
-    global _GROQ_COOLDOWN_UNTIL
+def _register_groq_cooldown(delay: float, workload: str = "interactive") -> None:
+    """Pause concurrent requests in the matching workload after a provider throttle response."""
+    global _GROQ_COOLDOWN_UNTIL, _EVAL_GROQ_COOLDOWN_UNTIL
     until = time.monotonic() + max(0.0, delay)
+    if _normalize_workload(workload) == "evaluation":
+        with _EVAL_GROQ_PACING_LOCK:
+            _EVAL_GROQ_COOLDOWN_UNTIL = max(_EVAL_GROQ_COOLDOWN_UNTIL, until)
+        return
     with _GROQ_PACING_LOCK:
         _GROQ_COOLDOWN_UNTIL = max(_GROQ_COOLDOWN_UNTIL, until)
 
@@ -151,12 +198,14 @@ class GroqLLMClient:
         model: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        workload: str = "interactive",
     ) -> None:
         settings = get_settings()
         self.api_key = api_key if api_key is not None else settings.GROQ_API_KEY
         self.model = model or settings.GROQ_MODEL
         self.temperature = temperature if temperature is not None else settings.GROQ_TEMPERATURE
         self.max_tokens = max_tokens or settings.GROQ_MAX_TOKENS
+        self.workload: Literal["interactive", "evaluation"] = _normalize_workload(workload)
         self.allow_offline_mock = settings.APP_ENV == "testing"
         self._resolved_fast_model: Optional[str] = None
 
@@ -323,10 +372,15 @@ class GroqLLMClient:
                     delay = _extract_retry_after(e, base_delay)
                     if _is_rate_limit_error(e):
                         _register_groq_cooldown(delay)
-                    logger.warning(
-                        f"[groq] Transient provider failure on {mode_label} (attempt {attempt + 1}/{retry_limit + 1}). Waiting {delay:.2f}s..."
+                    sleep_delay = (
+                        min(delay, MAX_INTERACTIVE_RETRY_SLEEP_SECONDS)
+                        if _normalize_workload(self.workload) == "interactive"
+                        else delay
                     )
-                    await asyncio.sleep(delay)
+                    logger.warning(
+                        f"[groq] Transient provider failure on {mode_label} (attempt {attempt + 1}/{retry_limit + 1}). Waiting {sleep_delay:.2f}s..."
+                    )
+                    await asyncio.sleep(sleep_delay)
                     continue
 
                 dur_ms = (time.perf_counter() - t0) * 1000.0
@@ -357,83 +411,88 @@ class GroqLLMClient:
         stream = None
         first_token_recorded = False
 
-        for attempt in range(max_attempts):
-            try:
-                async with sem:
+        # Hold the concurrency semaphore for the full lifetime of the active stream.
+        async with sem:
+            for attempt in range(max_attempts):
+                try:
                     stream = await self._create_completion(
                         messages=messages,  # type: ignore[arg-type]
                         stream=True,
                         **self._completion_kwargs(self.model, temp, mtok),
                     )
-                break
-            except Exception as e:
-                if "model_not_found" in str(e).lower() or "404" in str(e):
-                    alt = await self._discover_fallback_model(self.model)
-                    if alt:
-                        self.model = alt
-                        async with sem:
+                    break
+                except Exception as e:
+                    if "model_not_found" in str(e).lower() or "404" in str(e):
+                        alt = await self._discover_fallback_model(self.model)
+                        if alt:
+                            self.model = alt
                             stream = await self._create_completion(
                                 messages=messages,  # type: ignore[arg-type]
                                 stream=True,
                                 **self._completion_kwargs(self.model, temp, mtok),
                             )
-                        break
-                if _is_rate_limit_error(e):
-                    _register_groq_cooldown(_extract_retry_after(e, 2.0))
-                retry_limit = max_rate_limit_retries if _is_rate_limit_error(e) else max_attempts - 1
-                if _is_retryable_provider_error(e) and attempt < retry_limit:
-                    base_delay = min((2 ** attempt) + random.uniform(0.1, 0.8), 30.0)
-                    delay = _extract_retry_after(e, base_delay)
+                            break
                     if _is_rate_limit_error(e):
-                        _register_groq_cooldown(delay)
-                    logger.warning(
-                        f"[groq] Rate limit hit streaming {mode_label} (attempt {attempt + 1}/{retry_limit + 1}). Backing off for {delay:.2f}s..."
-                    )
-                    await asyncio.sleep(delay)
-                    continue
+                        _register_groq_cooldown(_extract_retry_after(e, 2.0), self.workload)
+                    retry_limit = max_rate_limit_retries if _is_rate_limit_error(e) else max_attempts - 1
+                    if _is_retryable_provider_error(e) and attempt < retry_limit:
+                        base_delay = min((2 ** attempt) + random.uniform(0.1, 0.8), 30.0)
+                        delay = _extract_retry_after(e, base_delay)
+                        if _is_rate_limit_error(e):
+                            _register_groq_cooldown(delay, self.workload)
+                        sleep_delay = (
+                            min(delay, MAX_INTERACTIVE_RETRY_SLEEP_SECONDS)
+                            if _normalize_workload(self.workload) == "interactive"
+                            else delay
+                        )
+                        logger.warning(
+                            f"[groq] Rate limit hit streaming {mode_label} (attempt {attempt + 1}/{retry_limit + 1}). Backing off for {sleep_delay:.2f}s..."
+                        )
+                        await asyncio.sleep(sleep_delay)
+                        continue
 
+                    dur_ms = (time.perf_counter() - t0) * 1000.0
+                    formatted = self._format_groq_error(e)
+                    logger.error(
+                        f"[groq] FAILED mode={mode_label} stream=True model={self.model} duration_ms={dur_ms:.1f} err={type(e).__name__}: {formatted}"
+                    )
+                    raise LLMInferenceError(formatted) from e
+
+            if stream is None:
+                raise LLMInferenceError("Groq streaming connection failed after retries.")
+
+            try:
+                async for chunk in stream:
+                    delta = chunk.choices[0].delta.content
+                    if delta:
+                        if not first_token_recorded and timing_callback:
+                            timing_callback("llm_ttft_ms", (time.perf_counter() - t0) * 1000.0)
+                            first_token_recorded = True
+                        emitted_chars += len(delta)
+                        yield delta
+                dur_ms = (time.perf_counter() - t0) * 1000.0
+                logger.info(
+                    f"[groq] completed mode={mode_label} stream=True model={self.model} duration_ms={dur_ms:.1f} chars={emitted_chars}"
+                )
+            except (asyncio.CancelledError, GeneratorExit):
+                logger.info(f"[groq] stream cancelled mode={mode_label} chars_emitted={emitted_chars}")
+                raise
+            except Exception as e:
                 dur_ms = (time.perf_counter() - t0) * 1000.0
                 formatted = self._format_groq_error(e)
                 logger.error(
                     f"[groq] FAILED mode={mode_label} stream=True model={self.model} duration_ms={dur_ms:.1f} err={type(e).__name__}: {formatted}"
                 )
                 raise LLMInferenceError(formatted) from e
-
-        if stream is None:
-            raise LLMInferenceError("Groq streaming connection failed after retries.")
-
-        try:
-            async for chunk in stream:
-                delta = chunk.choices[0].delta.content
-                if delta:
-                    if not first_token_recorded and timing_callback:
-                        timing_callback("llm_ttft_ms", (time.perf_counter() - t0) * 1000.0)
-                        first_token_recorded = True
-                    emitted_chars += len(delta)
-                    yield delta
-            dur_ms = (time.perf_counter() - t0) * 1000.0
-            logger.info(
-                f"[groq] completed mode={mode_label} stream=True model={self.model} duration_ms={dur_ms:.1f} chars={emitted_chars}"
-            )
-        except (asyncio.CancelledError, GeneratorExit):
-            logger.info(f"[groq] stream cancelled mode={mode_label} chars_emitted={emitted_chars}")
-            raise
-        except Exception as e:
-            dur_ms = (time.perf_counter() - t0) * 1000.0
-            formatted = self._format_groq_error(e)
-            logger.error(
-                f"[groq] FAILED mode={mode_label} stream=True model={self.model} duration_ms={dur_ms:.1f} err={type(e).__name__}: {formatted}"
-            )
-            raise LLMInferenceError(formatted) from e
-        finally:
-            close_fn = getattr(stream, "close", None)
-            if callable(close_fn):
-                try:
-                    res = close_fn()
-                    if asyncio.iscoroutine(res):
-                        await res
-                except Exception:
-                    pass
+            finally:
+                close_fn = getattr(stream, "close", None)
+                if callable(close_fn):
+                    try:
+                        res = close_fn()
+                        if asyncio.iscoroutine(res):
+                            await res
+                    except Exception:
+                        pass
 
     @staticmethod
     def _offline_general_reply(query: str, history: Optional[List[ChatMessage]] = None) -> str:
@@ -718,9 +777,10 @@ class GroqLLMClient:
             if not context_chunks:
                 return "Based on the provided documents, I do not have enough information to answer this question."
             top_source = context_chunks[0]
+            excerpt = top_source.text[:200].strip()
             return (
-                f"[Offline Mock LLM Mode]: In response to '{query}', the primary document "
-                f"'{top_source.filename}' indicates: {top_source.text[:200]}... [Source 1]"
+                f"[Offline Mock LLM Mode]: Evidence retrieved from '{top_source.filename}'.\n\n"
+                f"{excerpt} [Source 1]"
             )
 
         context_str = format_context_passages(context_chunks)

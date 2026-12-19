@@ -42,8 +42,15 @@ function loadGoogleApiScript(): Promise<void> {
         onerror: () => reject(new Error("Google Picker library failed to initialize.")),
       });
     };
-    script.onerror = () => reject(new Error("Failed to load Google Picker script."));
+    script.onerror = () => {
+      gapiScriptPromise = null;
+      script.remove();
+      reject(new Error("Failed to load Google Picker script."));
+    };
     document.head.appendChild(script);
+  }).catch((err) => {
+    gapiScriptPromise = null;
+    throw err;
   });
 
   return gapiScriptPromise;

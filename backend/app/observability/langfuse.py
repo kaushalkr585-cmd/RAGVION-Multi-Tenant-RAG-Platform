@@ -10,11 +10,12 @@ Provides:
    for offline tests, local environments, and free-tier deployment.
 """
 
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import logging
 import re
-from threading import Thread
+from threading import RLock, Thread
 import time
 from typing import Any, Dict, Generator, List, Optional
 import uuid
@@ -37,8 +38,11 @@ logger = logging.getLogger(__name__)
 # Groq Llama 3.3 70B: $0.59 / 1M prompt, $0.79 / 1M completion
 # Groq Llama 3.1 8B:  $0.05 / 1M prompt, $0.08 / 1M completion
 RATE_CARD = {
+    "openai/gpt-oss-120b": {"prompt": 0.15 / 1_000_000, "completion": 0.60 / 1_000_000},
+    "openai/gpt-oss-20b": {"prompt": 0.075 / 1_000_000, "completion": 0.30 / 1_000_000},
     "llama-3.3-70b-versatile": {"prompt": 0.59 / 1_000_000, "completion": 0.79 / 1_000_000},
     "llama-3.1-8b-instant": {"prompt": 0.05 / 1_000_000, "completion": 0.08 / 1_000_000},
+    "nvidia/nemotron-3-ultra-550b-a55b": {"prompt": 0.0, "completion": 0.0},
     "default": {"prompt": 0.50 / 1_000_000, "completion": 0.80 / 1_000_000},
 }
 
@@ -47,7 +51,11 @@ class PIIMasker:
     """Detects and redacts sensitive personally identifiable information from telemetry payloads."""
 
     EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b")
-    API_KEY_PATTERN = re.compile(r"(gsk_[a-zA-Z0-9]{32,}|sk-[a-zA-Z0-9]{32,})")
+    API_KEY_PATTERN = re.compile(
+        r"(gsk_[a-zA-Z0-9]{20,}|sk-[a-zA-Z0-9]{20,}|nvapi-[a-zA-Z0-9_-]{20,}|re_[a-zA-Z0-9_]{20,}|AIza[0-9A-Za-z_-]{25,}|AKIA[0-9A-Z]{16})"
+    )
+    JWT_PATTERN = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+    SSN_PATTERN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
     CREDIT_CARD_PATTERN = re.compile(r"\b(?:\d[ -]*?){13,16}\b")
     PHONE_PATTERN = re.compile(r"\b(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b")
 
@@ -58,6 +66,8 @@ class PIIMasker:
             return text
         masked = cls.EMAIL_PATTERN.sub("[REDACTED_EMAIL]", text)
         masked = cls.API_KEY_PATTERN.sub("[REDACTED_API_KEY]", masked)
+        masked = cls.JWT_PATTERN.sub("[REDACTED_JWT]", masked)
+        masked = cls.SSN_PATTERN.sub("[REDACTED_SSN]", masked)
         masked = cls.CREDIT_CARD_PATTERN.sub("[REDACTED_CREDIT_CARD]", masked)
         masked = cls.PHONE_PATTERN.sub("[REDACTED_PHONE]", masked)
         return masked
@@ -77,9 +87,11 @@ class PIIMasker:
 class LangfuseObservabilityService:
     """Manages creation, execution tracking, cost calculation, and export of RAG telemetry."""
 
-    # Shared class-level trace registry across service instances
-    _global_traces: Dict[str, TraceRecord] = {}
+    # Bounded LRU+TTL in-memory trace registry across service instances
+    _global_traces: "OrderedDict[str, TraceRecord]" = OrderedDict()
     _global_start_perf: Dict[str, float] = {}
+    _global_trace_ts: Dict[str, float] = {}
+    _global_trace_lock: RLock = RLock()
 
     def __init__(self, mock_mode: Optional[bool] = None) -> None:
         self.settings = get_settings()
@@ -100,8 +112,40 @@ class LangfuseObservabilityService:
             self._init_live_client()
 
     @property
-    def _in_memory_traces(self) -> Dict[str, TraceRecord]:
+    def _in_memory_traces(self) -> "OrderedDict[str, TraceRecord]":
         return self._global_traces
+
+    def _prune_in_memory_traces(self) -> None:
+        """Evict expired TTL and excess LRU trace objects to prevent unbounded RAM growth."""
+        max_traces = int(getattr(self.settings, "LANGFUSE_MAX_MEMORY_TRACES", 500) or 500)
+        ttl_s = float(getattr(self.settings, "LANGFUSE_TRACE_TTL_SECONDS", 1800) or 1800)
+        now = time.monotonic()
+        with self._global_trace_lock:
+            expired_ids = [
+                tid
+                for tid, ts in self._global_trace_ts.items()
+                if (now - ts) > ttl_s
+                and (
+                    tid not in self._global_traces
+                    or self._global_traces[tid].status in {"completed", "failed", "cancelled"}
+                )
+            ]
+            for tid in expired_ids:
+                self._global_traces.pop(tid, None)
+                self._global_trace_ts.pop(tid, None)
+                self._global_start_perf.pop(tid, None)
+
+            while len(self._global_traces) > max_traces:
+                evicted_tid, _ = self._global_traces.popitem(last=False)
+                self._global_trace_ts.pop(evicted_tid, None)
+                self._global_start_perf.pop(evicted_tid, None)
+
+    def _store_in_memory_trace(self, tid: str, trace: TraceRecord) -> None:
+        with self._global_trace_lock:
+            self._global_traces[tid] = trace
+            self._global_traces.move_to_end(tid)
+            self._global_trace_ts[tid] = time.monotonic()
+            self._prune_in_memory_traces()
 
     def _init_live_client(self) -> None:
         """Initialize official Langfuse Python SDK client."""
@@ -163,8 +207,9 @@ class LangfuseObservabilityService:
             metadata=meta,
             status="running",
         )
-        self._global_start_perf[tid] = time.perf_counter()
-        self._in_memory_traces[tid] = trace
+        with self._global_trace_lock:
+            self._global_start_perf[tid] = time.perf_counter()
+        self._store_in_memory_trace(tid, trace)
         return trace
 
     def _persist_trace_db(self, trace: TraceRecord) -> None:
@@ -247,9 +292,10 @@ class LangfuseObservabilityService:
             metadata=clean_meta,
         )
 
-        trace = self._in_memory_traces.get(trace_id)
-        if trace:
-            trace.spans.append(span_obj)
+        with self._global_trace_lock:
+            trace = self._in_memory_traces.get(trace_id)
+            if trace:
+                trace.spans.append(span_obj)
 
         try:
             yield span_obj
@@ -286,30 +332,31 @@ class LangfuseObservabilityService:
         status_message: Optional[str] = None,
     ) -> Optional[TraceSpan]:
         """Append a span from a measured operation, including operations run in worker threads."""
-        trace = self._in_memory_traces.get(trace_id)
-        if not trace:
-            return None
-        clean_input = PIIMasker.mask_payload(input_data) if (self.mask_pii and input_data) else input_data
-        clean_output = PIIMasker.mask_payload(output_data) if (self.mask_pii and output_data) else output_data
-        clean_meta = PIIMasker.mask_payload(metadata) if (self.mask_pii and metadata) else (metadata or {})
-        level = "ERROR" if status == "failed" else "DEFAULT"
-        span_obj = TraceSpan(
-            span_id=f"span-{uuid.uuid4()}",
-            parent_span_id=parent_span_id or trace_id,
-            name=name,
-            span_type=span_type,  # type: ignore[arg-type]
-            start_time=start_time.astimezone(timezone.utc).isoformat(),
-            end_time=end_time.astimezone(timezone.utc).isoformat(),
-            duration_ms=max(0.0, round(duration_ms, 2)),
-            status=status,  # type: ignore[arg-type]
-            input_data=clean_input,
-            output_data=clean_output,
-            metadata=clean_meta,
-            level=level,  # type: ignore[arg-type]
-            status_message=PIIMasker.mask_text(status_message) if (self.mask_pii and status_message) else status_message,
-        )
-        trace.spans.append(span_obj)
-        return span_obj
+        with self._global_trace_lock:
+            trace = self._in_memory_traces.get(trace_id)
+            if not trace:
+                return None
+            clean_input = PIIMasker.mask_payload(input_data) if (self.mask_pii and input_data) else input_data
+            clean_output = PIIMasker.mask_payload(output_data) if (self.mask_pii and output_data) else output_data
+            clean_meta = PIIMasker.mask_payload(metadata) if (self.mask_pii and metadata) else (metadata or {})
+            level = "ERROR" if status == "failed" else "DEFAULT"
+            span_obj = TraceSpan(
+                span_id=f"span-{uuid.uuid4()}",
+                parent_span_id=parent_span_id or trace_id,
+                name=name,
+                span_type=span_type,  # type: ignore[arg-type]
+                start_time=start_time.astimezone(timezone.utc).isoformat(),
+                end_time=end_time.astimezone(timezone.utc).isoformat(),
+                duration_ms=max(0.0, round(duration_ms, 2)),
+                status=status,  # type: ignore[arg-type]
+                input_data=clean_input,
+                output_data=clean_output,
+                metadata=clean_meta,
+                level=level,  # type: ignore[arg-type]
+                status_message=PIIMasker.mask_text(status_message) if (self.mask_pii and status_message) else status_message,
+            )
+            trace.spans.append(span_obj)
+            return span_obj
 
     def record_mode_telemetry(
         self,
@@ -413,7 +460,7 @@ class LangfuseObservabilityService:
 
         trace.user_feedback_score = score
         trace.user_feedback_comment = comment
-        self._in_memory_traces[trace_id] = trace
+        self._store_in_memory_trace(trace_id, trace)
         self._persist_trace_db(trace)
 
         if self._langfuse_client and not self.mock_mode:

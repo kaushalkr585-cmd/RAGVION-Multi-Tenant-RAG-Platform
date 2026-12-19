@@ -61,8 +61,8 @@ def get_vector_store() -> QdrantVectorStore:
 
 @lru_cache(maxsize=1)
 def get_bm25_index() -> BM25Index:
-    """Return shared in-memory BM25 Okapi inverted index."""
-    return BM25Index()
+    """Return shared DB-synchronized BM25 Okapi inverted index."""
+    return BM25Index(enable_db_sync=True)
 
 
 @lru_cache(maxsize=1)

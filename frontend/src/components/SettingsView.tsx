@@ -26,6 +26,9 @@ import {
 } from "@/lib/types";
 import { GoogleDriveIcon } from "./GoogleDriveIcon";
 import { UserAvatar } from "./shared/UserAvatar";
+import { AccentColorSelector } from "./AccentColorSelector";
+import { useTheme } from "./ThemeProvider";
+import { DEFAULT_ACCENT_COLOR } from "@/lib/accent";
 
 type SettingsSection = "account" | "appearance" | "privacy" | "integrations";
 
@@ -68,6 +71,13 @@ export function SettingsView({
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
   const prefs = account.preferences;
+  const {
+    accentColor,
+    hasManualPreference,
+    applySystemTheme,
+    setAccentColor,
+    resetAccentColor,
+  } = useTheme();
 
   const updatePref = <K extends keyof RagvionPreferences>(
     key: K,
@@ -122,13 +132,13 @@ export function SettingsView({
                 key={item.id}
                 type="button"
                 onClick={() => setActiveSection(item.id)}
-                className={`h-9 px-2.5 sm:px-3 rounded-[8px] flex items-center gap-2 text-[12.5px] sm:text-[13.5px] min-w-0 transition-colors duration-[200ms] ease-[var(--motion-ease-out)] cursor-pointer text-left ${
+                className={`h-9 px-2.5 sm:px-3 rounded-[8px] flex items-center gap-2 text-[12.5px] sm:text-[13.5px] min-w-0 transition-colors duration-[200ms] ease-[var(--motion-ease-out)] cursor-pointer text-left border ${
                   active
-                    ? "bg-[var(--surface-stone)] text-ink font-medium"
-                    : "text-secondary hover:text-ink hover:bg-[var(--surface-hover)]"
+                    ? "bg-[var(--accent-subtle)] border-[var(--accent-border)] text-ink font-medium"
+                    : "border-transparent text-secondary hover:text-ink hover:bg-[var(--surface-hover)]"
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
+                <Icon className={`w-4 h-4 shrink-0 ${active ? "text-[var(--accent-primary)]" : ""}`} />
                 <span className="truncate">{item.label}</span>
               </button>
             );
@@ -175,6 +185,7 @@ export function SettingsView({
                     <input
                       ref={avatarInputRef}
                       type="file"
+                      aria-label="Upload profile photo"
                       accept="image/png,image/jpeg,image/webp,image/gif"
                       className="hidden"
                       onChange={async (e) => {
@@ -246,6 +257,7 @@ export function SettingsView({
                     <input
                       type="password"
                       required
+                      aria-label="Current password"
                       placeholder="Current password"
                       value={currPw}
                       onChange={(e) => setCurrPw(e.target.value)}
@@ -255,6 +267,7 @@ export function SettingsView({
                       type="password"
                       required
                       minLength={8}
+                      aria-label="New password (minimum 8 characters)"
                       placeholder="New password (min 8 chars)"
                       value={newPw}
                       onChange={(e) => setNewPw(e.target.value)}
@@ -265,7 +278,7 @@ export function SettingsView({
                     {pwMsg ? <span className="ragvion-banner-enter text-xs text-secondary">{pwMsg}</span> : <span />}
                     <button
                       type="submit"
-                      className="ragvion-btn h-9 px-4 rounded-lg bg-obsidian text-alabaster text-xs font-medium cursor-pointer"
+                      className="ragvion-btn ragvion-accent-btn h-9 px-4 rounded-lg text-xs font-medium cursor-pointer"
                     >
                       Update Password
                     </button>
@@ -301,6 +314,7 @@ export function SettingsView({
                     <div className="flex flex-wrap gap-2">
                       <input
                         type="text"
+                        aria-label="Type DELETE to confirm permanent account deletion"
                         value={deleteConfirmText}
                         onChange={(e) => setDeleteConfirmText(e.target.value)}
                         placeholder="Type DELETE"
@@ -326,56 +340,124 @@ export function SettingsView({
           )}
 
           {activeSection === "appearance" && (
-            <div className="space-y-5">
+            <div className="space-y-6">
               <div>
                 <h2 className="text-base font-semibold text-ink m-0">Appearance</h2>
                 <p className="text-xs text-muted mt-1 m-0">
-                  Choose between neutral dark mode and warm sunlit light mode across the workspace.
+                  Choose your colour mode and personalise Ragvion&apos;s interactive accent colour.
                 </p>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <button
-                  type="button"
-                  onClick={() => onChangeTheme("dark")}
-                  className={`p-4 rounded-2xl border text-left transition cursor-pointer flex items-center justify-between ${
-                    theme === "dark"
-                      ? "border-ink/40 bg-[var(--surface-stone)]"
-                      : "border-[var(--border-subtle)] bg-paper hover:bg-[var(--surface-hover)]"
-                  }`}
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-lg bg-[#141413] border border-[#343431] text-[#ECECE8] flex items-center justify-center">
-                      <Moon className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <div className="text-sm font-medium text-ink">Dark</div>
-                      <div className="text-xs text-muted">Neutral Charcoal (#141413)</div>
-                    </div>
-                  </div>
-                  {theme === "dark" && <CheckCircle2 className="w-4 h-4 text-ink" />}
-                </button>
+              {/* Visual style: Colour mode */}
+              <div className="paper-card rounded-2xl p-4 sm:p-5 space-y-3.5">
+                <div>
+                  <h3 className="text-sm font-semibold text-ink m-0">Visual style</h3>
+                  <p className="text-xs text-muted mt-0.5 m-0">
+                    Use dark or light surfaces, or follow your operating system setting.
+                  </p>
+                </div>
 
-                <button
-                  type="button"
-                  onClick={() => onChangeTheme("light")}
-                  className={`p-4 rounded-2xl border text-left transition cursor-pointer flex items-center justify-between ${
-                    theme === "light"
-                      ? "border-ink/40 bg-[var(--surface-stone)]"
-                      : "border-[var(--border-subtle)] bg-paper hover:bg-[var(--surface-hover)]"
-                  }`}
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-lg bg-[#F6F6F4] border border-black/10 text-[#1B1B19] flex items-center justify-center">
-                      <Sun className="w-4 h-4" />
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => onChangeTheme("dark")}
+                    className={`p-3.5 rounded-xl border text-left transition cursor-pointer flex items-center justify-between gap-2 ${
+                      hasManualPreference && theme === "dark"
+                        ? "border-[var(--accent-border)] bg-[var(--accent-subtle)]"
+                        : "border-[var(--border-subtle)] bg-paper hover:bg-[var(--surface-hover)]"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-lg bg-[#141413] border border-[#343431] text-[#ECECE8] flex items-center justify-center shrink-0">
+                        <Moon className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-ink">Dark</div>
+                        <div className="text-[11px] text-muted truncate">Charcoal</div>
+                      </div>
                     </div>
-                    <div>
-                      <div className="text-sm font-medium text-ink">Light</div>
-                      <div className="text-xs text-muted">Warm Alabaster (#F6F6F4)</div>
+                    {hasManualPreference && theme === "dark" && (
+                      <CheckCircle2 className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onChangeTheme("light")}
+                    className={`p-3.5 rounded-xl border text-left transition cursor-pointer flex items-center justify-between gap-2 ${
+                      hasManualPreference && theme === "light"
+                        ? "border-[var(--accent-border)] bg-[var(--accent-subtle)]"
+                        : "border-[var(--border-subtle)] bg-paper hover:bg-[var(--surface-hover)]"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-lg bg-[#F6F6F4] border border-black/10 text-[#1B1B19] flex items-center justify-center shrink-0">
+                        <Sun className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-ink">Light</div>
+                        <div className="text-[11px] text-muted truncate">Alabaster</div>
+                      </div>
                     </div>
-                  </div>
-                  {theme === "light" && <CheckCircle2 className="w-4 h-4 text-ink" />}
-                </button>
+                    {hasManualPreference && theme === "light" && (
+                      <CheckCircle2 className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => applySystemTheme()}
+                    className={`p-3.5 rounded-xl border text-left transition cursor-pointer flex items-center justify-between gap-2 ${
+                      !hasManualPreference
+                        ? "border-[var(--accent-border)] bg-[var(--accent-subtle)]"
+                        : "border-[var(--border-subtle)] bg-paper hover:bg-[var(--surface-hover)]"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-lg overflow-hidden border border-[var(--border-subtle)] grid grid-cols-2 shrink-0">
+                        <span className="bg-[#F6F6F4]" />
+                        <span className="bg-[#141413]" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-ink">System</div>
+                        <div className="text-[11px] text-muted truncate">Match OS</div>
+                      </div>
+                    </div>
+                    {!hasManualPreference && (
+                      <CheckCircle2 className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {/* Accent colour */}
+              <div className="paper-card rounded-2xl p-4 sm:p-5 space-y-4">
+                <AccentColorSelector
+                  value={accentColor}
+                  onChange={(hex) => {
+                    setAccentColor(hex);
+                  }}
+                  onCommit={(hex) => {
+                    const normalized = setAccentColor(hex);
+                    if (account.signed_in) {
+                      void updatePref("accent_color", normalized);
+                    }
+                  }}
+                  onReset={() => {
+                    resetAccentColor();
+                    if (account.signed_in) {
+                      void updatePref("accent_color", DEFAULT_ACCENT_COLOR);
+                    }
+                  }}
+                />
+              </div>
+
+              {/* Advanced placeholder */}
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-paper/50 px-4 py-3.5">
+                <div className="text-xs font-medium text-secondary">Advanced</div>
+                <p className="text-[11.5px] text-muted mt-0.5 m-0">
+                  Semantic status colours (green success, red error, amber warning) always remain independent of your chosen accent colour.
+                </p>
               </div>
             </div>
           )}
@@ -430,7 +512,7 @@ export function SettingsView({
                         onClick={() => updatePref("knowledge_mode", opt.id)}
                         className={`ragvion-card-interactive p-3 rounded-xl border text-left cursor-pointer flex flex-col gap-1 ${
                           selected
-                            ? "border-ink/40 bg-[var(--surface-stone)]"
+                            ? "border-[var(--accent-border)] bg-[var(--accent-subtle)]"
                             : "border-[var(--border-subtle)] bg-paper hover:bg-[var(--surface-hover)]"
                         }`}
                       >
@@ -487,7 +569,7 @@ export function SettingsView({
                         aria-checked={enabled}
                         onClick={() => updatePref(item.key, !enabled)}
                         className={`w-11 h-6 rounded-full transition-colors duration-[200ms] ease-[var(--motion-ease-out)] p-0.5 cursor-pointer shrink-0 ${
-                          enabled ? "bg-obsidian" : "bg-stone"
+                          enabled ? "bg-[var(--accent-primary)]" : "bg-stone"
                         }`}
                       >
                         <span
@@ -616,7 +698,7 @@ export function SettingsView({
                           setDriveActionLoading(false);
                         }
                       }}
-                      className="h-9 px-4 rounded-lg bg-obsidian text-alabaster text-xs font-medium inline-flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
+                      className="ragvion-accent-btn h-9 px-4 rounded-lg text-xs font-medium inline-flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
                     >
                       <GoogleDriveIcon className="w-4 h-4" />
                       {account.google_drive.needs_reauth ? "Reconnect Google Drive" : "Connect Google Drive"}

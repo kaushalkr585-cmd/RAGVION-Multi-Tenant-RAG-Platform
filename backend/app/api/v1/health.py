@@ -7,11 +7,10 @@ from threading import Lock
 import time
 from typing import Any, Dict, Optional
 import anyio
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response, status
 from app.api.deps import get_llm_client, get_vector_store
 from app.core.config import Settings, get_settings
 from app.generation.groq_client import GroqLLMClient
-from app.retrieval.vector_qdrant import QdrantVectorStore
 
 router = APIRouter(tags=["Health"])
 
@@ -31,8 +30,8 @@ def seed_health_chunk_count(count: int) -> None:
 
 @router.get("/health", response_model=Dict[str, Any])
 async def health_check(
+    response: Response,
     settings: Settings = Depends(get_settings),
-    vector_store: QdrantVectorStore = Depends(get_vector_store),
     llm_client: GroqLLMClient = Depends(get_llm_client),
 ) -> Dict[str, Any]:
     """Return health status, active configuration, and indexed vector counts."""
@@ -48,12 +47,31 @@ async def health_check(
             ):
                 chunk_count = _CACHED_CHUNK_COUNT
 
+    vector_error: Optional[str] = None
     if chunk_count is None:
-        chunk_count = await anyio.to_thread.run_sync(vector_store.count)
-        if settings.APP_ENV != "testing":
-            with _COUNT_CACHE_LOCK:
-                _CACHED_CHUNK_COUNT = chunk_count
-                _CACHED_CHUNK_COUNT_TS = time.monotonic()
+        try:
+            vector_store = await anyio.to_thread.run_sync(get_vector_store)
+            chunk_count = await anyio.to_thread.run_sync(vector_store.count)
+            if settings.APP_ENV != "testing":
+                with _COUNT_CACHE_LOCK:
+                    _CACHED_CHUNK_COUNT = chunk_count
+                    _CACHED_CHUNK_COUNT_TS = time.monotonic()
+        except Exception as exc:
+            vector_error = str(exc)
+
+    if vector_error:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return {
+            "status": "degraded",
+            "app_name": settings.APP_NAME,
+            "environment": settings.APP_ENV,
+            "groq_configured": llm_client.is_live,
+            "groq_model": settings.GROQ_MODEL,
+            "embedding_model": settings.EMBEDDING_MODEL_NAME,
+            "vector_store_type": "qdrant",
+            "vector_store_error": vector_error,
+            "total_indexed_chunks": None,
+        }
 
     return {
         "status": "healthy",

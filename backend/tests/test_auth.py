@@ -18,12 +18,12 @@ def test_unauthenticated_requests_blocked(client: TestClient) -> None:
         assert res.status_code == 401, f"Expected 401 for {path}, got {res.status_code}"
 
 
-def test_register_login_verify_refresh_reset_and_logout(client: TestClient) -> None:
+def test_register_login_refresh_reset_without_email_verification(client: TestClient) -> None:
     anon = TestClient(client.app)
     email = "auth_flow@example.com"
     password = "InitialPassword123!"
 
-    # 1. Register
+    # 1. Register — immediately issues active session with NO verification token required
     reg = anon.post(
         "/api/v1/auth/register",
         json={"name": "Auth Tester", "email": email, "password": password},
@@ -31,8 +31,15 @@ def test_register_login_verify_refresh_reset_and_logout(client: TestClient) -> N
     assert reg.status_code == 201
     reg_data = reg.json()
     assert reg_data["access_token"]
+    assert reg_data["refresh_token"]
     assert reg_data["user"]["email"] == email
-    assert reg_data.get("verification_token_preview")
+    assert "verification_token_preview" not in reg_data
+
+    # Protected routes accessible immediately after registration without email verification
+    reg_headers = {"Authorization": f"Bearer {reg_data['access_token']}"}
+    assert anon.get("/api/v1/auth/me", headers=reg_headers).status_code == 200
+    assert anon.get("/api/v1/workspaces", headers=reg_headers).status_code == 200
+    assert anon.get("/api/v1/documents", headers=reg_headers).status_code == 200
 
     # Duplicate email rejected
     dup = anon.post(
@@ -41,17 +48,17 @@ def test_register_login_verify_refresh_reset_and_logout(client: TestClient) -> N
     )
     assert dup.status_code == 409
 
-    # 2. Verify email
-    v_token = reg_data["verification_token_preview"]
-    ver = anon.post("/api/v1/auth/verify-email", json={"token": v_token})
-    assert ver.status_code == 200
-    assert ver.json()["status"] == "verified"
+    # 2. Verify-email endpoint removed
+    ver = anon.post("/api/v1/auth/verify-email", json={"token": "any-legacy-token"})
+    assert ver.status_code == 404
 
-    # 3. Wrong password rejected
+    # 3. Wrong password and nonexistent email rejected
     bad_login = anon.post("/api/v1/auth/login", json={"email": email, "password": "WrongPassword!"})
     assert bad_login.status_code == 401
+    missing_login = anon.post("/api/v1/auth/login", json={"email": "nobody@example.com", "password": password})
+    assert missing_login.status_code == 401
 
-    # 4. Valid login sets cookies + Bearer token
+    # 4. Existing unverified account logs in immediately with valid credentials
     login = anon.post("/api/v1/auth/login", json={"email": email, "password": password})
     assert login.status_code == 200
     login_data = login.json()
@@ -60,7 +67,7 @@ def test_register_login_verify_refresh_reset_and_logout(client: TestClient) -> N
     me = anon.get("/api/v1/auth/me", headers=headers)
     assert me.status_code == 200
     assert me.json()["email"] == email
-    assert me.json()["is_verified"] is True
+    assert me.json()["default_workspace_id"]
 
     # 5. Refresh token rotation
     refresh = anon.post("/api/v1/auth/refresh", json={"refresh_token": login_data["refresh_token"]})

@@ -164,4 +164,4 @@ class RecursiveChunker(BaseChunker):
                 global_index += 1
                 char_offset += len(seg)
 
-        return chunks
+        return self.inherit_document_metadata(document, chunks)

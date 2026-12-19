@@ -129,7 +129,7 @@ async def record_user_feedback(
         )
 
     conversation = assistant.conversation
-    earlier_messages = (
+    earlier_message = (
         db.query(MessageRecord)
         .filter(
             MessageRecord.conversation_id == assistant.conversation_id,
@@ -137,9 +137,9 @@ async def record_user_feedback(
             MessageRecord.created_at <= assistant.created_at,
         )
         .order_by(MessageRecord.created_at.desc(), MessageRecord.id.desc())
-        .all()
+        .first()
     )
-    question = earlier_messages[0].content if earlier_messages else ""
+    question = earlier_message.content if earlier_message else ""
     negative = payload.score <= 0
     feedback = (
         db.query(ResponseFeedbackRecord)

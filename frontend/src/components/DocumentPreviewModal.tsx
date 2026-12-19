@@ -17,7 +17,7 @@ import {
   X,
 } from "@/components/icons";
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from "pdfjs-dist";
-import { downloadDocumentFile, fetchDocumentPreview } from "@/lib/api";
+import { downloadDocumentFile, fetchDocumentBinary, fetchDocumentPreview } from "@/lib/api";
 import { useAnimatedPresence } from "@/lib/motion";
 import {
   DocumentPreviewResponse,
@@ -750,10 +750,21 @@ export function DocumentPreviewModal({
         if (controller.signal.aborted) return;
         setPreview(data);
         if (data.kind === "pdf") {
-          if (!data.pdf_base64) {
-            throw new Error("PDF preview payload is empty.");
+          if (data.pdf_base64) {
+            setPdfBytes(decodeBase64ToBytes(data.pdf_base64));
+          } else {
+            const pdfBlob = await fetchDocumentBinary(doc.id, {
+              isGuest,
+              guestSessionId,
+              signal: controller.signal,
+            });
+            if (controller.signal.aborted) return;
+            const buf = await pdfBlob.arrayBuffer();
+            if (!buf.byteLength) {
+              throw new Error("PDF stream payload is empty.");
+            }
+            setPdfBytes(new Uint8Array(buf));
           }
-          setPdfBytes(decodeBase64ToBytes(data.pdf_base64));
         }
       } catch (err: unknown) {
         if (controller.signal.aborted) return;

@@ -252,7 +252,7 @@ class _ConversationalScenarioLLM(GroqLLMClient):
 
         if "fastapi" in low or "simple words" in low:
             return (
-                "Structured output ensures models emit reliable typed JSON fields [Source 1].\n\n"
+                "Structured output forces responses into machine-parseable schemas without extra commentary [Source 1].\n\n"
                 "General AI knowledge:\n"
                 "In FastAPI, define a Pydantic `BaseModel` schema for response serialization:\n"
                 "```python\nitems = [1, 2, 3]\n```"
@@ -284,7 +284,7 @@ class _ConversationalScenarioLLM(GroqLLMClient):
 
         if "practical example" in low:
             return (
-                "Structured output constrains LLM answers to typed JSON keys [Source 1].\n\n"
+                "Structured output forces responses into machine-parseable schemas and guarantees schema compliance [Source 1].\n\n"
                 "Illustrative example:\n"
                 '```json\n{"status": "ok", "scores": [1, 2, 3]}\n```'
             )
@@ -725,7 +725,9 @@ def test_end_to_end_scenarios_a_through_k() -> None:
             assert fake_llm.json_repair_calls >= 1
 
             # Verify Guest /chat/stream strict JSON repair & follow-up path as well
-            guest_sid = "guest_conv_test_12345"
+            from tests.helpers import create_guest_session
+
+            guest_sid, _ = create_guest_session(client)
             g_up = client.post(
                 f"/api/v1/guest/documents/upload?guest_session_id={guest_sid}&strategy=recursive",
                 files={

@@ -42,8 +42,10 @@ def test_password_complexity_enforced(client: TestClient) -> None:
 
 def test_guest_mode_zero_db_persistence_and_isolation(client: TestClient) -> None:
     """Verify Guest uploads & streaming chat never write any conversation/document/trace/audit rows."""
+    from tests.helpers import create_guest_session
+
     anon = TestClient(client.app)
-    gid = "guest_privacycheck99"
+    gid, _ = create_guest_session(anon)
 
     with SessionLocal() as db:
         before_users = db.query(User).count()
@@ -97,10 +99,12 @@ def test_guest_mode_zero_db_persistence_and_isolation(client: TestClient) -> Non
 
     # 5. TTL expiration purges guest vectors automatically
     guest_module._GUEST_SESSION_EXPIRY[gid] = time.time() - 10
-    clean_stream = anon.post(
+    anon2 = TestClient(client.app)
+    gid2, _ = create_guest_session(anon2)
+    clean_stream = anon2.post(
         "/api/v1/guest/chat/stream",
         json={
-            "guest_session_id": "guest_other_session01",
+            "guest_session_id": gid2,
             "message": "Explain Hybrid Retrieval",
             "strategy": "hybrid",
             "query_mode": "direct",

@@ -102,7 +102,7 @@ def verify_live_suggestion_evidence_auth(
                     f"document '{doc.filename}' has been deleted or is not ready"
                 )
                 continue
-            if workspace_id and active_scope_set is None and doc.workspace_id != workspace_id:
+            if workspace_id and doc.workspace_id != workspace_id:
                 missing_or_stale.append(
                     f"document '{doc.filename}' belongs to a different workspace"
                 )
@@ -127,6 +127,8 @@ def verify_live_suggestion_evidence_auth(
                     DocumentRecord.status == "completed",
                 )
             )
+            if workspace_id:
+                chunk_query = chunk_query.filter(DocumentRecord.workspace_id == workspace_id)
             if active_scope_set is not None:
                 if not active_scope_set:
                     chunk_rows: List[Any] = []
@@ -134,10 +136,6 @@ def verify_live_suggestion_evidence_auth(
                     chunk_rows = chunk_query.filter(
                         DocumentRecord.id.in_(list(active_scope_set))
                     ).all()
-            elif workspace_id:
-                chunk_rows = chunk_query.filter(
-                    DocumentRecord.workspace_id == workspace_id
-                ).all()
             else:
                 chunk_rows = chunk_query.all()
 
@@ -223,11 +221,18 @@ def verify_live_suggestion_evidence_guest(
     verified_chunks: List[RetrievedChunk] = []
     found_chunk_ids: Set[str] = set()
     if requested_chunk_ids:
-        chunk_by_id = {
-            c.chunk_id: c
-            for c in bm25_index._chunks
-            if c.metadata.get("user_id") == guest_id and c.document_id in live_guest_docs
-        }
+        if hasattr(bm25_index, "get_chunks_for_user"):
+            scoped_chunks = bm25_index.get_chunks_for_user(
+                guest_id,
+                allowed_doc_ids=live_guest_docs,
+            )
+        else:
+            scoped_chunks = [
+                c
+                for c in bm25_index._chunks
+                if c.metadata.get("user_id") == guest_id and c.document_id in live_guest_docs
+            ]
+        chunk_by_id = {c.chunk_id: c for c in scoped_chunks}
         for cid in requested_chunk_ids:
             chunk = chunk_by_id.get(cid)
             if chunk is None:

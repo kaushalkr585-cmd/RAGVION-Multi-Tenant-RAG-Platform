@@ -47,8 +47,11 @@ class FastEmbedBGEProvider(BaseEmbeddingProvider):
         if not texts:
             return []
         try:
-            # fastembed.embed() returns a generator of numpy arrays
-            embeddings_generator = self._model.embed(texts)
+            # Smaller ONNX batches avoid worst-case sequence padding across 256-chunk default batches
+            try:
+                embeddings_generator = self._model.embed(texts, batch_size=32)
+            except TypeError:
+                embeddings_generator = self._model.embed(texts)
             return [vec.tolist() for vec in embeddings_generator]
         except Exception as e:
             raise EmbeddingError(f"Batch document embedding failed: {str(e)}") from e

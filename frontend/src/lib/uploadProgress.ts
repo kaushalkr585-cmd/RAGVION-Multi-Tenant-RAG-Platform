@@ -7,16 +7,49 @@ export const TERMINAL_DOCUMENT_STATUSES = new Set([
   "deleted",
 ]);
 
+export interface IngestionProgressEvent {
+  document_id: string;
+  filename: string;
+  user_id?: string;
+  workspace_id?: string;
+  phase: "upload" | "ingestion" | string;
+  status: string;
+  stage: string;
+  progress: number | null;
+  loaded_bytes?: number | null;
+  total_bytes?: number | null;
+  total_chunks?: number | null;
+  processed_chunks?: number | null;
+  message?: string | null;
+  error_details?: string | null;
+  timestamp?: string | null;
+}
+
+export interface BatchProgressSummary {
+  total: number;
+  completed: number;
+  processing: number;
+  uploading: number;
+  pending: number;
+  failed: number;
+  cancelled: number;
+  overallPct: number;
+  hasIndeterminate: boolean;
+}
+
 export const ACTIVE_PROCESSING_STATUSES = new Set([
   "uploaded",
   "validating",
   "queued",
   "processing",
+  "downloading",
+  "document_received",
   "extracting",
   "cleaning",
   "chunking",
   "embedding",
   "indexing",
+  "finalizing",
 ]);
 
 export type PipelineStepState = "completed" | "active" | "pending" | "failed";
@@ -34,6 +67,7 @@ export interface DerivedDocumentPipelineView {
   badgeLabel: string;
   badgeTone: "blue" | "emerald" | "red" | "neutral";
   progressPct: number;
+  progressIndeterminate: boolean;
   steps: DerivedPipelineStep[];
   isTerminal: boolean;
 }
@@ -109,6 +143,8 @@ export function applyUploadTransferProgress(
 }
 
 const CANONICAL_STAGE_INDEX: Record<string, number> = {
+  downloading: 0,
+  document_received: 0,
   uploaded: 0,
   queued: 0,
   validating: 0,
@@ -123,6 +159,7 @@ const CANONICAL_STAGE_INDEX: Record<string, number> = {
   embedding: 3,
   qdrant_indexing: 4,
   indexing: 4,
+  finalizing: 5,
   ready: 5,
   completed: 5,
 };
@@ -137,6 +174,7 @@ function inferStageKey(doc: Pick<ManagedDocument, "status" | "currentStage" | "p
   }
   const pct = Number(doc.progressPct || 0);
   if (pct >= 100) return "ready";
+  if (pct >= 95) return "finalizing";
   if (pct >= 80) return "qdrant_indexing";
   if (pct >= 35) return "embedding_generation";
   if (pct >= 30) return "chunk_generation";
@@ -150,6 +188,7 @@ export function derivePipelineView(doc: ManagedDocument): DerivedDocumentPipelin
   const totalChunks = Math.max(0, Number(doc.totalChunks || 0));
   const processedChunks = Math.max(0, Number(doc.processedChunks || 0));
   const clampedPct = Math.max(0, Math.min(100, Math.round(Number(doc.progressPct || 0))));
+  const isIndeterminate = Boolean(doc.progressIndeterminate) && doc.status !== "completed" && doc.status !== "failed" && doc.status !== "cancelled";
 
   const stageKey = inferStageKey(doc);
   const stageIdx = CANONICAL_STAGE_INDEX[stageKey] ?? 0;
@@ -163,6 +202,8 @@ export function derivePipelineView(doc: ManagedDocument): DerivedDocumentPipelin
   const failedAtIdx = isFailed
     ? doc.currentStage && doc.currentStage in CANONICAL_STAGE_INDEX
       ? CANONICAL_STAGE_INDEX[doc.currentStage]
+      : clampedPct >= 95
+      ? 5
       : clampedPct >= 80
       ? 4
       : clampedPct >= 35
@@ -183,7 +224,7 @@ export function derivePipelineView(doc: ManagedDocument): DerivedDocumentPipelin
     },
     { key: "embedding", label: "Generating embeddings" },
     { key: "indexing", label: "Qdrant indexing" },
-    { key: "ready", label: "Ready for RAG" },
+    { key: "ready", label: stageKey === "finalizing" && !isCompleted ? "Finalizing metadata" : "Ready for RAG" },
   ];
 
   const steps: DerivedPipelineStep[] = baseDefs.map((def, idx) => {
@@ -223,16 +264,18 @@ export function derivePipelineView(doc: ManagedDocument): DerivedDocumentPipelin
       badgeLabel: "Ready",
       badgeTone: "emerald",
       progressPct: 100,
+      progressIndeterminate: false,
       steps,
       isTerminal: true,
     };
   }
   if (isFailed) {
     return {
-      headline: doc.errorDetails || "Processing failed",
+      headline: doc.errorDetails || doc.statusMessage || "Processing failed",
       badgeLabel: "Failed",
       badgeTone: "red",
       progressPct: clampedPct,
+      progressIndeterminate: false,
       steps,
       isTerminal: true,
     };
@@ -243,35 +286,49 @@ export function derivePipelineView(doc: ManagedDocument): DerivedDocumentPipelin
       badgeLabel: "Cancelled",
       badgeTone: "neutral",
       progressPct: clampedPct,
+      progressIndeterminate: false,
       steps,
       isTerminal: true,
     };
   }
   if (isQueued) {
     return {
-      headline: doc.retryCount && doc.retryCount > 0 ? `Retrying (attempt ${doc.retryCount})...` : "Queued for processing",
+      headline:
+        doc.statusMessage ||
+        (doc.retryCount && doc.retryCount > 0
+          ? `Retrying (attempt ${doc.retryCount})...`
+          : "Queued for processing"),
       badgeLabel: "Queued",
       badgeTone: "neutral",
-      progressPct: Math.max(5, clampedPct),
+      progressPct: isIndeterminate ? 0 : Math.max(5, clampedPct),
+      progressIndeterminate: isIndeterminate,
       steps,
       isTerminal: false,
     };
   }
 
   const headlineMap: Record<number, string> = {
-    0: isPdf ? "Extracting PDF text" : "Extracting document text",
+    0:
+      stageKey === "downloading"
+        ? "Downloading from Google Drive..."
+        : stageKey === "document_received"
+        ? "Document received on server"
+        : isPdf
+        ? "Extracting PDF text"
+        : "Extracting document text",
     1: "Cleaning extracted text",
     2: "Generating chunks",
     3: "Generating embeddings",
     4: "Qdrant indexing",
-    5: "Ready for RAG",
+    5: stageKey === "finalizing" ? "Finalizing document metadata..." : "Ready for RAG",
   };
 
   return {
-    headline: headlineMap[stageIdx] || "Processing document",
-    badgeLabel: "Processing",
+    headline: doc.statusMessage || headlineMap[stageIdx] || "Processing document",
+    badgeLabel: stageKey === "downloading" ? "Downloading" : "Processing",
     badgeTone: "blue",
-    progressPct: clampedPct,
+    progressPct: isIndeterminate ? 0 : clampedPct,
+    progressIndeterminate: isIndeterminate,
     steps,
     isTerminal: false,
   };
@@ -321,5 +378,167 @@ export function mergeDocumentStatusUpdate(
     startedAt: st.started_at ?? doc.startedAt,
     completedAt: st.completed_at ?? doc.completedAt,
     selected: st.status === "completed" ? true : doc.selected,
+  };
+}
+
+export function applyIngestionProgressEvent(
+  doc: ManagedDocument,
+  evt: IngestionProgressEvent
+): ManagedDocument {
+  if (!evt || evt.document_id !== doc.id) return doc;
+  // Never regress a completed document back to a non-terminal state
+  if (doc.status === "completed" && evt.status !== "completed") {
+    return doc;
+  }
+  const normalizedStatus = (evt.status || doc.status) as ManagedDocument["status"];
+  const isCompleted = normalizedStatus === "completed";
+  const isTerminal = isDocumentTerminalStatus(normalizedStatus);
+  const nextPct =
+    typeof evt.progress === "number" && Number.isFinite(evt.progress)
+      ? Math.max(0, Math.min(isCompleted ? 100 : 99, Math.round(evt.progress)))
+      : isCompleted
+      ? 100
+      : doc.progressPct;
+  const nextTotalChunks =
+    typeof evt.total_chunks === "number" && evt.total_chunks >= 0
+      ? evt.total_chunks
+      : doc.totalChunks;
+  const nextProcessedChunks =
+    typeof evt.processed_chunks === "number" && evt.processed_chunks >= 0
+      ? evt.processed_chunks
+      : doc.processedChunks;
+
+  return {
+    ...doc,
+    status: normalizedStatus,
+    currentStage: evt.stage || doc.currentStage,
+    progressPct: nextPct,
+    progressIndeterminate: !isTerminal && evt.progress === null,
+    statusMessage: evt.message ?? doc.statusMessage ?? null,
+    uploadCompleted: evt.phase === "ingestion" ? true : evt.phase === "upload" && evt.status === "upload_completed" ? true : doc.uploadCompleted,
+    totalChunks: nextTotalChunks,
+    processedChunks: nextProcessedChunks,
+    errorDetails: evt.error_details ?? (normalizedStatus === "failed" ? evt.message ?? doc.errorDetails : null),
+    selected: isCompleted ? true : doc.selected,
+  };
+}
+
+export function parseSseProgressChunk(buffer: string): {
+  events: IngestionProgressEvent[];
+  remainder: string;
+} {
+  const events: IngestionProgressEvent[] = [];
+  const normalized = buffer.replace(/\r\n/g, "\n");
+  const blocks = normalized.split("\n\n");
+  const remainder = blocks.pop() ?? "";
+
+  for (const block of blocks) {
+    if (!block || block.trim().startsWith(":")) continue;
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) continue;
+    if (eventName !== "progress" && eventName !== "message") continue;
+    try {
+      const parsed = JSON.parse(dataLines.join("\n")) as IngestionProgressEvent;
+      if (parsed && typeof parsed.document_id === "string") {
+        events.push(parsed);
+      }
+    } catch {
+      // Ignore malformed SSE payload frames
+    }
+  }
+  return { events, remainder };
+}
+
+/**
+ * Size-weighted two-phase batch progress.
+ * Phase 1 (transfer) accounts for 35% of an item's total weight;
+ * Phase 2 (backend ingestion) accounts for 65%.
+ */
+export function computeWeightedBatchProgress(
+  transfers: UploadTransferItem[],
+  docs: ManagedDocument[]
+): BatchProgressSummary {
+  const visibleTransfers = transfers.filter((t) => !t.dismissed);
+  let completed = 0;
+  let processing = 0;
+  let uploading = 0;
+  let pending = 0;
+  let failed = 0;
+  let cancelled = 0;
+  let hasIndeterminate = false;
+
+  let weightedSum = 0;
+  let totalWeight = 0;
+
+  const weightForSize = (sizeBytes?: number | null) =>
+    Math.max(1, Math.min(200 * 1024 * 1024, Number(sizeBytes) || 256 * 1024));
+
+  for (const t of visibleTransfers) {
+    const w = weightForSize(t.totalBytes || t.fileSizeBytes);
+    if (t.phase === "upload_failed") {
+      failed += 1;
+      continue;
+    }
+    if (t.phase === "cancelled") {
+      cancelled += 1;
+      continue;
+    }
+    uploading += 1;
+    totalWeight += w;
+    const pct = Math.max(0, Math.min(100, Number(t.uploadPercentage || 0)));
+    weightedSum += w * (0.35 * (pct / 100));
+  }
+
+  for (const d of docs) {
+    const w = weightForSize(d.fileSizeBytes);
+    if (d.status === "completed") {
+      completed += 1;
+      totalWeight += w;
+      weightedSum += w;
+    } else if (d.status === "failed") {
+      failed += 1;
+    } else if (d.status === "cancelled") {
+      cancelled += 1;
+    } else if (d.status === "queued" || d.status === "uploaded") {
+      pending += 1;
+      totalWeight += w;
+      weightedSum += w * 0.35;
+    } else {
+      processing += 1;
+      totalWeight += w;
+      if (d.progressIndeterminate) {
+        hasIndeterminate = true;
+        weightedSum += w * 0.35;
+      } else {
+        const pct = Math.max(0, Math.min(99, Number(d.progressPct || 0)));
+        weightedSum += w * (0.35 + 0.65 * (pct / 100));
+      }
+    }
+  }
+
+  const total = visibleTransfers.length + docs.length;
+  const overallPct =
+    totalWeight > 0
+      ? Math.max(0, Math.min(completed === total && total > 0 ? 100 : 99, Math.round((weightedSum / totalWeight) * 100)))
+      : 0;
+
+  return {
+    total,
+    completed,
+    processing,
+    uploading,
+    pending,
+    failed,
+    cancelled,
+    overallPct,
+    hasIndeterminate,
   };
 }

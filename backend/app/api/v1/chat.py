@@ -24,7 +24,33 @@ from app.api.deps import (
 from app.core.config import Settings, get_settings
 from app.core.errors import AppException, LLMInferenceError, VectorStoreError
 from app.core.logging import get_logger
-from app.core.security import get_current_user
+from app.core.security import get_current_user, get_current_user_detached
+
+
+async def _iter_with_idle_timeout(
+    token_iter: AsyncIterator[str],
+    idle_timeout_seconds: float,
+) -> AsyncIterator[str]:
+    """Yield SSE tokens cleanly while enforcing per-chunk idle timeout and closing the underlying iterator."""
+    ait = token_iter.__aiter__()
+    try:
+        while True:
+            try:
+                tok = await asyncio.wait_for(ait.__anext__(), timeout=idle_timeout_seconds)
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(
+                    f"LLM stream idle timeout exceeded ({idle_timeout_seconds:.0f}s without tokens)."
+                ) from exc
+            yield tok
+    finally:
+        aclose = getattr(ait, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
 from app.db.database import SessionLocal, get_db
 from app.db.models import (
     Conversation,
@@ -46,6 +72,7 @@ from app.guardrails.input_guard import InputGuardrail
 from app.guardrails.output_guard import (
     sanitize_non_document_citations,
     strip_citations_from_stream,
+    strip_suppressed_citations_from_text,
 )
 from app.guardrails.relevance import (
     EvidenceAssessment,
@@ -132,7 +159,9 @@ def _ensure_user_conversation(
     workspace_id: Optional[str],
     first_prompt: Optional[str] = None,
 ) -> Conversation:
-    resolved_ws = resolve_user_workspace(db, owner_id, workspace_id)
+    resolved_ws = resolve_user_workspace(
+        db, owner_id, workspace_id, strict=bool(workspace_id)
+    )
     if conversation_id:
         existing = (
             db.query(Conversation)
@@ -168,6 +197,35 @@ def _ensure_user_conversation(
     return conv
 
 
+def _filter_workspace_document_scope(
+    db: Session,
+    owner_id: str,
+    workspace_id: str,
+    document_id: Optional[str],
+    document_ids: Optional[List[str]],
+) -> tuple[Optional[str], Optional[List[str]]]:
+    """Ensure any client-supplied document_id/document_ids belong to (owner_id, workspace_id)."""
+    scoped_ids = normalize_active_document_scope(document_id, document_ids)
+    if scoped_ids is None:
+        return None, None
+    if not scoped_ids:
+        return None, []
+    allowed_rows = (
+        db.query(DocumentRecord.id)
+        .filter(
+            DocumentRecord.id.in_(scoped_ids),
+            DocumentRecord.owner_id == owner_id,
+            DocumentRecord.workspace_id == workspace_id,
+        )
+        .all()
+    )
+    allowed_set = {row[0] for row in allowed_rows}
+    filtered = [doc_id for doc_id in scoped_ids if doc_id in allowed_set]
+    if len(filtered) == 1 and document_id and not document_ids:
+        return filtered[0], None
+    return None, filtered
+
+
 def _user_has_documents(
     owner_id: str,
     workspace_id: str,
@@ -183,10 +241,10 @@ def _user_has_documents(
             DocumentRecord.owner_id == owner_id,
             DocumentRecord.is_deleted.is_(False),
         )
+        if workspace_id:
+            q = q.filter(DocumentRecord.workspace_id == workspace_id)
         if scoped_ids:
             q = q.filter(DocumentRecord.id.in_(scoped_ids))
-        elif workspace_id:
-            q = q.filter(DocumentRecord.workspace_id == workspace_id)
         return q.with_entities(DocumentRecord.id).first() is not None
 
 
@@ -207,10 +265,10 @@ def _list_checked_filenames(
             DocumentRecord.is_deleted.is_(False),
             DocumentRecord.status == "completed",
         )
+        if workspace_id:
+            q = q.filter(DocumentRecord.workspace_id == workspace_id)
         if scoped_ids:
             q = q.filter(DocumentRecord.id.in_(scoped_ids))
-        elif workspace_id:
-            q = q.filter(DocumentRecord.workspace_id == workspace_id)
         rows = q.limit(limit).all()
         return [r[0] for r in rows if r and r[0]]
 
@@ -233,10 +291,10 @@ def _diagnose_empty_retrieval(
             DocumentRecord.owner_id == owner_id,
             DocumentRecord.is_deleted.is_(False),
         )
+        if workspace_id:
+            q = q.filter(DocumentRecord.workspace_id == workspace_id)
         if scoped_ids:
             q = q.filter(DocumentRecord.id.in_(scoped_ids))
-        elif workspace_id:
-            q = q.filter(DocumentRecord.workspace_id == workspace_id)
         docs = q.all()
 
     if not docs:
@@ -304,10 +362,10 @@ def _list_checked_document_references(
             DocumentRecord.is_deleted.is_(False),
             DocumentRecord.status == "completed",
         )
+        if workspace_id:
+            q = q.filter(DocumentRecord.workspace_id == workspace_id)
         if scoped_ids:
             q = q.filter(DocumentRecord.id.in_(scoped_ids))
-        elif workspace_id:
-            q = q.filter(DocumentRecord.workspace_id == workspace_id)
         docs = q.all()
     return [
         RetrievedDocumentReference(document_id=d.id, filename=d.filename, chunk_count=0)
@@ -961,8 +1019,12 @@ async def chat_completions(
     )
     policy = resolve_mode_policy(effective_knowledge_mode)
     effective_knowledge_mode = policy.mode
-    effective_document_id = request.document_id if policy.retrieval_enabled else None
-    effective_document_ids = request.document_ids if policy.retrieval_enabled else None
+    if policy.retrieval_enabled:
+        effective_document_id, effective_document_ids = _filter_workspace_document_scope(
+            db, active_user_id, conv.workspace_id, request.document_id, request.document_ids
+        )
+    else:
+        effective_document_id, effective_document_ids = None, None
     effective_suggestion_evidence = (
         request.suggestion_evidence if policy.retrieval_enabled else None
     )
@@ -1184,8 +1246,7 @@ async def chat_completions(
 async def chat_stream(
     request: ChatRequest,
     http_request: Request,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user_detached),
     workflow: RAGWorkflowOrchestrator = Depends(get_rag_workflow),
     experiment_mgr: ExperimentManager = Depends(get_experiment_manager),
     llm: GroqLLMClient = Depends(get_llm_client),
@@ -1195,53 +1256,108 @@ async def chat_stream(
     request_id = uuid4().hex[:12]
     start_time = time.perf_counter()
     active_user_id = current_user.id
-    conv = _ensure_user_conversation(
-        db=db,
-        owner_id=active_user_id,
-        conversation_id=request.conversation_id,
-        workspace_id=request.workspace_id,
-        first_prompt=request.message,
-    )
-    conv_id = conv.id
-    conv_ws_id = conv.workspace_id
-    if request.replace_message_id:
-        edited_row = (
-            db.query(MessageRecord)
-            .filter(
-                MessageRecord.id == request.replace_message_id,
-                MessageRecord.conversation_id == conv_id,
-                MessageRecord.owner_id == active_user_id,
-                MessageRecord.role == "user",
+
+    def _prepare_stream_state() -> Dict[str, Any]:
+        with SessionLocal() as db:
+            conv = _ensure_user_conversation(
+                db=db,
+                owner_id=active_user_id,
+                conversation_id=request.conversation_id,
+                workspace_id=request.workspace_id,
+                first_prompt=request.message,
             )
-            .first()
+            conv_id_local = conv.id
+            conv_ws_id_local = conv.workspace_id
+            if request.replace_message_id:
+                edited_row = (
+                    db.query(MessageRecord)
+                    .filter(
+                        MessageRecord.id == request.replace_message_id,
+                        MessageRecord.conversation_id == conv_id_local,
+                        MessageRecord.owner_id == active_user_id,
+                        MessageRecord.role == "user",
+                    )
+                    .first()
+                )
+                if not edited_row or edited_row.content != request.message:
+                    raise HTTPException(status_code=404, detail="Edited message not found.")
+                workflow.memory.clear(conv_id_local)
+
+            eff_kmode = _resolve_user_knowledge_mode(
+                db=db, owner_id=active_user_id, requested_mode=request.knowledge_mode
+            )
+            policy_local = resolve_mode_policy(eff_kmode)
+            eff_kmode = policy_local.mode
+            if policy_local.retrieval_enabled:
+                eff_doc_id, eff_doc_ids = _filter_workspace_document_scope(
+                    db, active_user_id, conv_ws_id_local, request.document_id, request.document_ids
+                )
+            else:
+                eff_doc_id, eff_doc_ids = None, None
+            prefetched_db_history = workflow.memory.load_conversation_history(
+                conv_id_local,
+                owner_id=active_user_id,
+                workspace_id=conv_ws_id_local,
+                exclude_message_id=request.replace_message_id,
+                db=db,
+            )
+            prefetched_hist = sanitize_history_for_mode(
+                merge_structured_history(prefetched_db_history, request.history),
+                policy_local,
+            )
+            prefetched_res = resolve_conversation_context(
+                query=request.message,
+                history=prefetched_hist,
+                owner_id=active_user_id,
+                workspace_id=conv_ws_id_local,
+                knowledge_mode=eff_kmode,
+                db=db,
+            )
+
+        # Assign A/B variant AFTER releasing outer DB connection (assign_variant opens its own short-lived SessionLocal)
+        assignment_local = experiment_mgr.assign_variant(
+            experiment_id=request.experiment_id,
+            user_id=active_user_id,
+            session_id=conv_id_local,
+            override_variant=request.variant_override,
         )
-        if not edited_row or edited_row.content != request.message:
-            raise HTTPException(status_code=404, detail="Edited message not found.")
-        workflow.memory.clear(conv_id)
+        eff_strategy = (
+            request.strategy or assignment_local.config.retrieval_strategy or "hybrid"
+        )
+        eff_query_mode = (
+            request.query_mode or assignment_local.config.query_mode or "rewrite"
+        )
+        eff_top_k = request.top_k or assignment_local.config.top_k
+        eff_threshold = request.score_threshold
+        return {
+            "conv_id": conv_id_local,
+            "conv_ws_id": conv_ws_id_local,
+            "assignment": assignment_local,
+            "effective_strategy": eff_strategy,
+            "effective_query_mode": eff_query_mode,
+            "effective_top_k": eff_top_k,
+            "effective_threshold": eff_threshold,
+            "effective_knowledge_mode": eff_kmode,
+            "policy": policy_local,
+            "effective_document_id": eff_doc_id,
+            "effective_document_ids": eff_doc_ids,
+            "prefetched_history": prefetched_hist,
+            "prefetched_resolution": prefetched_res,
+        }
 
-    assignment = experiment_mgr.assign_variant(
-        experiment_id=request.experiment_id,
-        user_id=active_user_id,
-        session_id=conv_id,
-        override_variant=request.variant_override,
-    )
-
+    prep = await anyio.to_thread.run_sync(_prepare_stream_state)
+    conv_id = prep["conv_id"]
+    conv_ws_id = prep["conv_ws_id"]
+    assignment = prep["assignment"]
     guardrails_active = request.enable_guardrails and settings.GUARDRAILS_ENABLED
-    effective_strategy = (
-        request.strategy or assignment.config.retrieval_strategy or "hybrid"
-    )
-    effective_query_mode = (
-        request.query_mode or assignment.config.query_mode or "rewrite"
-    )
-    effective_top_k = request.top_k or assignment.config.top_k
-    effective_threshold = request.score_threshold
-    effective_knowledge_mode = _resolve_user_knowledge_mode(
-        db=db, owner_id=active_user_id, requested_mode=request.knowledge_mode
-    )
-    policy = resolve_mode_policy(effective_knowledge_mode)
-    effective_knowledge_mode = policy.mode
-    effective_document_id = request.document_id if policy.retrieval_enabled else None
-    effective_document_ids = request.document_ids if policy.retrieval_enabled else None
+    effective_strategy = prep["effective_strategy"]
+    effective_query_mode = prep["effective_query_mode"]
+    effective_top_k = prep["effective_top_k"]
+    effective_threshold = prep["effective_threshold"]
+    effective_knowledge_mode = prep["effective_knowledge_mode"]
+    policy = prep["policy"]
+    effective_document_id = prep["effective_document_id"]
+    effective_document_ids = prep["effective_document_ids"]
     effective_suggestion_evidence = (
         request.suggestion_evidence if policy.retrieval_enabled else None
     )
@@ -1254,25 +1370,9 @@ async def chat_stream(
         "query_mode": effective_query_mode,
         "knowledge_mode": effective_knowledge_mode,
     }
-    prefetched_db_history = workflow.memory.load_conversation_history(
-        conv_id,
-        owner_id=active_user_id,
-        workspace_id=conv_ws_id,
-        exclude_message_id=request.replace_message_id,
-        db=db,
-    )
-    prefetched_history = sanitize_history_for_mode(
-        merge_structured_history(prefetched_db_history, request.history),
-        policy,
-    )
-    prefetched_resolution = resolve_conversation_context(
-        query=request.message,
-        history=prefetched_history,
-        owner_id=active_user_id,
-        workspace_id=conv_ws_id,
-        knowledge_mode=effective_knowledge_mode,
-        db=db,
-    )
+    prefetched_history = prep["prefetched_history"]
+    prefetched_resolution = prep["prefetched_resolution"]
+    sse_idle_timeout_s = float(settings.SSE_IDLE_TIMEOUT_SECONDS)
 
     async def event_generator() -> AsyncIterator[str]:
         trace_record = workflow.observability.create_trace(
@@ -1741,7 +1841,10 @@ async def chat_stream(
                             token_iter = llm.generate_general_stream(**ggs_kw)
                         gen_stream_guard = UnexpectedJsonStreamGuard(enabled=True)
                         streamed_any_tokens = False
-                        async for tok in strip_citations_from_stream(token_iter):
+                        async for tok in _iter_with_idle_timeout(
+                            strip_citations_from_stream(token_iter),
+                            sse_idle_timeout_s,
+                        ):
                             if await http_request.is_disconnected():
                                 generation_span.status = "cancelled"
                                 if followup_task and not followup_task.done():
@@ -2344,6 +2447,7 @@ async def chat_stream(
                                 user_id=active_user_id,
                                 workspace_id=conv_ws_id,
                                 score_threshold=effective_threshold,
+                                original_query=sanitized_query,
                             )
                         )
                     else:
@@ -3123,7 +3227,10 @@ async def chat_stream(
                         stream_kwargs["max_tokens"] = intent_spec.recommended_max_tokens
                     rag_stream_guard = UnexpectedJsonStreamGuard(enabled=True)
                     rag_streamed_any = False
-                    async for token in llm.generate_stream(**stream_kwargs):
+                    async for token in _iter_with_idle_timeout(
+                        llm.generate_stream(**stream_kwargs),
+                        sse_idle_timeout_s,
+                    ):
                         if await http_request.is_disconnected():
                             generation_span.status = "cancelled"
                             if rag_followup_task and not rag_followup_task.done():
@@ -3201,7 +3308,16 @@ async def chat_stream(
                     og_kwargs["allow_elaboration"] = allow_elab
                 if "strict_json_only" in og_sig:
                     og_kwargs["strict_json_only"] = intent_spec.strict_json_only
+                if "query" in og_sig:
+                    og_kwargs["query"] = sanitized_query
                 output_val, citations = workflow.output_guard.validate(**og_kwargs)
+                citations_suppressed = bool(getattr(output_val, "suppressed_citation_indices", None))
+                if citations_suppressed:
+                    complete_answer = strip_suppressed_citations_from_text(
+                        complete_answer,
+                        output_val.suppressed_citation_indices,
+                        max_chunks=len(retrieved_chunks),
+                    )
                 validation_span.output_data = {
                     "is_grounded": output_val.is_grounded,
                     "grounding_score": output_val.grounding_score,
@@ -3534,7 +3650,11 @@ async def chat_stream(
                     "response_format": rag_assistant_resp.format,
                     "response_intent": rag_assistant_resp.intent,
                     "quality_evaluation": rag_quality.model_dump(),
-                    "normalized_content": complete_answer if rag_assistant_resp.metadata.get("normalized") else None,
+                    "normalized_content": (
+                        complete_answer
+                        if (rag_assistant_resp.metadata.get("normalized") or citations_suppressed)
+                        else None
+                    ),
                     "provenance": provenance_obj.model_dump(),
                     "latency_ms": round(duration_ms, 2),
                     "strategy": effective_strategy,

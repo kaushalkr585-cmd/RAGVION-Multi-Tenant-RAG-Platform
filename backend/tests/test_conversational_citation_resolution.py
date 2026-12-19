@@ -106,8 +106,10 @@ class _SpyLLM(GroqLLMClient):
                 "history_len": len(history or []),
             }
         )
-        if "simpler" in query.lower():
-            yield "In simple terms, language-model generation means the LLM writes an answer from the context given to it [1]."
+        if "retention" in query.lower():
+            yield "Enterprise retention schedules specify a 90-day log retention window [1]."
+        elif "simpler" in query.lower():
+            yield "In simple terms, generation means an LLM uses the given context to produce a response [1]."
         else:
             yield "Yes, language-model generation is essentially the same process that LLMs perform [1]."
 
@@ -1015,7 +1017,9 @@ def test_case_11_knowledge_mode_compatibility(client, knowledge_mode: str):
     assert meta["policy_compliance"]["status"] == "passed"
 
     # Also test Guest /chat/stream citation lookup cleanly
-    guest_sid = f"guest-{uuid4().hex[:12]}"
+    from tests.helpers import create_guest_session
+
+    guest_sid, _ = create_guest_session(client)
     g_resp = client.post(
         "/api/v1/guest/chat/stream",
         json={

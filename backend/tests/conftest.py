@@ -12,13 +12,24 @@ import pytest
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
 
-# Use isolated temp SQLite database for automated test runs before importing app modules
-_TEST_DB_PATH = Path(tempfile.gettempdir()) / "ragvion_pytest_suite.db"
-if _TEST_DB_PATH.exists():
-    try:
-        _TEST_DB_PATH.unlink()
-    except OSError:
-        pass
+# Use a unique isolated temp SQLite database per pytest session so lingering handles never flake tests
+import atexit
+import uuid as _uuid
+
+_TEST_DB_PATH = Path(tempfile.gettempdir()) / f"ragvion_pytest_{os.getpid()}_{_uuid.uuid4().hex[:8]}.db"
+
+
+def _cleanup_test_db() -> None:
+    for suffix in ("", "-shm", "-wal"):
+        p = Path(f"{_TEST_DB_PATH}{suffix}")
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_test_db)
 
 os.environ["DATABASE_URL"] = f"sqlite:///{_TEST_DB_PATH.as_posix()}"
 os.environ["QDRANT_URL"] = ":memory:"

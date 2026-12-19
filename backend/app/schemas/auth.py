@@ -28,10 +28,6 @@ class LoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)
 
 
-class VerifyEmailRequest(BaseModel):
-    token: str = Field(..., min_length=8)
-
-
 class ForgotPasswordRequest(BaseModel):
     email: EmailStr
 
@@ -78,10 +74,6 @@ class AuthTokenResponse(BaseModel):
     token_type: Literal["bearer"] = "bearer"
     expires_in_seconds: int
     user: AuthenticatedUserDTO
-    verification_token_preview: Optional[str] = Field(
-        default=None,
-        description="Exposed only in non-production environments to test verification flows without SMTP",
-    )
     redirect_to: Optional[str] = Field(
         default=None,
         description="Safe destination route preserved across OAuth login/sign-up flows",

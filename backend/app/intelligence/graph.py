@@ -20,7 +20,11 @@ from app.generation.prompt_templates import (
     build_selected_context_query,
 )
 from app.guardrails.input_guard import InputGuardrail
-from app.guardrails.output_guard import OutputGuardrail, sanitize_non_document_citations
+from app.guardrails.output_guard import (
+    OutputGuardrail,
+    sanitize_non_document_citations,
+    strip_suppressed_citations_from_text,
+)
 from app.guardrails.relevance import (
     EvidenceAssessment,
     RelevanceGate,
@@ -1073,10 +1077,11 @@ class RAGWorkflowOrchestrator:
         bm25_exec = strategy in ("bm25", "hybrid", "hybrid_rerank")
         rerank_exec = strategy == "hybrid_rerank" and bool(getattr(self.retriever, "reranker", None))
         sub_queries = state.get("sub_queries") or []
-        eff_multi_k = max(top_k, 8) if len(sub_queries) >= 2 else top_k
+        eff_multi_k = top_k
 
         async def _do_search() -> List[RetrievedChunk]:
             nonlocal dense_exec, bm25_exec, rerank_exec
+            orig_q = state.get("sanitized_query") or state["query"]
             if (mode in ("decompose", "multi_query") or len(sub_queries) >= 2) and sub_queries:
                 return await self.multi_retriever.execute_multi_search(
                     queries=sub_queries,
@@ -1087,11 +1092,12 @@ class RAGWorkflowOrchestrator:
                     user_id=user_id,
                     workspace_id=ws_id,
                     score_threshold=threshold,
+                    original_query=orig_q,
                 )
             elif mode == "hyde" and state.get("hypothetical_doc"):
                 return await self.multi_retriever.execute_multi_search(
                     queries=[
-                        state.get("sanitized_query") or state["query"],
+                        orig_q,
                         state["hypothetical_doc"],
                     ],
                     top_k=top_k,
@@ -1101,11 +1107,12 @@ class RAGWorkflowOrchestrator:
                     user_id=user_id,
                     workspace_id=ws_id,
                     score_threshold=threshold,
+                    original_query=orig_q,
                 )
             elif mode == "step_back" and state.get("step_back_query"):
                 return await self.multi_retriever.execute_multi_search(
                     queries=[
-                        state.get("sanitized_query") or state["query"],
+                        orig_q,
                         state["step_back_query"],
                     ],
                     top_k=top_k,
@@ -1115,6 +1122,7 @@ class RAGWorkflowOrchestrator:
                     user_id=user_id,
                     workspace_id=ws_id,
                     score_threshold=threshold,
+                    original_query=orig_q,
                 )
             else:
                 active_q = (
@@ -1553,12 +1561,19 @@ class RAGWorkflowOrchestrator:
             guard_kwargs["allow_elaboration"] = allow_elab
         if "strict_json_only" in guard_sig:
             guard_kwargs["strict_json_only"] = intent_spec.strict_json_only
+        if "query" in guard_sig:
+            guard_kwargs["query"] = state.get("sanitized_query") or state.get("query")
 
         if tid:
             with self.observability.span(tid, "output_guard"):
                 output_val, citations = self.output_guard.validate(**guard_kwargs)
         else:
             output_val, citations = self.output_guard.validate(**guard_kwargs)
+
+        if getattr(output_val, "suppressed_citation_indices", None):
+            answer = strip_suppressed_citations_from_text(
+                answer, output_val.suppressed_citation_indices, max_chunks=len(chunks)
+            )
 
         trace.append(f"output_guard:risk={output_val.hallucination_risk}")
 
@@ -1666,6 +1681,7 @@ class RAGWorkflowOrchestrator:
             general_ai_leak_detected=bool(state.get("general_ai_leak_detected", False)),
         )
         return {
+            "answer": answer,
             "citations": citations,
             "guardrail_report": report,
             "response_provenance": provenance_obj,

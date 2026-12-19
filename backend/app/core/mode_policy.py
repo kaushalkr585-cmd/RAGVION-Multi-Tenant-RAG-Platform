@@ -63,7 +63,11 @@ TRACE_LABELS: Dict[KnowledgeModeType, KnowledgeModeTraceLabel] = {
     "general_ai": "GENERAL_AI",
 }
 
-_SOURCE_TAG_RE = re.compile(r"\s*\[Source\s+\d+(?:(?:\s*,\s*(?:Page\s*\d+|\d+))*)?\]", re.IGNORECASE)
+_SOURCE_TAG_RE = re.compile(
+    r"\s*(?:\[\s*(?:Source\s+)?\d+(?:\s*,\s*(?:p(?:age)?\.?\s*\d+|\d+))?\s*\]"
+    r"|【\s*(?:Source\s+)?\d+(?:\s*,\s*(?:p(?:age)?\.?\s*\d+|\d+))?\s*】)",
+    re.IGNORECASE,
+)
 _GENERAL_SECTION_SPLIT_RE = re.compile(r"(?im)^\s*(?:\*\*)?general ai knowledge(?::\*\*|:)")
 _INSUFFICIENT_PREFIX_RE = re.compile(
     r"^\s*(?:\*\*)?insufficient[_\s]+evidence(?:\*\*)?(?:[:\-\s]+|$)",
@@ -268,14 +272,22 @@ def sanitize_history_for_mode(
                 if _GENERAL_SECTION_SPLIT_RE.search(text):
                     doc_only_head = _GENERAL_SECTION_SPLIT_RE.split(text, maxsplit=1)[0].strip()
                     has_doc_cite = bool(_SOURCE_TAG_RE.search(doc_only_head)) or bool(
-                        getattr(turn, "citations", None) or (turn.get("citations") if isinstance(turn, dict) else None)
+                        getattr(turn, "citations", None)
+                        or (turn.get("citations") if isinstance(turn, dict) else None)
+                        or getattr(turn, "sources", None)
+                        or (turn.get("sources") if isinstance(turn, dict) else None)
                     )
                     if not doc_only_head or not has_doc_cite:
                         continue
                     text = doc_only_head
                 elif (
                     not _SOURCE_TAG_RE.search(text)
-                    and not bool(getattr(turn, "citations", None) or (turn.get("citations") if isinstance(turn, dict) else None))
+                    and not bool(
+                        getattr(turn, "citations", None)
+                        or (turn.get("citations") if isinstance(turn, dict) else None)
+                        or getattr(turn, "sources", None)
+                        or (turn.get("sources") if isinstance(turn, dict) else None)
+                    )
                     and not is_pure_insufficient_evidence_answer(text)
                 ):
                     # Un-cited assistant response from General AI mode cannot be used as strict doc evidence

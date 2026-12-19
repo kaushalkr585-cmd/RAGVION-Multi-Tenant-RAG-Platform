@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { ThemeProvider } from "@/components/ThemeProvider";
+import { ACCENT_INIT_SCRIPT } from "@/lib/accent";
 import { THEME_INIT_SCRIPT } from "@/lib/theme";
 import "katex/dist/katex.min.css";
 import "./globals.css";
@@ -8,6 +9,9 @@ export const metadata: Metadata = {
   title: "Ragvion",
   description:
     "Enterprise Production RAG Platform with Hybrid Retrieval, Inline Citations, Guardrails, RAGAS Evaluation, and Langfuse Observability.",
+  verification: {
+    google: "uQKzMMZ0vvEaNe--U2bhnSME031lyyJnM_W5wfsiFTE",
+  },
 };
 
 export default function RootLayout({
@@ -33,7 +37,7 @@ export default function RootLayout({
         />
         <script
           dangerouslySetInnerHTML={{
-            __html: THEME_INIT_SCRIPT,
+            __html: `${THEME_INIT_SCRIPT}${ACCENT_INIT_SCRIPT}`,
           }}
         />
       </head>

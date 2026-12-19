@@ -21,7 +21,7 @@ from app.evaluation.progress import (
     run_control,
 )
 from app.core.config import get_settings
-from app.generation.groq_client import get_groq_cooldown_remaining
+from app.generation.groq_client import GroqLLMClient, get_groq_cooldown_remaining
 from app.intelligence.graph import RAGWorkflowOrchestrator
 from app.retrieval.hybrid import HybridRetriever
 from app.schemas.evaluation import (
@@ -84,8 +84,11 @@ class RAGEvaluator:
         self.retriever = retriever
         self.metrics = metrics_evaluator or RAGMetricsEvaluator()
         judge_client = getattr(self.metrics, "llm", None)
-        self.generation_llm = judge_client if getattr(judge_client, "provider_name", None) == "nvidia" else None
-        self.evaluation_provider_name = "Nemotron" if self.generation_llm else "Groq"
+        is_nemotron = getattr(judge_client, "provider_name", None) == "nvidia"
+        is_isolated_groq = isinstance(judge_client, GroqLLMClient)
+        self._is_nemotron = is_nemotron
+        self.generation_llm = judge_client if (is_nemotron or is_isolated_groq) else None
+        self.evaluation_provider_name = "Nemotron" if is_nemotron else "Groq"
 
     async def run_benchmark(
         self,
@@ -250,7 +253,7 @@ class RAGEvaluator:
                     )
                     try:
                         generation_stage = "Retrieving and generating answer"
-                        if self.generation_llm:
+                        if self._is_nemotron:
                             generation_stage = "Retrieving and generating answer with Nemotron"
                         await update_case(case_key, "running", None, None, generation_stage)
                         state_result = await _await_with_cancel(
@@ -267,7 +270,7 @@ class RAGEvaluator:
                         resp_mode = getattr(guard_report, "response_mode", None)
 
                         faithfulness_stage = "Evaluating faithfulness"
-                        if self.generation_llm:
+                        if self._is_nemotron:
                             faithfulness_stage = "Evaluating faithfulness with Nemotron"
                         await update_case(case_key, "running", None, None, faithfulness_stage)
                         faith_kwargs: Dict[str, Any] = {
@@ -315,7 +318,16 @@ class RAGEvaluator:
                             num_fn = getattr(self.metrics, "evaluate_numerical_accuracy", None)
                             outcome_fn = getattr(self.metrics, "classify_response_outcome", None)
                             cit = cit_fn(answer=generated_answer, retrieved_chunks=sources, response_mode=resp_mode_local) if cit_fn else None
-                            abstain = abs_fn(answer=generated_answer, response_mode=resp_mode_local, expect_abstention=getattr(sample, "expect_abstention", False)) if abs_fn else None
+                            abstain = (
+                                abs_fn(
+                                    answer=generated_answer,
+                                    response_mode=resp_mode_local,
+                                    expect_abstention=getattr(sample, "expect_abstention", False),
+                                    knowledge_mode=effective_eval_km or "strict_document",
+                                )
+                                if abs_fn
+                                else None
+                            )
                             num = num_fn(answer=generated_answer, ground_truth=sample.ground_truth, contexts=contexts) if num_fn else None
                             outcome = (
                                 outcome_fn(
@@ -502,7 +514,7 @@ class RAGEvaluator:
                         elapsed = int(time.monotonic() - started)
                         stage = case_stages.get(case_key, "Waiting for worker").split(" · active ")[0]
                         provider_wait = (
-                            get_groq_cooldown_remaining()
+                            get_groq_cooldown_remaining(workload="evaluation")
                             if self.evaluation_provider_name == "Groq"
                             else 0
                         )

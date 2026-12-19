@@ -56,6 +56,7 @@ class User(Base):
     avatar_url: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     is_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    token_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     verification_token: Mapped[Optional[str]] = mapped_column(
         String(255), nullable=True
     )
@@ -98,6 +99,9 @@ class UserSession(Base):
         DateTime(timezone=True), nullable=False
     )
     revoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    family_id: Mapped[str] = mapped_column(
+        String(64), default=_uuid, index=True, nullable=False
+    )
     user_agent: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
@@ -116,6 +120,9 @@ class UserPreference(Base):
         ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
     )
     theme: Mapped[str] = mapped_column(String(16), default="light", nullable=False)
+    accent_color: Mapped[str] = mapped_column(
+        String(16), default="#F1F1F1", nullable=False
+    )
     default_retrieval_strategy: Mapped[str] = mapped_column(
         String(32), default="hybrid_rerank", nullable=False
     )
@@ -318,7 +325,9 @@ class DocumentChunkRecord(Base):
     owner_id: Mapped[str] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
-    workspace_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True, nullable=False
+    )
     chunk_index: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     page_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     text: Mapped[str] = mapped_column(Text, nullable=False)
@@ -395,7 +404,9 @@ class Conversation(Base):
     owner_id: Mapped[str] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
-    workspace_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True, nullable=False
+    )
     title: Mapped[str] = mapped_column(
         String(255), default="New Research Session", nullable=False
     )
@@ -512,8 +523,12 @@ class ResponseFeedbackRecord(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
     response_id: Mapped[str] = mapped_column(String(64), nullable=False)
     message_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
-    conversation_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
-    user_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    conversation_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("conversations.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    user_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True
+    )
     workspace_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     guest_session_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     submitter_key: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -778,7 +793,7 @@ class AuditLogRecord(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
     user_id: Mapped[Optional[str]] = mapped_column(
-        String(64), index=True, nullable=True
+        ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True
     )
     action: Mapped[str] = mapped_column(String(64), nullable=False)
     resource_type: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -789,5 +804,18 @@ class AuditLogRecord(Base):
     ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+class RateLimitRecord(Base):
+    """Persistent sliding-window rate limit counter shared across worker processes."""
+
+    __tablename__ = "rate_limit_entries"
+
+    bucket_key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    window_start: Mapped[float] = mapped_column(Float, nullable=False)
+    count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
     )
 

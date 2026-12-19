@@ -84,7 +84,7 @@ def _email_content(feedback: ResponseFeedbackRecord) -> tuple[str, str]:
 
 
 async def deliver_feedback_notification(feedback_id: str) -> None:
-    """Deliver a saved negative feedback notification with bounded transient retries."""
+    """Deliver a saved negative feedback notification with bounded retries without holding a DB connection across HTTP I/O."""
     settings = get_settings()
     with SessionLocal() as db:
         feedback = db.query(ResponseFeedbackRecord).filter_by(id=feedback_id).first()
@@ -108,50 +108,66 @@ async def deliver_feedback_notification(feedback_id: str) -> None:
             )
             return
         html, plain = _email_content(feedback)
-        payload = {
-            "from": settings.EMAIL_FROM,
-            "to": [settings.OWNER_NOTIFICATION_EMAIL],
-            "subject": "[Ragvion] New Negative Response Feedback",
-            "html": html,
-            "text": plain,
-        }
-        for attempt in range(1, MAX_ATTEMPTS + 1):
-            feedback.notification_attempts = attempt
+        idempotency_key = f"ragvion-feedback/{feedback.id}"
+
+    payload = {
+        "from": settings.EMAIL_FROM,
+        "to": [settings.OWNER_NOTIFICATION_EMAIL],
+        "subject": "[Ragvion] New Negative Response Feedback",
+        "html": html,
+        "text": plain,
+    }
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        with SessionLocal() as db:
+            row = db.query(ResponseFeedbackRecord).filter_by(id=feedback_id).first()
+            if not row or row.notification_status == "sent":
+                return
+            row.notification_attempts = attempt
             db.commit()
-            retry = False
-            try:
-                async with httpx.AsyncClient(timeout=12.0) as client:
-                    response = await client.post(
-                        RESEND_URL,
-                        json=payload,
-                        headers={
-                            "Authorization": f"Bearer {settings.RESEND_API_KEY}",
-                            "Idempotency-Key": f"ragvion-feedback/{feedback.id}",
-                        },
-                    )
-                if response.is_success:
-                    feedback.notification_status = "sent"
-                    feedback.notification_error = None
-                    db.commit()
-                    return
-                retry = response.status_code == 429 or response.status_code >= 500
-                error = (
-                    f"Resend rejected request (HTTP {response.status_code}); "
-                    "verify the API key and that EMAIL_FROM is a verified sender."
+
+        retry = False
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                response = await client.post(
+                    RESEND_URL,
+                    json=payload,
+                    headers={
+                        "Authorization": f"Bearer {settings.RESEND_API_KEY}",
+                        "Idempotency-Key": idempotency_key,
+                    },
                 )
-            except (httpx.TimeoutException, httpx.NetworkError):
-                retry = True
-                error = "Resend request failed due to a transient network error."
-            except Exception:  # noqa: BLE001 - keep email failures isolated from persisted feedback.
-                retry = False
-                error = "Email service failed unexpectedly."
-            if retry and attempt < MAX_ATTEMPTS:
-                await asyncio.sleep(2 ** (attempt - 1))
-                continue
-            feedback.notification_status = "failed"
-            feedback.notification_error = error
-            db.commit()
-            logger.error(
-                "Feedback email delivery failed (attempts=%s): %s", attempt, error
+            if response.is_success:
+                with SessionLocal() as db:
+                    row = db.query(ResponseFeedbackRecord).filter_by(id=feedback_id).first()
+                    if row:
+                        row.notification_status = "sent"
+                        row.notification_error = None
+                        db.commit()
+                return
+            retry = response.status_code == 429 or response.status_code >= 500
+            error = (
+                f"Resend rejected request (HTTP {response.status_code}); "
+                "verify the API key and that EMAIL_FROM is a verified sender."
             )
-            return
+        except (httpx.TimeoutException, httpx.NetworkError):
+            retry = True
+            error = "Resend request failed due to a transient network error."
+        except Exception:  # noqa: BLE001 - keep email failures isolated from persisted feedback.
+            retry = False
+            error = "Email service failed unexpectedly."
+
+        if retry and attempt < MAX_ATTEMPTS:
+            await asyncio.sleep(2 ** (attempt - 1))
+            continue
+
+        with SessionLocal() as db:
+            row = db.query(ResponseFeedbackRecord).filter_by(id=feedback_id).first()
+            if row:
+                row.notification_status = "failed"
+                row.notification_error = error
+                db.commit()
+        logger.error(
+            "Feedback email delivery failed (attempts=%s): %s", attempt, error
+        )
+        return

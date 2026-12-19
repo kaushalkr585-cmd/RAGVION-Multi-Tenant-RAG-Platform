@@ -16,7 +16,11 @@
     "test:upload": "node --test scripts/upload-progress.test.mjs",
     "test:mode-traces": "node --test scripts/mode-traces.test.mjs",
     "test:greetings": "node --test scripts/greetings.test.mjs",
-    "test:lifecycle": "node --test scripts/lifecycle.test.mjs"
+    "test:lifecycle": "node --test scripts/lifecycle.test.mjs",
+    "test:knowledge-mode": "node --test scripts/knowledgeMode.test.mjs",
+    "test:markdown": "node --test scripts/markdown-renderer.test.mjs",
+    "test": "node --test scripts/*.test.mjs",
+    "typecheck": "node node_modules/typescript/bin/tsc --noEmit"
   },
   "dependencies": {
     "katex": "^0.19.1",

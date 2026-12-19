@@ -1,4 +1,8 @@
 services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in the production environment file}
+
   db-migrate:
     image: ${RAGVION_BACKEND_IMAGE:?set RAGVION_BACKEND_IMAGE to a tested GHCR image reference}
     build: !reset null

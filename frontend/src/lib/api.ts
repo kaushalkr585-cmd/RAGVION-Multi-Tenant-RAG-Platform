@@ -1,5 +1,6 @@
 import { reconcileEvaluationSnapshot } from "./evaluationSync";
 import { normalizeKnowledgeMode } from "./knowledgeMode";
+import { type IngestionProgressEvent, parseSseProgressChunk } from "./uploadProgress";
 import {
   AuthUser,
   BenchmarkRunResponse,
@@ -30,6 +31,33 @@ import {
 
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1";
 
+export function sanitizeRedirectPath(
+  target: string | null | undefined,
+  fallback = "/"
+): string {
+  if (typeof target !== "string") return fallback;
+  const raw = target.trim();
+  if (!raw) return fallback;
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return fallback;
+  }
+  for (const candidate of [raw, decoded]) {
+    if (/[\x00-\x1f\x7f]/.test(candidate)) return fallback;
+    if (candidate.includes("\\")) return fallback;
+    if (!candidate.startsWith("/") || candidate.startsWith("//")) return fallback;
+  }
+  try {
+    const parsed = new URL(raw, "https://ragvion.local");
+    if (parsed.origin !== "https://ragvion.local") return fallback;
+  } catch {
+    return fallback;
+  }
+  return raw;
+}
+
 export class ApiError extends Error {
   constructor(message: string, public readonly status: number) {
     super(message);
@@ -39,20 +67,43 @@ export class ApiError extends Error {
 
 let refreshTokensRequest: Promise<boolean> | null = null;
 
-const ACCESS_KEY = "ragvion_access_token";
-const REFRESH_KEY = "ragvion_refresh_token";
+const LEGACY_ACCESS_KEY = "ragvion_access_token";
+const LEGACY_REFRESH_KEY = "ragvion_refresh_token";
 const SESSION_HINT_KEY = "ragvion_auth_session_hint";
+const AUTH_CSRF_COOKIE = "ragvion_csrf_token";
+
+function scrubLegacyWebStorageTokens(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(LEGACY_ACCESS_KEY);
+    window.localStorage.removeItem(LEGACY_REFRESH_KEY);
+  } catch {
+    // Storage may be restricted in private browsing.
+  }
+}
+
+export function getCookieValue(name: string): string | null {
+  if (typeof document === "undefined") return null;
+  const cookies = document.cookie ? document.cookie.split(";") : [];
+  const prefix = `${name}=`;
+  for (const rawCookie of cookies) {
+    const trimmed = rawCookie.trim();
+    if (trimmed.startsWith(prefix)) {
+      return decodeURIComponent(trimmed.slice(prefix.length));
+    }
+  }
+  return null;
+}
 
 export function getStoredTokens(): { accessToken: string | null; refreshToken: string | null } {
-  if (typeof window === "undefined") return { accessToken: null, refreshToken: null };
-  return {
-    accessToken: window.sessionStorage.getItem(ACCESS_KEY),
-    refreshToken: window.localStorage.getItem(REFRESH_KEY),
-  };
+  scrubLegacyWebStorageTokens();
+  // Tokens reside strictly in HttpOnly SameSite cookies, never readable Web Storage.
+  return { accessToken: null, refreshToken: null };
 }
 
 export function setAuthSessionHint(signedIn: boolean): void {
   if (typeof window === "undefined") return;
+  scrubLegacyWebStorageTokens();
   try {
     if (signedIn) {
       window.localStorage.setItem(SESSION_HINT_KEY, "1");
@@ -66,9 +117,9 @@ export function setAuthSessionHint(signedIn: boolean): void {
 
 export function hasClientSessionHint(): boolean {
   if (typeof window === "undefined") return false;
+  scrubLegacyWebStorageTokens();
   try {
-    if (window.sessionStorage.getItem(ACCESS_KEY)) return true;
-    if (window.localStorage.getItem(REFRESH_KEY)) return true;
+    if (getCookieValue(AUTH_CSRF_COOKIE)) return true;
     if (window.localStorage.getItem(SESSION_HINT_KEY) === "1") return true;
   } catch {
     return false;
@@ -78,21 +129,17 @@ export function hasClientSessionHint(): boolean {
 
 export function setStoredTokens(accessToken?: string | null, refreshToken?: string | null): void {
   if (typeof window === "undefined") return;
-  if (accessToken) window.sessionStorage.setItem(ACCESS_KEY, accessToken);
-  else if (accessToken === null) window.sessionStorage.removeItem(ACCESS_KEY);
-
-  if (refreshToken) window.localStorage.setItem(REFRESH_KEY, refreshToken);
-  else if (refreshToken === null) window.localStorage.removeItem(REFRESH_KEY);
-
-  if (accessToken || refreshToken) {
+  scrubLegacyWebStorageTokens();
+  if (accessToken || refreshToken || getCookieValue(AUTH_CSRF_COOKIE)) {
     setAuthSessionHint(true);
+  } else if (accessToken === null && refreshToken === null) {
+    setAuthSessionHint(false);
   }
 }
 
 export function clearStoredTokens(): void {
   if (typeof window === "undefined") return;
-  window.sessionStorage.removeItem(ACCESS_KEY);
-  window.localStorage.removeItem(REFRESH_KEY);
+  scrubLegacyWebStorageTokens();
   setAuthSessionHint(false);
 }
 
@@ -109,7 +156,7 @@ function normalizeConnectionError(err: unknown): Error {
     /failed to fetch|networkerror|err_connection_refused|load failed/i.test(msg)
   ) {
     return new Error(
-      `Cannot connect to Ragvion backend at ${API_BASE}. Make sure the FastAPI server is running on port 8001.`
+      `Cannot connect to Ragvion backend at ${API_BASE}. Make sure the FastAPI server is running and reachable.`
     );
   }
   return err instanceof Error ? err : new Error(msg || "Unexpected network error");
@@ -156,27 +203,30 @@ function linkAbortSignals(
 async function refreshAccessSession(): Promise<boolean> {
   if (!refreshTokensRequest) {
     refreshTokensRequest = (async () => {
-      const { refreshToken } = getStoredTokens();
-      const requestRefresh = (token: string | null) =>
-        fetch(`${API_BASE}/auth/refresh`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          credentials: "include",
-          body: JSON.stringify(token ? { refresh_token: token } : {}),
-        });
+      const csrfToken = getCookieValue(AUTH_CSRF_COOKIE);
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (csrfToken) headers["X-CSRF-Token"] = csrfToken;
       let refreshRes: Response;
+      const refreshController = new AbortController();
+      const refreshTimer = setTimeout(() => refreshController.abort(), 15000);
       try {
-        refreshRes = await requestRefresh(refreshToken);
-        const latestRefreshToken = getStoredTokens().refreshToken;
-        if (refreshRes.status === 401 && latestRefreshToken && latestRefreshToken !== refreshToken) {
-          refreshRes = await requestRefresh(latestRefreshToken);
-        }
+        refreshRes = await fetch(`${API_BASE}/auth/refresh`, {
+          method: "POST",
+          headers,
+          credentials: "include",
+          body: JSON.stringify({}),
+          signal: refreshController.signal,
+        });
       } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") {
+          throw new ApiError("Session refresh timed out. Please try again.", 504);
+        }
         throw normalizeConnectionError(error);
+      } finally {
+        clearTimeout(refreshTimer);
       }
       if (refreshRes.ok) {
-        const data = await refreshRes.json();
-        setStoredTokens(data.access_token, data.refresh_token);
+        setAuthSessionHint(true);
         return true;
       }
       if (refreshRes.status === 400 || refreshRes.status === 401) clearStoredTokens();
@@ -195,10 +245,13 @@ async function apiFetch(
   retry = true,
   timeoutMs = 30000
 ): Promise<Response> {
-  const { accessToken } = getStoredTokens();
   const headers = new Headers(init.headers || {});
-  if (accessToken && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${accessToken}`);
+  const method = (init.method || "GET").toUpperCase();
+  if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+    const csrfToken = getCookieValue(AUTH_CSRF_COOKIE);
+    if (csrfToken && !headers.has("X-CSRF-Token")) {
+      headers.set("X-CSRF-Token", csrfToken);
+    }
   }
 
   const { signal, cleanup, didTimeout } = linkAbortSignals(
@@ -254,7 +307,6 @@ export interface AuthTokenResponse {
   access_token: string;
   refresh_token: string;
   user: AuthUser;
-  verification_token_preview?: string | null;
   redirect_to?: string | null;
 }
 
@@ -285,11 +337,10 @@ export async function authLogin(params: { email: string; password: string }): Pr
 }
 
 export async function authLogout(): Promise<void> {
-  const { refreshToken } = getStoredTokens();
   await apiFetch("/auth/logout", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ refresh_token: refreshToken }),
+    body: JSON.stringify({}),
   }).catch(() => {});
   clearStoredTokens();
 }
@@ -315,15 +366,6 @@ export async function authResetPassword(token: string, newPassword: string): Pro
     body: JSON.stringify({ token, new_password: newPassword }),
   });
   return parseJsonOrThrow(res, "Password reset failed");
-}
-
-export async function authVerifyEmail(token: string): Promise<AuthUser> {
-  const res = await apiFetch("/auth/verify-email", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ token }),
-  });
-  return parseJsonOrThrow(res, "Email verification failed");
 }
 
 export async function authChangePassword(currentPassword: string, newPassword: string): Promise<void> {
@@ -475,16 +517,23 @@ export interface DocumentUploadResponsePayload {
 export interface DocumentUploadOptions {
   onProgress?: (progress: UploadProgressEvent) => void;
   idempotencyKey?: string;
+  clientDocumentId?: string;
   signal?: AbortSignal;
   stallTimeoutMs?: number;
   responseTimeoutMs?: number;
+  responseTimeoutMessage?: string;
 }
 
 async function xhrMultipartUpload<T>(
   path: string,
   buildFormData: () => FormData,
   fallbackErrorMsg: string,
-  options: DocumentUploadOptions & { includeAuth?: boolean; retryOn401?: boolean } = {}
+  options: DocumentUploadOptions & {
+    includeAuth?: boolean;
+    retryOn401?: boolean;
+    withCredentials?: boolean;
+    extraHeaders?: Record<string, string>;
+  } = {}
 ): Promise<T> {
   const {
     onProgress,
@@ -492,8 +541,11 @@ async function xhrMultipartUpload<T>(
     signal,
     stallTimeoutMs = 60000,
     responseTimeoutMs = 120000,
+    responseTimeoutMessage = "Server took too long to queue uploaded document.",
     includeAuth = true,
     retryOn401 = true,
+    withCredentials = includeAuth,
+    extraHeaders,
   } = options;
 
   const executeAttempt = (allowRetry: boolean): Promise<T> =>
@@ -553,13 +605,18 @@ async function xhrMultipartUpload<T>(
       }
 
       xhr.open("POST", `${API_BASE}${path}`, true);
-      xhr.withCredentials = includeAuth;
+      xhr.withCredentials = withCredentials;
       xhr.timeout = 0; // Do not cap active large-file transfers by total elapsed wall-clock time
 
       if (includeAuth) {
-        const { accessToken } = getStoredTokens();
-        if (accessToken) {
-          xhr.setRequestHeader("Authorization", `Bearer ${accessToken}`);
+        const csrfToken = getCookieValue(AUTH_CSRF_COOKIE);
+        if (csrfToken) {
+          xhr.setRequestHeader("X-CSRF-Token", csrfToken);
+        }
+      }
+      if (extraHeaders) {
+        for (const [k, v] of Object.entries(extraHeaders)) {
+          if (v) xhr.setRequestHeader(k, v);
         }
       }
       if (idempotencyKey) {
@@ -582,8 +639,8 @@ async function xhrMultipartUpload<T>(
 
       xhr.upload.onload = () => {
         if (settled) return;
-        // Bytes finished transferring; wait generously for server to stream-validate & enqueue job
-        resetTimer(responseTimeoutMs, "Server took too long to queue uploaded document.");
+        // Bytes finished transferring; wait generously for server to validate/index or enqueue job
+        resetTimer(responseTimeoutMs, responseTimeoutMessage);
       };
 
       xhr.onerror = () => {
@@ -919,6 +976,7 @@ async function consumeSSEStream(
   let dataLines: string[] = [];
   let receivedDone = false;
   let receivedAnyContent = false;
+  let receivedStreamError = false;
 
   const flushEvent = () => {
     if (dataLines.length === 0) {
@@ -940,6 +998,7 @@ async function consumeSSEStream(
     }
 
     // IMPORTANT: Dispatch handlers OUTSIDE JSON.parse try/catch so thrown stream errors are never swallowed
+    let receivedError = false;
     if (eventType === "status") {
       handlers.onStatus?.(parsed);
     } else if (eventType === "token" && parsed.delta) {
@@ -953,8 +1012,12 @@ async function consumeSSEStream(
       receivedDone = true;
       handlers.onDone();
     } else if (eventType === "error") {
+      receivedError = true;
       const stagePrefix = parsed.stage ? `[${parsed.stage}] ` : "";
       handlers.onError(`${stagePrefix}${parsed.error || "RAG pipeline execution error"}`);
+    }
+    if (receivedError) {
+      receivedStreamError = true;
     }
   };
 
@@ -1018,7 +1081,7 @@ async function consumeSSEStream(
     }
     flushEvent();
 
-    if (!receivedDone && !receivedAnyContent) {
+    if (!receivedDone && !receivedAnyContent && !receivedStreamError) {
       throw new Error(
         "The backend closed the stream before producing an answer. Check backend logs or retry."
       );
@@ -1299,11 +1362,16 @@ export async function submitGuestResponseFeedback(params: {
   reason?: string;
   comment?: string;
 }): Promise<void> {
+  const session = await ensureGuestSession();
   const res = await fetch(`${API_BASE}/guest/feedback`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      ...(session.csrfToken ? { "X-Guest-CSRF": session.csrfToken } : {}),
+    },
     body: JSON.stringify({
-      guest_session_id: params.guestSessionId,
+      guest_session_id: session.guestSessionId,
       response_id: params.responseId,
       original_question: params.question,
       response_content: params.answer,
@@ -1469,7 +1537,8 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
 async function streamEvaluationRunSSE(
   runId: string,
   onProgress?: (run: BenchmarkRunResponse) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  workspaceId?: string
 ): Promise<BenchmarkRunResponse | null> {
   const res = await apiFetch(
     `/evaluation/runs/${encodeURIComponent(runId)}/stream`,
@@ -1486,6 +1555,7 @@ async function streamEvaluationRunSSE(
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
+  const EVAL_SSE_IDLE_TIMEOUT_MS = 45000;
   let buffer = "";
   let currentEvent = "message";
   let dataLines: string[] = [];
@@ -1502,52 +1572,61 @@ async function streamEvaluationRunSSE(
     currentEvent = "message";
     if (!raw) return;
 
+    let payload: Partial<BenchmarkRunResponse>;
     try {
-      const payload = JSON.parse(raw) as Partial<BenchmarkRunResponse>;
-      const merged: BenchmarkRunResponse = {
-        benchmark_id: payload.benchmark_id || runId,
-        timestamp: payload.started_at || payload.last_updated || new Date().toISOString(),
-        total_test_samples: payload.total_test_samples ?? 0,
-        strategy_summaries: payload.strategy_summaries || [],
-        recommended_strategy: payload.recommended_strategy || "",
-        summary_markdown_table: payload.summary_markdown_table || "",
-        status: payload.status,
-        is_partial: payload.is_partial,
-        started_at: payload.started_at,
-        paused_at: payload.paused_at,
-        resumed_at: payload.resumed_at,
-        active_started_at: payload.active_started_at,
-        accumulated_active_ms: payload.accumulated_active_ms,
-        accumulated_paused_ms: payload.accumulated_paused_ms,
-        active_execution_seconds: payload.active_execution_seconds,
-        paused_duration_seconds: payload.paused_duration_seconds,
-        wall_clock_seconds: payload.wall_clock_seconds,
-        active_execution_time: payload.active_execution_time,
-        paused_duration_time: payload.paused_duration_time,
-        wall_clock_time: payload.wall_clock_time,
-        cancel_requested_at: payload.cancel_requested_at,
-        cancelled_at: payload.cancelled_at,
-        completed_at: payload.completed_at,
-        last_updated: payload.last_updated,
-        lifecycle_epoch: payload.lifecycle_epoch,
-        last_transition_source: payload.last_transition_source,
-        last_transition_reason: payload.last_transition_reason,
-        failed_cases: payload.failed_cases || [],
-        progress: payload.progress || {},
-        error_details: payload.error_details,
-      };
-      onProgress?.(merged);
-      if (
-        evtType === "complete" ||
-        evtType === "cancelled" ||
-        evtType === "paused" ||
-        evtType === "failed" ||
-        (merged.status && WATCH_STOP_EVAL_STATUSES.has(merged.status))
-      ) {
-        terminalReached = true;
-      }
+      payload = JSON.parse(raw) as Partial<BenchmarkRunResponse>;
     } catch {
-      // Ignore malformed SSE tick
+      // Ignore malformed SSE JSON tick
+      return;
+    }
+    if (evtType === "error") {
+      throw new Error(
+        (payload as { error?: string; detail?: string }).error ||
+          (payload as { error?: string; detail?: string }).detail ||
+          "Evaluation stream reported an error."
+      );
+    }
+    const merged: BenchmarkRunResponse = {
+      benchmark_id: payload.benchmark_id || runId,
+      timestamp: payload.started_at || payload.last_updated || new Date().toISOString(),
+      total_test_samples: payload.total_test_samples ?? 0,
+      strategy_summaries: payload.strategy_summaries || [],
+      recommended_strategy: payload.recommended_strategy || "",
+      summary_markdown_table: payload.summary_markdown_table || "",
+      status: payload.status,
+      is_partial: payload.is_partial,
+      started_at: payload.started_at,
+      paused_at: payload.paused_at,
+      resumed_at: payload.resumed_at,
+      active_started_at: payload.active_started_at,
+      accumulated_active_ms: payload.accumulated_active_ms,
+      accumulated_paused_ms: payload.accumulated_paused_ms,
+      active_execution_seconds: payload.active_execution_seconds,
+      paused_duration_seconds: payload.paused_duration_seconds,
+      wall_clock_seconds: payload.wall_clock_seconds,
+      active_execution_time: payload.active_execution_time,
+      paused_duration_time: payload.paused_duration_time,
+      wall_clock_time: payload.wall_clock_time,
+      cancel_requested_at: payload.cancel_requested_at,
+      cancelled_at: payload.cancelled_at,
+      completed_at: payload.completed_at,
+      last_updated: payload.last_updated,
+      lifecycle_epoch: payload.lifecycle_epoch,
+      last_transition_source: payload.last_transition_source,
+      last_transition_reason: payload.last_transition_reason,
+      failed_cases: payload.failed_cases || [],
+      progress: payload.progress || {},
+      error_details: payload.error_details,
+    };
+    onProgress?.(merged);
+    if (
+      evtType === "complete" ||
+      evtType === "cancelled" ||
+      evtType === "paused" ||
+      evtType === "failed" ||
+      (merged.status && WATCH_STOP_EVAL_STATUSES.has(merged.status))
+    ) {
+      terminalReached = true;
     }
   };
 
@@ -1556,7 +1635,22 @@ async function streamEvaluationRunSSE(
       if (signal?.aborted) {
         throw new DOMException("The operation was aborted.", "AbortError");
       }
-      const { done, value } = await reader.read();
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      const idleTimeoutPromise = new Promise<never>((_, reject) => {
+        idleTimer = setTimeout(() => {
+          reader.cancel().catch(() => {});
+          reject(new Error("Evaluation SSE stream idle timeout exceeded."));
+        }, EVAL_SSE_IDLE_TIMEOUT_MS);
+      });
+      let readResult: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readResult = await Promise.race([reader.read(), idleTimeoutPromise]);
+      } finally {
+        if (idleTimer !== null) {
+          clearTimeout(idleTimer);
+        }
+      }
+      const { done, value } = readResult;
       if (done) {
         buffer += decoder.decode();
         break;
@@ -1569,7 +1663,7 @@ async function streamEvaluationRunSSE(
         if (!line) {
           flushEvent();
           if (terminalReached) {
-            return await fetchEvaluationRun(runId, { signal });
+            return await fetchEvaluationRun(runId, { signal, workspaceId });
           }
           continue;
         }
@@ -1590,7 +1684,7 @@ async function streamEvaluationRunSSE(
     }
     flushEvent();
     if (terminalReached) {
-      return await fetchEvaluationRun(runId, { signal });
+      return await fetchEvaluationRun(runId, { signal, workspaceId });
     }
     return null;
   } finally {
@@ -1621,7 +1715,12 @@ export async function watchEvaluationRun(
     if (pollCyclesSinceSse === 0 || pollCyclesSinceSse >= 4) {
       pollCyclesSinceSse = 0;
       try {
-        const sseResult = await streamEvaluationRunSSE(runId, emitReconciled, options?.signal);
+        const sseResult = await streamEvaluationRunSSE(
+          runId,
+          emitReconciled,
+          options?.signal,
+          options?.workspaceId
+        );
         if (sseResult) {
           return emitReconciled(sseResult);
         }
@@ -1711,6 +1810,11 @@ export async function fetchGuestEvalDataset(): Promise<EvaluationSample[]> {
   return parseJsonOrThrow(res, "Failed to load public evaluation dataset");
 }
 
+export async function fetchGuestBenchmarkPreview(): Promise<BenchmarkRunResponse> {
+  const res = await apiFetch("/guest/evaluation/benchmark/preview");
+  return parseJsonOrThrow(res, "Failed to load public evaluation benchmark preview");
+}
+
 export async function runGuestEvaluationBenchmark(sampleIds?: string[]): Promise<BenchmarkRunResponse> {
   const res = await apiFetch("/guest/evaluation/benchmark", {
     method: "POST",
@@ -1790,9 +1894,70 @@ export async function deleteUserAccount(): Promise<{ status: string; deleted_use
 
 // ---------- Ephemeral Guest Mode API (Zero Database/Storage Persistence) ----------
 
+let activeGuestSession: {
+  guestSessionId: string;
+  csrfToken: string;
+  expiresAt: number;
+} | null = null;
+let guestSessionPromise: Promise<{ guestSessionId: string; csrfToken: string }> | null = null;
+
+function readCookieValue(name: string): string | null {
+  if (typeof document === "undefined") return null;
+  const prefix = `${name}=`;
+  for (const part of document.cookie.split(";")) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      return decodeURIComponent(trimmed.slice(prefix.length));
+    }
+  }
+  return null;
+}
+
+export async function ensureGuestSession(forceNew = false): Promise<{
+  guestSessionId: string;
+  csrfToken: string;
+}> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!forceNew && activeGuestSession && activeGuestSession.expiresAt > nowSec + 30) {
+    return {
+      guestSessionId: activeGuestSession.guestSessionId,
+      csrfToken: readCookieValue("ragvion_guest_csrf") || activeGuestSession.csrfToken,
+    };
+  }
+  if (!guestSessionPromise || forceNew) {
+    guestSessionPromise = (async () => {
+      const res = await fetch(`${API_BASE}/guest/session${forceNew ? "?new=true" : ""}`, {
+        method: "POST",
+        credentials: "include",
+      });
+      const data = await parseJsonOrThrow<{
+        guest_session_id: string;
+        csrf_token: string;
+        expires_at: number;
+      }>(res, "Failed to initialize guest session");
+      activeGuestSession = {
+        guestSessionId: data.guest_session_id,
+        csrfToken: readCookieValue("ragvion_guest_csrf") || data.csrf_token || "",
+        expiresAt: data.expires_at || nowSec + 1800,
+      };
+      return {
+        guestSessionId: activeGuestSession.guestSessionId,
+        csrfToken: activeGuestSession.csrfToken,
+      };
+    })().finally(() => {
+      guestSessionPromise = null;
+    });
+  }
+  return guestSessionPromise;
+}
+
+export function clearCachedGuestSession(): void {
+  activeGuestSession = null;
+}
+
 export async function guestUploadDocumentWithProgress(
   file: File,
-  guestSessionId: string,
+  _guestSessionId: string,
   strategy: ChunkingStrategy = "recursive",
   options: DocumentUploadOptions = {}
 ): Promise<{
@@ -1804,10 +1969,14 @@ export async function guestUploadDocumentWithProgress(
   ttl_minutes: number;
   status: string;
 }> {
+  const session = await ensureGuestSession();
   const params = new URLSearchParams({
-    guest_session_id: guestSessionId,
+    guest_session_id: session.guestSessionId,
     strategy,
   });
+  if (options.clientDocumentId) {
+    params.set("client_document_id", options.clientDocumentId);
+  }
   return xhrMultipartUpload(
     `/guest/documents/upload?${params.toString()}`,
     () => {
@@ -1819,8 +1988,12 @@ export async function guestUploadDocumentWithProgress(
     {
       ...options,
       includeAuth: false,
+      withCredentials: true,
+      extraHeaders: session.csrfToken ? { "X-Guest-CSRF": session.csrfToken } : undefined,
       retryOn401: false,
-      responseTimeoutMs: 180000,
+      responseTimeoutMs: 600000,
+      responseTimeoutMessage:
+        "Guest document indexing took longer than 10 minutes. Try a smaller file or sign in to use background queue processing.",
     }
   );
 }
@@ -1841,18 +2014,146 @@ export async function guestUploadDocument(
   return guestUploadDocumentWithProgress(file, guestSessionId, strategy);
 }
 
-export async function guestDeleteDocument(documentId: string, guestSessionId: string): Promise<void> {
+export async function guestDeleteDocument(documentId: string, _guestSessionId: string): Promise<void> {
+  const session = await ensureGuestSession();
   await fetch(
-    `${API_BASE}/guest/documents/${encodeURIComponent(documentId)}?guest_session_id=${encodeURIComponent(guestSessionId)}`,
-    { method: "DELETE" }
+    `${API_BASE}/guest/documents/${encodeURIComponent(documentId)}?guest_session_id=${encodeURIComponent(session.guestSessionId)}`,
+    {
+      method: "DELETE",
+      credentials: "include",
+      headers: session.csrfToken ? { "X-Guest-CSRF": session.csrfToken } : undefined,
+    }
   ).catch(() => {});
 }
 
-export async function guestClearSession(guestSessionId: string): Promise<void> {
+async function consumeProgressSseStream(
+  url: string,
+  options: {
+    signal?: AbortSignal;
+    idleTimeoutMs?: number;
+    onEvent: (event: IngestionProgressEvent) => void;
+    onError?: (err: Error) => void;
+  }
+): Promise<void> {
+  const idleTimeoutMs = options.idleTimeoutMs ?? 45000;
+  const localController = new AbortController();
+  const externalSignal = options.signal;
+  const abortFromExternal = () => localController.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) return;
+    externalSignal.addEventListener("abort", abortFromExternal, { once: true });
+  }
+
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  const resetIdle = () => {
+    if (idleTimer !== null) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => localController.abort(), idleTimeoutMs);
+  };
+
+  try {
+    resetIdle();
+    const res = await fetch(url, {
+      method: "GET",
+      credentials: "include",
+      headers: { Accept: "text/event-stream" },
+      signal: localController.signal,
+    });
+    if (!res.ok || !res.body) {
+      throw new ApiError(`Progress stream unavailable (HTTP ${res.status})`, res.status);
+    }
+
+    reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (!localController.signal.aborted) {
+      resetIdle();
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const { events, remainder } = parseSseProgressChunk(buffer);
+      buffer = remainder;
+      for (const evt of events) {
+        options.onEvent(evt);
+      }
+    }
+  } catch (err) {
+    if (!externalSignal?.aborted) {
+      options.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  } finally {
+    if (idleTimer !== null) clearTimeout(idleTimer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", abortFromExternal);
+    }
+    if (reader) {
+      await reader.cancel().catch(() => {});
+    }
+  }
+}
+
+export async function streamDocumentProgressSSE(options: {
+  workspaceId?: string;
+  documentId?: string;
+  signal?: AbortSignal;
+  idleTimeoutMs?: number;
+  onEvent: (event: IngestionProgressEvent) => void;
+  onError?: (err: Error) => void;
+}): Promise<void> {
+  const params = new URLSearchParams();
+  if (options.workspaceId) params.set("workspace_id", options.workspaceId);
+  if (options.documentId) params.set("document_id", options.documentId);
+  const qs = params.toString();
+  const url = `${API_BASE}/documents/progress/stream${qs ? `?${qs}` : ""}`;
+  return consumeProgressSseStream(url, options);
+}
+
+export async function streamGuestDocumentProgressSSE(options: {
+  documentId?: string;
+  signal?: AbortSignal;
+  idleTimeoutMs?: number;
+  onEvent: (event: IngestionProgressEvent) => void;
+  onError?: (err: Error) => void;
+}): Promise<void> {
+  const session = await ensureGuestSession();
+  const params = new URLSearchParams({
+    guest_session_id: session.guestSessionId,
+  });
+  if (options.documentId) params.set("document_id", options.documentId);
+  const url = `${API_BASE}/guest/documents/progress/stream?${params.toString()}`;
+  return consumeProgressSseStream(url, options);
+}
+
+export async function fetchGuestDocumentStatus(
+  documentId: string
+): Promise<IngestionProgressEvent | null> {
+  const session = await ensureGuestSession();
+  const params = new URLSearchParams({
+    guest_session_id: session.guestSessionId,
+  });
+  const res = await fetch(
+    `${API_BASE}/guest/documents/${encodeURIComponent(documentId)}/status?${params.toString()}`,
+    {
+      method: "GET",
+      credentials: "include",
+    }
+  );
+  if (!res.ok) return null;
+  return (await res.json()) as IngestionProgressEvent;
+}
+
+export async function guestClearSession(_guestSessionId: string): Promise<void> {
+  const session = await ensureGuestSession();
   await fetch(
-    `${API_BASE}/guest/session?guest_session_id=${encodeURIComponent(guestSessionId)}`,
-    { method: "DELETE" }
+    `${API_BASE}/guest/session?guest_session_id=${encodeURIComponent(session.guestSessionId)}`,
+    {
+      method: "DELETE",
+      credentials: "include",
+      headers: session.csrfToken ? { "X-Guest-CSRF": session.csrfToken } : undefined,
+    }
   ).catch(() => {});
+  clearCachedGuestSession();
 }
 
 export async function guestStreamChatCompletion(
@@ -1872,15 +2173,20 @@ export async function guestStreamChatCompletion(
   },
   handlers: StreamHandlers
 ): Promise<void> {
+  const session = await ensureGuestSession();
   const { signal, cleanup, didTimeout } = linkAbortSignals(params.signal, 45000);
   let res: Response;
   try {
     res = await fetch(`${API_BASE}/guest/chat/stream`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        ...(session.csrfToken ? { "X-Guest-CSRF": session.csrfToken } : {}),
+      },
       signal,
       body: JSON.stringify({
-        guest_session_id: params.guestSessionId,
+        guest_session_id: session.guestSessionId,
         message: params.message,
         selected_context: params.selectedContext || null,
         context_type: params.selectedContext ? "text_selection" : null,
@@ -1919,10 +2225,11 @@ export async function fetchDocumentPreview(
   opts?: { isGuest?: boolean; guestSessionId?: string; signal?: AbortSignal }
 ): Promise<DocumentPreviewResponse> {
   if (opts?.isGuest) {
-    const gid = encodeURIComponent(opts.guestSessionId || "");
+    const session = await ensureGuestSession();
+    const gid = encodeURIComponent(session.guestSessionId);
     const res = await fetch(
       `${API_BASE}/guest/documents/${encodeURIComponent(documentId)}/preview?guest_session_id=${gid}`,
-      { signal: opts.signal }
+      { signal: opts.signal, credentials: "include" }
     );
     return parseJsonOrThrow<DocumentPreviewResponse>(res, "Failed to load document preview.");
   }
@@ -1942,10 +2249,11 @@ export async function fetchDocumentBinary(
   const dlParam = opts?.download ? "download=true&raw=true" : "download=false&raw=true";
   let res: Response;
   if (opts?.isGuest) {
-    const gid = encodeURIComponent(opts.guestSessionId || "");
+    const session = await ensureGuestSession();
+    const gid = encodeURIComponent(session.guestSessionId);
     res = await fetch(
       `${API_BASE}/guest/documents/${encodeURIComponent(documentId)}/content?guest_session_id=${gid}&${dlParam}`,
-      { signal: opts.signal }
+      { signal: opts.signal, credentials: "include" }
     );
   } else {
     res = await apiFetch(
@@ -2027,14 +2335,18 @@ export async function fetchGuestDocumentSuggestions(
   },
   options?: { signal?: AbortSignal }
 ): Promise<DocumentSuggestionsResponse> {
+  const session = await ensureGuestSession();
   const res = await apiFetch(
     "/guest/documents/suggestions",
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(session.csrfToken ? { "X-Guest-CSRF": session.csrfToken } : {}),
+      },
       signal: options?.signal,
       body: JSON.stringify({
-        guest_session_id: params.guestSessionId,
+        guest_session_id: session.guestSessionId,
         document_ids: params.documentIds?.length ? params.documentIds : null,
         count: params.count ?? 4,
         force_refresh: Boolean(params.forceRefresh),

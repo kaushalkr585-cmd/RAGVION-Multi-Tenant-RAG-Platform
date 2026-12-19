@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from sqlalchemy import or_, select, update
 
-from app.api.deps import build_rag_evaluator
+from app.api.deps import build_rag_evaluator, get_bm25_index
 from app.api.v1.evaluation import (
     _ensure_utc,
     _execute_evaluation_run,
@@ -236,6 +236,22 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
 
                 prev_run_status = row.status
                 new_epoch = old_epoch + 1
+                max_recovery_attempts = max(1, int(os.getenv("EVALUATION_MAX_RECOVERY_ATTEMPTS", "3")))
+                recovery_attempts = int(state.get("recovery_attempts", 0) or 0) + 1
+                state["recovery_attempts"] = recovery_attempts
+                exhausted_retries = recovery_attempts >= max_recovery_attempts
+                target_status = "failed" if exhausted_retries else "queued"
+                transition_source = "WORKER_LOST_MAX_RETRIES" if exhausted_retries else "WORKER_LOST"
+                transition_reason = (
+                    f"Worker lease expired {recovery_attempts} times; run marked failed to prevent infinite retry loop."
+                    if exhausted_retries
+                    else "Worker lease expired without heartbeat; remaining cases were requeued cleanly."
+                )
+                error_detail = (
+                    f"Evaluation stopped after {recovery_attempts} worker crashes/timeouts."
+                    if exhausted_retries
+                    else "Worker lease expired. Completed cases are preserved; remaining cases were requeued."
+                )
                 worker_match = (
                     EvaluationRunRecord.worker_id == old_worker_id
                     if old_worker_id is not None
@@ -257,15 +273,16 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
                     )
                     .values(
                         metrics_json=state,
-                        status="queued",
+                        status=target_status,
                         worker_id=None,
                         heartbeat_at=None,
                         active_started_at=None,
+                        completed_at=now if exhausted_retries else None,
                         lifecycle_epoch=new_epoch,
                         accumulated_active_ms=float(row.accumulated_active_ms or 0.0),
-                        last_transition_source="WORKER_LOST",
-                        last_transition_reason="Worker lease expired without heartbeat; remaining cases were requeued cleanly.",
-                        error_details="Worker lease expired. Completed cases are preserved; remaining cases were requeued.",
+                        last_transition_source=transition_source,
+                        last_transition_reason=transition_reason,
+                        error_details=error_detail,
                     )
                     .execution_options(synchronize_session=False)
                 )
@@ -276,7 +293,12 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
                             EvaluationCaseRecord.evaluation_run_id == row.id,
                             EvaluationCaseRecord.status == "running",
                         )
-                        .values(status="pending", completed_at=None, worker_id=None, updated_at=now)
+                        .values(
+                            status="failed" if exhausted_retries else "pending",
+                            completed_at=now if exhausted_retries else None,
+                            worker_id=None,
+                            updated_at=now,
+                        )
                         .execution_options(synchronize_session=False)
                     )
                     db.expire(row)
@@ -286,9 +308,9 @@ def recover_stale_runs(now: Optional[datetime] = None) -> int:
                             db,
                             row,
                             previous_status=prev_run_status,
-                            new_status="queued",
-                            trigger_source="WORKER_LOST",
-                            trigger_reason="Worker lease expired without heartbeat; remaining cases were requeued without marking user pause.",
+                            new_status=target_status,
+                            trigger_source=transition_source,
+                            trigger_reason=transition_reason,
                             worker_id=old_worker_id,
                             now_dt=now,
                         )
@@ -377,18 +399,28 @@ def claim_next_run(worker_id: str) -> Optional[tuple[str, str, Optional[str]]]:
                 now_dt=now,
             )
             config = dict(row.configuration_json or {})
+            try:
+                bm25_idx = get_bm25_index()
+                sync_bm25_index_from_db(db, bm25_idx, owner_id=row.owner_id)
+            except Exception as sync_err:
+                logger.debug("Pre-run BM25 DB sync warning: %s", sync_err)
             db.commit()
             return row.id, row.owner_id, config.get("workspace_id")
 
 
 async def _worker_loop(worker_id: str, stop: asyncio.Event, evaluator) -> None:
     settings = get_settings()
+    base_poll = max(0.2, float(settings.EVALUATION_QUEUE_POLL_SECONDS))
+    max_poll = max(base_poll, float(getattr(settings, "EVALUATION_IDLE_POLL_MAX_SECONDS", 30.0)))
+    current_poll = base_poll
     while not stop.is_set():
         try:
             claimed = await asyncio.to_thread(claim_next_run, worker_id)
             if claimed is None:
-                await run_control.wait_worker_wakeup(stop, timeout=settings.EVALUATION_QUEUE_POLL_SECONDS)
+                await run_control.wait_worker_wakeup(stop, timeout=current_poll)
+                current_poll = min(max_poll, current_poll * 2.0)
                 continue
+            current_poll = base_poll
             run_id, owner_id, workspace_id = claimed
             logger.info("Evaluation run claimed", extra={"evaluation_run_id": run_id, "worker_id": worker_id})
             await _execute_evaluation_run(run_id, owner_id, workspace_id, evaluator, worker_id)
@@ -397,13 +429,13 @@ async def _worker_loop(worker_id: str, stop: asyncio.Event, evaluator) -> None:
         except Exception:
             logger.exception("Evaluation worker loop iteration failed", extra={"worker_id": worker_id})
             try:
-                await asyncio.wait_for(stop.wait(), timeout=1.0)
+                await asyncio.wait_for(stop.wait(), timeout=min(max_poll, 2.0))
             except asyncio.TimeoutError:
                 pass
 
 
 async def _lease_reaper(stop: asyncio.Event) -> None:
-    interval = max(10.0, get_settings().EVALUATION_WORKER_LEASE_SECONDS / 3)
+    interval = max(30.0, get_settings().EVALUATION_WORKER_LEASE_SECONDS / 3)
     while not stop.is_set():
         try:
             await asyncio.to_thread(recover_stale_runs)

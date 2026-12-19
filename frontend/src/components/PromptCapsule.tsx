@@ -172,7 +172,7 @@ export function PromptCapsule({
             <button
               type="button"
               onClick={onOpenVault}
-              className="mb-2.5 text-[11px] font-medium px-2.5 py-1 rounded-full bg-stone/90 dark:bg-white/[0.08] text-secondary hover:text-ink border border-[var(--border-subtle)] transition cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:border-ink/25 select-none"
+              className="mb-6 text-[11px] font-medium px-2.5 py-1 rounded-full bg-stone/90 dark:bg-white/[0.06] text-secondary hover:text-ink border border-[var(--border-subtle)] transition cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:border-ink/25 select-none"
               title="Manage all active documents"
             >
               <FileCheck2 className="w-3 h-3 text-muted shrink-0" />
@@ -335,7 +335,7 @@ export function PromptCapsule({
         )}
 
         {/* Bottom Toolbar: Attach, Google Drive, Tune, and Send/Stop */}
-        <div className="flex items-center justify-between pt-2 mt-1 border-t border-black/[0.04] dark:border-white/[0.05]">
+        <div className="flex items-center justify-between gap-2 pt-2.5 mt-2 border-t border-black/[0.06] dark:border-white/[0.06]">
           <div className="flex items-center gap-1 sm:gap-1.5">
             {/* File Attach Button */}
             <button
@@ -423,7 +423,11 @@ export function PromptCapsule({
                 disabled={!query.trim() || isLoading}
                 aria-label="Send message"
                 title="Send query"
-                className="ragvion-btn w-8 h-8 rounded-xl bg-obsidian text-alabaster disabled:opacity-30 disabled:cursor-not-allowed flex items-center justify-center cursor-pointer shadow-xs"
+                className={`ragvion-btn w-8 h-8 rounded-full flex items-center justify-center transition-[background-color,color,transform,box-shadow] duration-200 ${
+                  query.trim() && !isLoading
+                    ? "ragvion-accent-btn cursor-pointer shadow-xs"
+                    : "bg-black/[0.06] dark:bg-white/[0.07] text-muted/70 cursor-not-allowed"
+                }`}
               >
                 <ArrowUp className="w-4 h-4 stroke-[2.2]" />
               </button>

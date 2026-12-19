@@ -31,6 +31,12 @@ jobs:
       - run: ruff check --isolated --select E4,E7,E9,F --ignore F401,F841,E741 backend/app backend/tests
       - run: bandit -r backend/app -ll
       - run: pip-audit -r backend/requirements.txt --strict
+      - name: Verify blank-DB Alembic upgrade reaches head
+        working-directory: backend
+        run: |
+          DATABASE_URL="sqlite:////tmp/ragvion_ci_alembic.db" alembic upgrade head
+          DATABASE_URL="sqlite:////tmp/ragvion_ci_alembic.db" alembic current
+          rm -f /tmp/ragvion_ci_alembic.db /tmp/ragvion_ci_alembic.db-shm /tmp/ragvion_ci_alembic.db-wal
       - run: pytest -q backend/tests --cov=backend/app --cov-report=xml
 
   frontend:
@@ -48,6 +54,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
+      - run: npm run typecheck
+      - run: npm test
       - run: npm run lint
       - run: npm run build
 

@@ -35,8 +35,11 @@ MEDIA_TYPE_BY_EXT: Dict[str, str] = {
 }
 
 
-def resolve_safe_storage_path(storage_path: Optional[str]) -> Path:
-    """Resolve and validate that a stored document path exists strictly within STORAGE_ROOT."""
+def resolve_safe_storage_path(
+    storage_path: Optional[str],
+    tenant_root: Optional[Path] = None,
+) -> Path:
+    """Resolve and validate that a stored document path exists strictly within STORAGE_ROOT (and tenant_root when given)."""
     if not storage_path:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -57,6 +60,14 @@ def resolve_safe_storage_path(storage_path: Optional[str]) -> Path:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access to requested file path is denied.",
         )
+
+    if tenant_root is not None:
+        resolved_tenant = tenant_root.resolve()
+        if not resolved_tenant.is_relative_to(root) or not resolved.is_relative_to(resolved_tenant):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access to requested tenant file path is denied.",
+            )
 
     if not resolved.is_file():
         raise HTTPException(
@@ -277,8 +288,9 @@ def build_document_preview(
     storage_path: Path,
     file_size_bytes: Optional[int] = None,
     mime_type: Optional[str] = None,
+    include_base64: bool = False,
 ) -> Dict[str, Any]:
-    """Build structured preview metadata/content directly from the stored file."""
+    """Build structured preview metadata/content directly from the stored file without base64 PDF bloat."""
     ext = Path(filename).suffix.lower()
     resolved_size = file_size_bytes if file_size_bytes is not None else storage_path.stat().st_size
     resolved_mime = guess_media_type(filename, mime_type)
@@ -292,19 +304,26 @@ def build_document_preview(
     }
 
     if ext == ".pdf":
-        raw_pdf = storage_path.read_bytes()
         total_pages: Optional[int] = None
         try:
-            reader = PdfReader(io.BytesIO(raw_pdf))
+            reader = PdfReader(str(storage_path))
             total_pages = len(reader.pages)
         except Exception:
             total_pages = None
-        return {
+        out: Dict[str, Any] = {
             **base,
             "kind": "pdf",
             "total_pages": total_pages,
-            "pdf_base64": base64.b64encode(raw_pdf).decode("ascii"),
+            "stream_binary": True,
         }
+        if include_base64:
+            out["pdf_base64"] = base64.b64encode(storage_path.read_bytes()).decode("ascii")
+        return out
+
+    if ext in {".docx", ".xlsx"}:
+        from app.ingestion.parsers import validate_zip_archive_safety
+
+        validate_zip_archive_safety(filename=filename, file_path=storage_path)
 
     if ext == ".docx":
         return {**base, **_build_docx_preview(storage_path)}

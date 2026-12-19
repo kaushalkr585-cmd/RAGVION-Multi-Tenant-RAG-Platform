@@ -178,9 +178,25 @@ class RelevanceGate:
 
         method = chunk.retrieval_method
         if method == "cross_encoder":
-            # MS-MARCO raw logits span [-11.5, +10] and score meta-queries ("Summarize this document")
-            # or half-component comparison chunks negatively despite strong semantic affinity;
-            # evaluate preserved dense cosine similarity!
+            if chunk.rerank_score is not None:
+                if chunk.dense_score is not None:
+                    if overview_query:
+                        return (
+                            chunk.dense_score >= self.settings.MIN_DENSE_RELEVANCE_SCORE
+                            or chunk.score >= 0.35
+                        )
+                    dense_floor = (
+                        self.settings.MIN_DENSE_RELEVANCE_SCORE * 0.65
+                        if compound_query
+                        else self.settings.MIN_DENSE_RELEVANCE_SCORE
+                    )
+                    dual_signal = chunk.score >= 0.35 and chunk.dense_score >= 0.18
+                    return chunk.score >= 0.18 and (
+                        chunk.dense_score >= dense_floor or dual_signal
+                    )
+                return chunk.score >= 0.25
+
+            # Legacy raw MS-MARCO logit handling
             if chunk.dense_score is not None:
                 if overview_query:
                     return (
@@ -255,11 +271,17 @@ class RelevanceGate:
         elif method == "rrf":
             ret_rel = max(semantic_rel, min(1.0, top_score * 30.0))
         else:
-            import math
-            sigmoid = 1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, top_score / 2.5))))
-            ret_rel = max(semantic_rel, sigmoid)
-            if dense_val is None:
-                semantic_rel = sigmoid
+            if getattr(top, "rerank_score", None) is not None:
+                cal_score = max(0.0, min(1.0, top_score))
+                ret_rel = max(semantic_rel, cal_score)
+                if dense_val is None:
+                    semantic_rel = cal_score
+            else:
+                import math
+                sigmoid = 1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, top_score / 2.5))))
+                ret_rel = max(semantic_rel, sigmoid)
+                if dense_val is None:
+                    semantic_rel = sigmoid
         return round(ret_rel, 4), round(semantic_rel, 4)
 
     def assess_evidence(

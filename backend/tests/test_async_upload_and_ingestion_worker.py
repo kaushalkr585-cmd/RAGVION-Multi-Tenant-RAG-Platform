@@ -449,8 +449,11 @@ def test_cancel_and_multi_tenant_isolation(client: TestClient):
     )
     sync_doc_id = up_sync.json()["document_id"]
     assert process_next_queued_ingestion_job() == "completed"
+    me_res = client.get("/api/v1/auth/me")
+    assert me_res.status_code == 200
+    owner_id = me_res.json()["id"]
     bm25_idx = app.dependency_overrides[get_bm25_index]()
-    bm25_idx.delete_by_document(sync_doc_id)
+    bm25_idx.delete_by_document(sync_doc_id, user_id=owner_id)
     assert not bm25_idx.has_document(sync_doc_id)
 
     st_sync = client.get(f"/api/v1/documents/{sync_doc_id}/status")

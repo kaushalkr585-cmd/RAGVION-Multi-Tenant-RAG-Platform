@@ -22,6 +22,9 @@ const {
   applyUploadTransferProgress,
   derivePipelineView,
   mergeDocumentStatusUpdate,
+  applyIngestionProgressEvent,
+  parseSseProgressChunk,
+  computeWeightedBatchProgress,
   isDocumentTerminalStatus,
   isDocumentActivelyProcessing,
 } = mod;
@@ -235,4 +238,134 @@ test("VaultView and PromptCapsule snapshot FileList into File[] before clearing 
   assert.equal(mockLiveList.length, 0);
   assert.equal(captured.length, 1);
   assert.equal(captured[0].name, "Research_Paper.pdf");
+});
+
+test("applyIngestionProgressEvent prevents cross-doc overwrite and completed regression", () => {
+  const doc = {
+    id: "doc_sse",
+    workspaceId: "ws_1",
+    filename: "Guide.pdf",
+    fileType: "pdf",
+    fileSizeBytes: 2_000_000,
+    source: "local",
+    totalChunks: 10,
+    processedChunks: 0,
+    selected: false,
+    status: "queued",
+    currentStage: "document_received",
+    progressPct: 5,
+  };
+
+  // Mismatched document_id must be ignored
+  const ignored = applyIngestionProgressEvent(doc, {
+    document_id: "other_doc",
+    filename: "Other.pdf",
+    phase: "ingestion",
+    status: "processing",
+    stage: "embedding",
+    progress: 65,
+  });
+  assert.equal(ignored, doc);
+
+  // Indeterminate Google Drive event sets progressIndeterminate=true
+  const indet = applyIngestionProgressEvent(doc, {
+    document_id: "doc_sse",
+    filename: "Guide.pdf",
+    phase: "upload",
+    status: "downloading",
+    stage: "downloading",
+    progress: null,
+    message: "Downloading from Google Drive...",
+  });
+  assert.equal(indet.progressIndeterminate, true);
+  assert.equal(indet.statusMessage, "Downloading from Google Drive...");
+  assert.equal(derivePipelineView(indet).progressIndeterminate, true);
+
+  // Finalizing stays under 100% until completed
+  const fin = applyIngestionProgressEvent(indet, {
+    document_id: "doc_sse",
+    filename: "Guide.pdf",
+    phase: "ingestion",
+    status: "processing",
+    stage: "finalizing",
+    progress: 95,
+    total_chunks: 10,
+    processed_chunks: 10,
+  });
+  assert.equal(fin.progressPct, 95);
+  assert.equal(fin.progressIndeterminate, false);
+  assert.equal(fin.uploadCompleted, true);
+
+  const done = applyIngestionProgressEvent(fin, {
+    document_id: "doc_sse",
+    filename: "Guide.pdf",
+    phase: "ingestion",
+    status: "completed",
+    stage: "completed",
+    progress: 100,
+    total_chunks: 10,
+    processed_chunks: 10,
+  });
+  assert.equal(done.status, "completed");
+  assert.equal(done.progressPct, 100);
+  assert.equal(done.selected, true);
+
+  // Late stale event must not regress completed document
+  const stale = applyIngestionProgressEvent(done, {
+    document_id: "doc_sse",
+    filename: "Guide.pdf",
+    phase: "ingestion",
+    status: "processing",
+    stage: "embedding",
+    progress: 50,
+  });
+  assert.equal(stale.status, "completed");
+  assert.equal(stale.progressPct, 100);
+});
+
+test("parseSseProgressChunk decodes multi-frame SSE streams and keeps partial remainder", () => {
+  const chunk =
+    ": keepalive\n\n" +
+    'event: progress\ndata: {"document_id":"d1","filename":"a.pdf","phase":"ingestion","status":"processing","stage":"chunking","progress":40}\n\n' +
+    'event: progress\ndata: {"document_id":"d2","filename":"b.pdf"';
+  const { events, remainder } = parseSseProgressChunk(chunk);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].document_id, "d1");
+  assert.equal(events[0].progress, 40);
+  assert.ok(remainder.includes('"document_id":"d2"'));
+});
+
+test("computeWeightedBatchProgress weights items by file size and separates transfer/ingestion phases", () => {
+  const smallDone = {
+    id: "small",
+    workspaceId: "ws",
+    filename: "small.txt",
+    fileType: "txt",
+    fileSizeBytes: 1_000_000,
+    source: "local",
+    totalChunks: 4,
+    processedChunks: 4,
+    selected: true,
+    status: "completed",
+    progressPct: 100,
+  };
+  const largeTransfer = {
+    localId: "up_large",
+    workspaceId: "ws",
+    filename: "large.pdf",
+    fileType: "PDF",
+    fileSizeBytes: 9_000_000,
+    strategy: "recursive",
+    phase: "uploading",
+    loadedBytes: 4_500_000,
+    totalBytes: 9_000_000,
+    uploadPercentage: 50,
+    idempotencyKey: "k1",
+  };
+  const summary = computeWeightedBatchProgress([largeTransfer], [smallDone]);
+  assert.equal(summary.total, 2);
+  assert.equal(summary.completed, 1);
+  assert.equal(summary.uploading, 1);
+  // 1MB * 1.0 + 9MB * (0.35 * 0.5) = 2.575 / 10 = ~26% (NOT naive 75% average)
+  assert.equal(summary.overallPct, 26);
 });

@@ -6,7 +6,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from app.api.deps import get_experiment_manager
 from app.core.security import get_current_user
 from app.db.models import User
-from app.experiments.manager import ExperimentManager
+from app.experiments.manager import (
+    ExperimentConflictError,
+    ExperimentManager,
+    ImmutableExperimentError,
+)
 from app.schemas.experiments import (
     Experiment,
     ExperimentAssignment,
@@ -41,7 +45,48 @@ async def create_experiment(
     manager: ExperimentManager = Depends(get_experiment_manager),
 ) -> Experiment:
     """Create and persist a new experiment with custom variants and traffic allocations."""
-    return manager.register_experiment(payload, owner_id=current_user.id)
+    try:
+        return manager.register_experiment(payload, owner_id=current_user.id)
+    except ImmutableExperimentError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except ExperimentConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+
+
+@router.delete(
+    "/{experiment_id}",
+    summary="Delete a tenant-owned A/B experiment",
+)
+async def delete_experiment(
+    experiment_id: str,
+    current_user: User = Depends(get_current_user),
+    manager: ExperimentManager = Depends(get_experiment_manager),
+) -> dict[str, str]:
+    """Delete an experiment owned by the authenticated user."""
+    try:
+        deleted = manager.delete_experiment(experiment_id, owner_id=current_user.id)
+    except ImmutableExperimentError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Experiment '{experiment_id}' not found.",
+        )
+    return {"status": "deleted", "experiment_id": experiment_id}
 
 
 @router.get(

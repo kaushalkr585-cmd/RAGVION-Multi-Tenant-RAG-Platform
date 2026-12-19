@@ -87,3 +87,21 @@ class BaseChunker(ABC):
 
         sorted_levels = sorted(active_hierarchy.keys())
         return " > ".join(active_hierarchy[lvl] for lvl in sorted_levels)
+
+    @staticmethod
+    def inherit_document_metadata(document: Document, chunks: List[TextChunk]) -> List[TextChunk]:
+        """Propagate tenant/workspace/source metadata from parent Document onto every chunk."""
+        extra = getattr(document.metadata, "extra", None) or {}
+        inherited: Dict[str, object] = {}
+        for key in ("user_id", "workspace_id", "source_type", "source"):
+            val = extra.get(key)
+            if val is not None and val != "":
+                inherited[key] = val
+        if "source_type" not in inherited and getattr(document.metadata, "source", None):
+            inherited["source_type"] = document.metadata.source
+        if not inherited:
+            return chunks
+        for chunk in chunks:
+            for key, val in inherited.items():
+                chunk.metadata.setdefault(key, val)
+        return chunks

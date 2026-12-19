@@ -380,9 +380,12 @@ def test_http_schema_rejects_invalid_knowledge_mode_and_accepts_canonical_ids() 
     )
     assert bad.status_code == 422
 
+    from tests.helpers import create_guest_session
+
+    guest_sid, _ = create_guest_session(client)
     bad_guest = client.post(
         "/api/v1/guest/chat/stream",
-        json={"guest_session_id": "guest_valid_1234", "message": "hello", "knowledge_mode": "invalid_mode"},
+        json={"guest_session_id": guest_sid, "message": "hello", "knowledge_mode": "invalid_mode"},
     )
     assert bad_guest.status_code == 422
 

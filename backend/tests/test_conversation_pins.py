@@ -11,7 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.v1.chat import delete_conversation, list_conversations, update_conversation_state
 from app.db.database import Base
-from app.db.models import Conversation, ConversationPinOrderRecord, ConversationStateRecord, MessageRecord, User
+from app.db.models import Conversation, ConversationPinOrderRecord, ConversationStateRecord, MessageRecord, User, Workspace
 from app.schemas.chat import ConversationStateUpdateRequest
 
 
@@ -40,6 +40,8 @@ def test_pinning_order_persistence_user_isolation_and_lifecycle(session_factory)
     owner = User(name="Pin Owner", email=f"pin-owner-{suffix}@example.test")
     other = User(name="Other User", email=f"pin-other-{suffix}@example.test")
     db.add_all([owner, other])
+    db.flush()
+    db.add(Workspace(id="pin-test-workspace", owner_id=owner.id, name="Pin Test Workspace"))
     db.flush()
     conversations = [
         Conversation(owner_id=owner.id, workspace_id="pin-test-workspace", title=f"Thread {index}")

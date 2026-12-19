@@ -154,6 +154,7 @@ export const Sidebar = React.memo(function Sidebar({
     useAnimatedPresence(mobileOpen, 200);
 
   const profileMenuRef = useRef<HTMLDivElement>(null);
+  const profileMenuPopoverRef = useRef<HTMLDivElement>(null);
   const sessionMenuRef = useRef<HTMLDivElement>(null);
   const sessionMenuPortalRef = useRef<HTMLDivElement>(null);
   const hoverPrefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -167,7 +168,10 @@ export const Sidebar = React.memo(function Sidebar({
   // Close popovers on outside click or Escape
   useEffect(() => {
     const handlePointerDown = (e: MouseEvent) => {
-      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
+      if (
+        !profileMenuRef.current?.contains(e.target as Node) &&
+        !profileMenuPopoverRef.current?.contains(e.target as Node)
+      ) {
         setProfileMenuOpen(false);
       }
       if (
@@ -314,7 +318,7 @@ export const Sidebar = React.memo(function Sidebar({
         key={s.id}
         className={`group relative flex items-center h-9 rounded-[8px] transition-colors duration-[200ms] ease-[var(--motion-ease-out)] ${
           isActive
-            ? "bg-[var(--surface-stone)] text-ink font-medium"
+            ? "bg-[var(--accent-subtle)] text-ink font-medium"
             : "text-secondary hover:text-ink hover:bg-[var(--surface-hover)]"
         }`}
       >
@@ -468,288 +472,269 @@ export const Sidebar = React.memo(function Sidebar({
     );
   };
 
-  const renderSidebarBody = (isCollapsedView: boolean, isMobileDrawer: boolean) => (
-    <div className="flex flex-col h-full w-full select-none">
-      {/* Brand Header + Collapse Toggle */}
-      {isCollapsedView ? (
-        <div className="shrink-0 px-3 pt-3 pb-2.5 flex flex-col items-center gap-2.5">
-          <button
-            type="button"
-            onClick={onToggleCollapse}
-            aria-label="Expand sidebar"
-            title="Expand sidebar"
-            className="w-9 h-9 rounded-[8px] flex items-center justify-center text-secondary hover:text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer shrink-0"
-          >
-            <PanelLeft className="w-[18px] h-[18px]" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              onNewChat();
-              onCloseMobile();
-            }}
-            aria-label="Ragvion Home / New chat"
-            title="Ragvion"
-            className="w-9 h-9 rounded-[8px] flex items-center justify-center focus:outline-none cursor-pointer hover:opacity-90 transition-opacity shrink-0"
-          >
-            <RagvionLogo showWordmark={false} />
-          </button>
-        </div>
-      ) : (
-        <div className="h-14 shrink-0 px-3 flex items-center justify-between">
-          {isMobileDrawer ? (
-            <RagvionLogo showWordmark size="sm" />
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                onNewChat();
-                onCloseMobile();
-              }}
-              aria-label="Ragvion Home / New chat"
-              title="Ragvion"
-              className="inline-flex items-center focus:outline-none cursor-pointer hover:opacity-90 transition-opacity"
-            >
-              <RagvionLogo showWordmark />
-            </button>
-          )}
-
-          {isMobileDrawer ? (
-            <button
-              type="button"
-              onClick={onCloseMobile}
-              aria-label="Close navigation drawer"
-              className="w-8 h-8 rounded-lg flex items-center justify-center text-secondary hover:text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer"
-            >
-              <X className="w-[18px] h-[18px]" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onToggleCollapse}
-              aria-label="Collapse sidebar"
-              title="Collapse sidebar"
-              className="w-8 h-8 rounded-lg flex items-center justify-center text-secondary hover:text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer shrink-0"
-            >
-              <PanelLeft className="w-[18px] h-[18px]" />
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* Primary Vertical Navigation */}
-      <nav aria-label="Workspace navigation" className="px-3 space-y-0.5 shrink-0">
-        {navItems.map((item) => {
-          const Icon = item.icon;
-          return (
-            <div key={item.id} className="relative group">
+  const renderSidebarBody = (isCollapsedView: boolean, isMobileDrawer: boolean) => {
+    const innerTrackWidth = isMobileDrawer ? "w-full" : "w-[260px]";
+    return (
+      <div className="relative flex flex-col h-full w-full select-none">
+        {/* Clipped inner column keeps text non-wrapping & prevents layout jitter during width animation */}
+        <div className="flex flex-col h-full w-full overflow-hidden">
+          {/* Constant h-14 Brand Header + Collapse/Expand Toggle (zero vertical or horizontal shift) */}
+          <div className="h-14 shrink-0 px-3 flex items-center justify-between">
+            {isMobileDrawer ? (
+              <RagvionLogo showWordmark size="sm" />
+            ) : isCollapsedView ? (
               <button
                 type="button"
-                onClick={item.onClick}
-                aria-label={item.label}
-                title={isCollapsedView ? item.label : undefined}
-                className={`relative w-full h-[40px] rounded-[8px] flex items-center transition-colors duration-[200ms] ease-[var(--motion-ease-out)] cursor-pointer ${
-                  isCollapsedView ? "justify-center px-0" : "justify-between px-2.5"
-                } ${
-                  item.active
-                    ? "bg-[var(--surface-stone)] text-ink font-medium"
-                    : "text-secondary hover:text-ink hover:bg-[var(--surface-hover)]"
+                onClick={onToggleCollapse}
+                aria-label="Expand sidebar"
+                title="Expand sidebar"
+                className="group relative w-[44px] h-9 rounded-[8px] flex items-center justify-center text-secondary hover:text-ink hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer shrink-0"
+              >
+                <span className="transition-opacity duration-150 group-hover:opacity-0">
+                  <RagvionLogo showWordmark={false} />
+                </span>
+                <span className="absolute inset-0 flex items-center justify-center opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                  <PanelLeft className="w-[18px] h-[18px]" />
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  onNewChat();
+                  onCloseMobile();
+                }}
+                aria-label="Ragvion Home / New chat"
+                title="Ragvion"
+                className="flex items-center min-w-0 focus:outline-none cursor-pointer hover:opacity-90 transition-opacity duration-150"
+              >
+                <span className="w-[44px] h-9 flex items-center justify-center shrink-0">
+                  <RagvionLogo showWordmark={false} />
+                </span>
+                <span className="ragvion-sidebar-label font-serif text-[20px] tracking-[-0.02em] font-medium text-ink leading-none">
+                  Ragvion
+                </span>
+              </button>
+            )}
+
+            {isMobileDrawer ? (
+              <button
+                type="button"
+                onClick={onCloseMobile}
+                aria-label="Close navigation drawer"
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-secondary hover:text-ink hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer shrink-0"
+              >
+                <X className="w-[18px] h-[18px]" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onToggleCollapse}
+                aria-label="Collapse sidebar"
+                title="Collapse sidebar"
+                tabIndex={isCollapsedView ? -1 : 0}
+                className={`ragvion-sidebar-label w-8 h-8 rounded-lg flex items-center justify-center text-secondary hover:text-ink hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer shrink-0 ${
+                  isCollapsedView ? "pointer-events-none" : ""
                 }`}
               >
-                {!isCollapsedView && (
-                  <span
-                    aria-hidden="true"
-                    className={`absolute left-0 top-2 bottom-2 w-[2.5px] rounded-r-full bg-ink transition-[opacity,transform] duration-[200ms] ease-[var(--motion-ease-out)] ${
-                      item.active ? "opacity-80 scale-y-100" : "opacity-0 scale-y-50"
-                    }`}
-                  />
-                )}
-                <span className="flex items-center gap-[10px] min-w-0">
-                  <Icon className="w-[18px] h-[18px] shrink-0" />
-                  {!isCollapsedView && (
-                    <span className="text-[14px] leading-none truncate">{item.label}</span>
-                  )}
-                </span>
-                {!isCollapsedView && item.badge !== undefined && (
-                  <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-md bg-paper/80 text-muted border border-[var(--border-subtle)] transition-colors duration-150">
-                    {item.badge}
-                  </span>
-                )}
-              </button>
-
-              {isCollapsedView && (
-                <span
-                  role="tooltip"
-                  className="pointer-events-none opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-[opacity,transform] duration-150 ease-[var(--motion-ease-out)] absolute left-[calc(100%+10px)] top-1/2 -translate-y-1/2 z-50 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium bg-[var(--surface-paper)] text-ink border border-[var(--border-subtle)] shadow-lg"
-                >
-                  {item.label}
-                </span>
-              )}
-            </div>
-          );
-        })}
-      </nav>
-
-      {isCollapsedView && !isGuest && collapsedPinnedSession && (
-        <div className="relative group mx-3 mt-2">
-          <button
-            type="button"
-            onClick={() => onSelectSession(collapsedPinnedSession.id)}
-            aria-label="Open pinned conversation"
-            title={collapsedPinnedSession.title}
-            className="w-full h-9 rounded-[8px] flex items-center justify-center text-muted hover:text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer"
-          >
-            <Pin className="w-4 h-4" />
-          </button>
-          <span
-            role="tooltip"
-            className="pointer-events-none opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-[opacity,transform] duration-150 ease-[var(--motion-ease-out)] absolute left-[calc(100%+10px)] top-1/2 -translate-y-1/2 z-50 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium bg-[var(--surface-paper)] text-ink border border-[var(--border-subtle)] shadow-lg"
-          >
-            Pinned conversation
-          </span>
-        </div>
-      )}
-
-      {/* Independent Scrollable Recent Conversations */}
-      {!isCollapsedView ? (
-        <div ref={sessionMenuRef} className="flex-1 min-h-0 flex flex-col mt-3">
-          {!showingArchived && pinnedSessions.length > 0 && (
-            <>
-              <div className="border-t border-[var(--border-subtle)] mx-3 mb-2.5 shrink-0" />
-              <div className="px-5 mb-1.5 shrink-0">
-                <span className="text-[11.5px] font-medium text-muted tracking-wide">Pinned</span>
-              </div>
-              <div className="max-h-[30dvh] shrink-0 overflow-y-auto px-3 pb-2 space-y-0.5 overscroll-contain">
-                {pinnedSessions.map(renderSessionRow)}
-              </div>
-            </>
-          )}
-          <div className="border-t border-[var(--border-subtle)] mx-3 mb-2.5 shrink-0" />
-          <div className="px-5 mb-1.5 flex items-center justify-between shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowingArchived((value) => !value)}
-              className="text-[11.5px] font-medium text-muted tracking-wide hover:text-ink cursor-pointer"
-            >
-              {showingArchived ? "Archived" : "Recents"}
-            </button>
-            {!isGuest && (
-              <button
-                type="button"
-                onClick={() => setShowingArchived((value) => !value)}
-                className="text-[11px] text-muted hover:text-ink cursor-pointer"
-              >
-                {showingArchived ? "Show recents" : "Archived"}
-              </button>
-            )}
-            {isGuest && sortedSessions.length > 0 && (
-              <button
-                type="button"
-                onClick={onClearGuestSession}
-                className="text-[11px] text-muted hover:text-ink transition cursor-pointer"
-                title="Clear temporary guest chats"
-              >
-                Clear
+                <PanelLeft className="w-[18px] h-[18px]" />
               </button>
             )}
           </div>
 
-          <div className="flex-1 min-h-0 overflow-y-auto px-3 pb-3 space-y-0.5 overscroll-contain">
-            {sidebarListMode === "skeleton" ? (
-              <div className="space-y-2.5 px-2.5 py-2" aria-label="Loading conversations">
-                {["w-4/5", "w-3/5", "w-2/3"].map((width) => <div key={width} className={`h-3 ${width} rounded ragvion-skeleton`} />)}
-              </div>
-            ) : sidebarListMode === "error" ? (
-              <div className="px-2.5 py-2 space-y-1.5">
-                <p className="text-[12px] text-muted m-0 leading-relaxed">
-                  {conversationInitError || "Couldn’t load conversations."}
-                </p>
-                {onRetryConversations && (
+          {/* Primary Vertical Navigation (fixed 44px icon rail => exact x=34px center in both states) */}
+          <nav aria-label="Workspace navigation" className="px-3 space-y-0.5 shrink-0">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              return (
+                <div key={item.id} className="relative">
                   <button
                     type="button"
-                    onClick={onRetryConversations}
-                    className="text-xs font-medium text-ink underline underline-offset-2 cursor-pointer"
+                    onClick={item.onClick}
+                    aria-label={item.label}
+                    title={isCollapsedView ? item.label : undefined}
+                    className={`group/nav relative w-full h-[40px] rounded-[8px] flex items-center transition-colors duration-150 ease-[var(--motion-ease-sidebar)] cursor-pointer overflow-hidden ${
+                      item.active
+                        ? "bg-[var(--accent-subtle)] text-ink font-medium"
+                        : "text-secondary hover:text-ink hover:bg-[var(--surface-hover)]"
+                    }`}
                   >
-                    Retry
+                    <span className="w-[44px] h-[40px] flex items-center justify-center shrink-0">
+                      <Icon className="w-[18px] h-[18px] shrink-0" />
+                    </span>
+                    <span className="ragvion-sidebar-label flex-1 flex items-center justify-between pr-2.5 min-w-0">
+                      <span className="text-[14px] leading-none truncate">{item.label}</span>
+                      {item.badge !== undefined && (
+                        <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-md bg-paper/80 text-muted border border-[var(--border-subtle)] ml-2 shrink-0">
+                          {item.badge}
+                        </span>
+                      )}
+                    </span>
                   </button>
-                )}
+                </div>
+              );
+            })}
+          </nav>
+
+          {/* Pinned quick-access icon shown softly when collapsed */}
+          {!isMobileDrawer && !isGuest && collapsedPinnedSession && isCollapsedView && (
+            <div className="px-3 mt-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => onSelectSession(collapsedPinnedSession.id)}
+                aria-label="Open pinned conversation"
+                title={collapsedPinnedSession.title}
+                className="w-[44px] h-9 rounded-[8px] flex items-center justify-center text-muted hover:text-ink hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer"
+              >
+                <Pin className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Scrollable Recent Conversations — stays mounted with fixed inner width & smooth opacity fade */}
+          <div
+            ref={sessionMenuRef}
+            aria-hidden={isCollapsedView}
+            className={`ragvion-sidebar-section flex-1 min-h-0 flex flex-col mt-3 ${innerTrackWidth} shrink-0`}
+          >
+            {!showingArchived && pinnedSessions.length > 0 && (
+              <>
+                <div className="border-t border-[var(--border-subtle)] mx-3 mb-2.5 shrink-0" />
+                <div className="px-5 mb-1.5 shrink-0">
+                  <span className="text-[11.5px] font-medium text-muted tracking-wide whitespace-nowrap">Pinned</span>
+                </div>
+                <div className="max-h-[30dvh] shrink-0 overflow-y-auto px-3 pb-2 space-y-0.5 overscroll-contain">
+                  {pinnedSessions.map(renderSessionRow)}
+                </div>
+              </>
+            )}
+            <div className="border-t border-[var(--border-subtle)] mx-3 mb-2.5 shrink-0" />
+            <div className="px-5 mb-1.5 flex items-center justify-between shrink-0">
+              <button
+                type="button"
+                tabIndex={isCollapsedView ? -1 : 0}
+                onClick={() => setShowingArchived((value) => !value)}
+                className="text-[11.5px] font-medium text-muted tracking-wide hover:text-ink cursor-pointer whitespace-nowrap"
+              >
+                {showingArchived ? "Archived" : "Recents"}
+              </button>
+              {!isGuest && (
+                <button
+                  type="button"
+                  tabIndex={isCollapsedView ? -1 : 0}
+                  onClick={() => setShowingArchived((value) => !value)}
+                  className="text-[11px] text-muted hover:text-ink cursor-pointer whitespace-nowrap"
+                >
+                  {showingArchived ? "Show recents" : "Archived"}
+                </button>
+              )}
+              {isGuest && sortedSessions.length > 0 && (
+                <button
+                  type="button"
+                  tabIndex={isCollapsedView ? -1 : 0}
+                  onClick={onClearGuestSession}
+                  className="text-[11px] text-muted hover:text-ink transition-colors duration-150 cursor-pointer whitespace-nowrap"
+                  title="Clear temporary guest chats"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto px-3 pb-3 space-y-0.5 overscroll-contain">
+              {sidebarListMode === "skeleton" ? (
+                <div className="space-y-2.5 px-2.5 py-2" aria-label="Loading conversations">
+                  {["w-4/5", "w-3/5", "w-2/3"].map((width) => <div key={width} className={`h-3 ${width} rounded ragvion-skeleton`} />)}
+                </div>
+              ) : sidebarListMode === "error" ? (
+                <div className="px-2.5 py-2 space-y-1.5">
+                  <p className="text-[12px] text-muted m-0 leading-relaxed">
+                    {conversationInitError || "Couldn’t load conversations."}
+                  </p>
+                  {onRetryConversations && (
+                    <button
+                      type="button"
+                      tabIndex={isCollapsedView ? -1 : 0}
+                      onClick={onRetryConversations}
+                      className="text-xs font-medium text-ink underline underline-offset-2 cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  )}
+                </div>
+              ) : sortedSessions.length === 0 ? (
+                <p className="px-2.5 py-2 text-[12.5px] text-muted/80 leading-relaxed m-0">
+                  {isGuest
+                    ? "Your current conversation threads appear here."
+                    : showingArchived ? "No archived conversations." : "No recent conversations yet."}
+                </p>
+              ) : (
+                sortedSessions.map(renderSessionRow)
+              )}
+            </div>
+          </div>
+
+          {/* Persistent Bottom Profile & Account Section (constant x=34px avatar rail) */}
+          <div
+            ref={profileMenuRef}
+            className="shrink-0 border-t border-[var(--border-subtle)] px-3 py-2.5 relative"
+          >
+            {authStatus === "loading" ? (
+              <div
+                className="w-full min-w-0 flex items-center"
+                aria-label="Restoring your session"
+              >
+                <span className="w-[44px] h-9 flex items-center justify-center shrink-0">
+                  <div className="w-8 h-8 rounded-full ragvion-skeleton shrink-0" />
+                </span>
+                <div className="ragvion-sidebar-label space-y-1.5 flex-1 min-w-0 pl-1">
+                  <div className="h-3 w-24 rounded ragvion-skeleton" />
+                  <div className="h-2.5 w-32 rounded ragvion-skeleton" />
+                </div>
               </div>
-            ) : sortedSessions.length === 0 ? (
-              <p className="px-2.5 py-2 text-[12.5px] text-muted/80 leading-relaxed m-0">
-                {isGuest
-                  ? "Your current conversation threads appear here."
-                  : showingArchived ? "No archived conversations." : "No recent conversations yet."}
-              </p>
+            ) : authStatus === "error" ? (
+              <div className="ragvion-sidebar-section px-2 py-2">
+                <p className="text-xs text-secondary m-0">Couldn’t restore your session.</p>
+                {authError && <p className="text-[11px] text-muted mt-1 mb-0 line-clamp-2">{authError}</p>}
+                <button type="button" onClick={onRetryAuth} className="mt-2 text-xs font-medium text-ink underline underline-offset-2 cursor-pointer">Retry</button>
+              </div>
             ) : (
-              sortedSessions.map(renderSessionRow)
+              <button
+                type="button"
+                onClick={() => setProfileMenuOpen((p) => !p)}
+                aria-label="Account menu"
+                aria-expanded={profileMenuOpen}
+                title={isCollapsedView ? displayName : undefined}
+                className="w-full rounded-[10px] hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer flex items-center py-1 overflow-hidden"
+              >
+                <span className="w-[44px] h-9 flex items-center justify-center shrink-0">
+                  <UserAvatar name={displayName} avatarUrl={!isGuest ? avatarUrl : null} size="sm" />
+                </span>
+                <span className="ragvion-sidebar-label flex-1 min-w-0 flex items-center justify-between gap-2 pr-2 pl-0.5 text-left">
+                  <span className="min-w-0">
+                    <span className="block text-[13.5px] font-medium text-ink truncate leading-tight">
+                      {displayName}
+                    </span>
+                    <span className="block text-[11.5px] text-muted truncate leading-tight mt-0.5">
+                      {isGuest ? "Guest session" : userEmail || "Personal workspace"}
+                    </span>
+                  </span>
+                  <ChevronsUpDown className="w-3.5 h-3.5 text-muted shrink-0" />
+                </span>
+              </button>
             )}
           </div>
         </div>
-      ) : (
-        <div className="flex-1" />
-      )}
 
-      {/* Persistent Bottom Profile & Account Section */}
-      <div
-        ref={profileMenuRef}
-        className="shrink-0 border-t border-[var(--border-subtle)] p-2.5 relative"
-      >
-        {authStatus === "loading" ? (
-          <div
-            className={`w-full min-w-0 flex items-center ${
-              isCollapsedView ? "justify-center p-1.5" : "gap-2.5 px-2 py-2"
-            }`}
-            aria-label="Restoring your session"
-          >
-            <div className="w-8 h-8 rounded-full ragvion-skeleton shrink-0" />
-            {!isCollapsedView && (
-              <div className="space-y-1.5 flex-1 min-w-0">
-                <div className="h-3 w-24 rounded ragvion-skeleton" />
-                <div className="h-2.5 w-32 rounded ragvion-skeleton" />
-              </div>
-            )}
-          </div>
-        ) : authStatus === "error" ? (
-          <div className="px-2 py-2">
-            <p className="text-xs text-secondary m-0">Couldn’t restore your session.</p>
-            {authError && <p className="text-[11px] text-muted mt-1 mb-0 line-clamp-2">{authError}</p>}
-            <button type="button" onClick={onRetryAuth} className="mt-2 text-xs font-medium text-ink underline underline-offset-2 cursor-pointer">Retry</button>
-          </div>
-        ) : <button
-          type="button"
-          onClick={() => setProfileMenuOpen((p) => !p)}
-          aria-label="Account menu"
-          aria-expanded={profileMenuOpen}
-          title={isCollapsedView ? displayName : undefined}
-          className={`w-full rounded-[10px] hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer flex items-center ${
-            isCollapsedView ? "justify-center p-1.5" : "justify-between px-2 py-2 gap-2.5"
-          }`}
-        >
-          <span className="flex items-center gap-2.5 min-w-0">
-            <UserAvatar name={displayName} avatarUrl={!isGuest ? avatarUrl : null} size="sm" />
-            {!isCollapsedView && (
-              <span className="min-w-0 text-left">
-                <span className="block text-[13.5px] font-medium text-ink truncate leading-tight">
-                  {displayName}
-                </span>
-                <span className="block text-[11.5px] text-muted truncate leading-tight mt-0.5">
-                  {isGuest ? "Guest session" : userEmail || "Personal workspace"}
-                </span>
-              </span>
-            )}
-          </span>
-          {!isCollapsedView && <ChevronsUpDown className="w-3.5 h-3.5 text-muted shrink-0" />}
-        </button>}
-
-        {/* Upward / Floating Profile Dropdown */}
+        {/* Upward / Floating Profile Dropdown (outside overflow-hidden inner track so it never clips) */}
         {profileMenuOpen && authStatus !== "loading" && authStatus !== "error" && (
           <div
+            ref={profileMenuPopoverRef}
             role="menu"
             className={`ragvion-popover-enter z-50 rounded-2xl bg-paper border border-[var(--border-subtle)] shadow-2xl p-1.5 text-[13.5px] ${
               isCollapsedView
                 ? "fixed left-[74px] bottom-3 w-60"
-                : "absolute bottom-[calc(100%+6px)] left-2.5 right-2.5"
+                : "absolute bottom-[64px] left-3 right-3"
             }`}
           >
             <div className="px-2.5 py-2 border-b border-[var(--border-subtle)] mb-1">
@@ -767,7 +752,7 @@ export const Sidebar = React.memo(function Sidebar({
                 onSelectTab("settings");
                 onCloseMobile();
               }}
-              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer text-left"
+              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer text-left"
             >
               <Settings className="w-4 h-4 text-muted shrink-0" />
               <span>Settings</span>
@@ -780,7 +765,7 @@ export const Sidebar = React.memo(function Sidebar({
                 setProfileMenuOpen(false);
                 onCloseMobile();
               }}
-              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer"
+              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer"
             >
               <Shield className="w-4 h-4 text-muted shrink-0" aria-hidden="true" />
               <span>Privacy Policy</span>
@@ -792,7 +777,7 @@ export const Sidebar = React.memo(function Sidebar({
                 setProfileMenuOpen(false);
                 onCloseMobile();
               }}
-              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer"
+              className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer"
             >
               <FileText className="w-4 h-4 text-muted shrink-0" aria-hidden="true" />
               <span>Terms of Service</span>
@@ -807,7 +792,7 @@ export const Sidebar = React.memo(function Sidebar({
                   setProfileMenuOpen(false);
                   onCloseMobile();
                 }}
-                className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer font-medium"
+                className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer font-medium"
               >
                 <LogIn className="w-4 h-4 text-muted shrink-0" />
                 <span>Sign in / Create account</span>
@@ -821,7 +806,7 @@ export const Sidebar = React.memo(function Sidebar({
                   onCloseMobile();
                   await onSignOut();
                 }}
-                className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition cursor-pointer text-left"
+                className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-ink hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer text-left"
               >
                 <LogOut className="w-4 h-4 text-muted shrink-0" />
                 <span>Log out</span>
@@ -830,17 +815,16 @@ export const Sidebar = React.memo(function Sidebar({
           </div>
         )}
       </div>
-    </div>
-  );
+    );
+  };
 
   return (
     <>
-      {/* Desktop Persistent Collapsible Sidebar (Expanded ~300px / Collapsed ~68px) */}
+      {/* Desktop Persistent Collapsible Sidebar (Expanded 260px / Collapsed 68px, 220ms) */}
       <aside
         aria-label="Primary sidebar"
-        className={`hidden md:flex shrink-0 h-[100dvh] bg-sidebar border-r border-[var(--border-subtle)] transition-[width] duration-[250ms] ease-[var(--motion-ease-out)] relative z-30 ${
-          collapsed ? "w-[68px]" : "w-[300px]"
-        }`}
+        data-collapsed={collapsed ? "true" : "false"}
+        className="ragvion-sidebar-shell hidden md:flex shrink-0 h-[100dvh] bg-sidebar border-r border-[var(--border-subtle)] relative z-30"
       >
         {renderSidebarBody(collapsed, false)}
       </aside>

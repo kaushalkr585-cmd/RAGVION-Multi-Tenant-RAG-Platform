@@ -31,9 +31,13 @@ import {
   UploadTransferItem,
   WorkspaceItem,
 } from "@/lib/types";
-import { isDocumentActivelyProcessing } from "@/lib/uploadProgress";
+import {
+  computeWeightedBatchProgress,
+  isDocumentActivelyProcessing,
+} from "@/lib/uploadProgress";
 import {
   DocumentProcessingCard,
+  UploadBatchSummary,
   UploadTransferCard,
 } from "./DocumentUploadProgressCard";
 import { GoogleDriveIcon } from "./GoogleDriveIcon";
@@ -236,8 +240,8 @@ const WorkspaceDocumentRow = React.memo(function WorkspaceDocumentRow({
             aria-pressed={doc.selected}
             className={`ragvion-btn w-[18px] h-[18px] rounded-[5px] flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
               doc.selected
-                ? "bg-obsidian text-alabaster"
-                : "border border-[var(--border-subtle)] bg-alabaster hover:border-ink/40"
+                ? "bg-[var(--accent-primary)] text-[var(--accent-foreground)]"
+                : "border border-[var(--border-subtle)] bg-alabaster hover:border-[var(--accent-border)]"
             }`}
           >
             {doc.selected && <Check className="w-3 h-3 ragvion-success-pop" />}
@@ -521,6 +525,11 @@ export function VaultView({
     });
   }, [documents, trackedProcessingDocIds, dismissedProcessingIds]);
 
+  const batchSummary = useMemo(
+    () => computeWeightedBatchProgress(visibleTransferCards, visibleProcessingCards),
+    [visibleTransferCards, visibleProcessingCards]
+  );
+
   const handleCreateWorkspace = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newWsName.trim()) return;
@@ -682,7 +691,7 @@ export function VaultView({
               <button
                 type="submit"
                 disabled={creatingWs || !newWsName.trim()}
-                className="h-9 px-3 rounded-lg bg-obsidian text-alabaster text-[13px] font-medium cursor-pointer disabled:opacity-45 shrink-0"
+                className="ragvion-accent-btn h-9 px-3 rounded-lg text-[13px] font-medium cursor-pointer disabled:opacity-45 shrink-0"
               >
                 {creatingWs ? "Creating..." : "Create"}
               </button>
@@ -705,7 +714,7 @@ export function VaultView({
                 setConfirmDeleteWs(false);
                 setCreatingWorkspaceOpen(true);
               }}
-              className="h-9 px-3.5 rounded-lg bg-obsidian text-alabaster text-[13px] font-medium inline-flex items-center gap-1.5 hover:opacity-90 transition cursor-pointer shrink-0"
+              className="ragvion-accent-btn h-9 px-3.5 rounded-lg text-[13px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>New Workspace</span>
@@ -806,7 +815,7 @@ export function VaultView({
                     aria-hidden="true"
                     className={`w-4 h-4 rounded-full mt-0.5 shrink-0 flex items-center justify-center border transition-colors duration-150 ${
                       active
-                        ? "bg-obsidian border-obsidian text-alabaster"
+                        ? "bg-[var(--accent-primary)] border-[var(--accent-primary)] text-[var(--accent-foreground)]"
                         : "border-[var(--border-subtle)] bg-paper"
                     }`}
                   >
@@ -837,7 +846,7 @@ export function VaultView({
                 }}
                 className={`ragvion-btn h-9 w-full sm:w-[236px] px-3.5 rounded-lg text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap ${
                   selectedOutOfSyncIds.length > 0
-                    ? "bg-obsidian text-alabaster hover:opacity-90 cursor-pointer"
+                    ? "ragvion-accent-btn cursor-pointer"
                     : "border border-[var(--border-subtle)] bg-alabaster/60 text-muted cursor-default"
                 } disabled:opacity-55`}
               >
@@ -933,24 +942,63 @@ export function VaultView({
 
           {(visibleTransferCards.length > 0 || visibleProcessingCards.length > 0) && (
             <div className="space-y-2.5 pt-1">
-              {visibleTransferCards.map((item) => (
-                <UploadTransferCard
-                  key={item.localId}
-                  item={item}
-                  onCancel={onCancelUpload}
-                  onRetry={onRetryUpload}
-                  onDismiss={onDismissUpload}
-                />
-              ))}
-              {visibleProcessingCards.map((doc) => (
-                <DocumentProcessingCard
-                  key={doc.id}
-                  doc={doc}
-                  onCancel={onCancelDocumentProcessing}
-                  onRetry={onRetryDocument}
-                  onDismiss={onDismissProcessedCard}
-                />
-              ))}
+              {visibleTransferCards.length + visibleProcessingCards.length >= 2 ? (
+                <UploadBatchSummary
+                  summary={batchSummary}
+                  title="Document Upload & Ingestion"
+                  onDismissCompleted={
+                    onDismissProcessedCard
+                      ? () => {
+                          for (const doc of visibleProcessingCards) {
+                            if (doc.status === "completed") {
+                              onDismissProcessedCard(doc.id);
+                            }
+                          }
+                        }
+                      : undefined
+                  }
+                >
+                  {visibleTransferCards.map((item) => (
+                    <UploadTransferCard
+                      key={item.localId}
+                      item={item}
+                      onCancel={onCancelUpload}
+                      onRetry={onRetryUpload}
+                      onDismiss={onDismissUpload}
+                    />
+                  ))}
+                  {visibleProcessingCards.map((doc) => (
+                    <DocumentProcessingCard
+                      key={doc.id}
+                      doc={doc}
+                      onCancel={onCancelDocumentProcessing}
+                      onRetry={onRetryDocument}
+                      onDismiss={onDismissProcessedCard}
+                    />
+                  ))}
+                </UploadBatchSummary>
+              ) : (
+                <>
+                  {visibleTransferCards.map((item) => (
+                    <UploadTransferCard
+                      key={item.localId}
+                      item={item}
+                      onCancel={onCancelUpload}
+                      onRetry={onRetryUpload}
+                      onDismiss={onDismissUpload}
+                    />
+                  ))}
+                  {visibleProcessingCards.map((doc) => (
+                    <DocumentProcessingCard
+                      key={doc.id}
+                      doc={doc}
+                      onCancel={onCancelDocumentProcessing}
+                      onRetry={onRetryDocument}
+                      onDismiss={onDismissProcessedCard}
+                    />
+                  ))}
+                </>
+              )}
             </div>
           )}
 
@@ -1024,7 +1072,7 @@ export function VaultView({
                   type="button"
                   onClick={handleSync}
                   disabled={syncingDrive}
-                  className="h-8 flex-1 justify-center px-3 rounded-lg bg-obsidian text-alabaster text-[12.5px] font-medium inline-flex items-center gap-1.5 hover:opacity-90 transition cursor-pointer disabled:opacity-50 sm:flex-none"
+                  className="ragvion-accent-btn h-8 flex-1 justify-center px-3 rounded-lg text-[12.5px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 sm:flex-none"
                 >
                   {syncingDrive ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1047,7 +1095,7 @@ export function VaultView({
               <button
                 type="button"
                 onClick={() => onConnectDrive(false)}
-                className="h-9 px-3.5 rounded-lg bg-obsidian text-alabaster text-[13px] font-medium inline-flex items-center gap-2 hover:opacity-90 transition cursor-pointer shrink-0 self-start sm:self-center"
+                className="ragvion-accent-btn h-9 px-3.5 rounded-lg text-[13px] font-medium inline-flex items-center gap-2 transition cursor-pointer shrink-0 self-start sm:self-center"
               >
                 <GoogleDriveIcon className="w-4 h-4" />
                 {driveStatus?.needs_reauth ? "Reconnect Google Drive" : "Connect Google Drive"}
@@ -1242,7 +1290,7 @@ export function VaultView({
                           type="button"
                           disabled={batchImporting}
                           onClick={handleBatchImport}
-                          className="h-7 px-3 rounded-lg bg-obsidian text-alabaster text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          className="ragvion-accent-btn h-7 px-3 rounded-lg text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                         >
                           {batchImporting && <Loader2 className="w-3 h-3 animate-spin" />}
                           Import Selected ({selectedDriveIds.length})
@@ -1368,7 +1416,7 @@ export function VaultView({
                                 type="button"
                                 disabled={isImporting}
                                 onClick={() => onImportDriveFile(df.id, chunkStrategy)}
-                                className="h-7 px-3 sm:w-[76px] rounded-lg bg-obsidian hover:opacity-90 text-alabaster text-[12px] font-medium inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
+                                className="ragvion-accent-btn h-7 px-3 sm:w-[76px] rounded-lg text-[12px] font-medium inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
                               >
                                 {isImporting ? (
                                   <Loader2 className="w-3.5 h-3.5 animate-spin" />

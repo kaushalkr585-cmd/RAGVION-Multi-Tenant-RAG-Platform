@@ -63,6 +63,22 @@ class RetrievedChunk(BaseModel):
         default="dense",
         description="Method that produced or finalized the score: 'dense', 'bm25', 'rrf', or 'cross_encoder'",
     )
+    original_rank: Optional[int] = Field(
+        default=None,
+        description="1-based candidate rank prior to reranking",
+    )
+    rrf_score: Optional[float] = Field(
+        default=None,
+        description="Reciprocal Rank Fusion score prior to reranking",
+    )
+    rerank_score: Optional[float] = Field(
+        default=None,
+        description="Calibrated cross-encoder score in [0, 1]",
+    )
+    final_rank: Optional[int] = Field(
+        default=None,
+        description="1-based final rank returned after fusion/reranking",
+    )
 
 
 class AssistantResponse(BaseModel):
@@ -118,6 +134,33 @@ class ChatMessage(BaseModel):
     created_at: Optional[str] = Field(
         default=None, description="ISO timestamp when the message was persisted"
     )
+
+
+    @field_validator("citations", mode="before")
+    @classmethod
+    def _coerce_historical_citations(cls, value: Any) -> List[Any]:
+        """Accept both complete CitationItem objects and compact guest/client citation dicts."""
+        if not value:
+            return []
+        normalized: List[Any] = []
+        for idx, item in enumerate(value, start=1):
+            if isinstance(item, CitationItem):
+                normalized.append(item)
+            elif isinstance(item, dict):
+                if not str(item.get("filename") or "").strip():
+                    normalized.append(item)
+                    continue
+                patched = dict(item)
+                patched.setdefault("citation_index", idx)
+                patched.setdefault("chunk_id", f"hist-chunk-{patched['citation_index']}")
+                patched.setdefault("document_id", "historical-doc")
+                patched.setdefault("quote_snippet", str(patched.get("text") or ""))
+                if patched.get("score") is None:
+                    patched["score"] = 0.85
+                normalized.append(patched)
+            else:
+                normalized.append(item)
+        return normalized
 
 
 class GenerationConfig(BaseModel):

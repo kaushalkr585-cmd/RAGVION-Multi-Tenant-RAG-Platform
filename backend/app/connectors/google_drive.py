@@ -13,7 +13,7 @@ import io
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.core.config import get_settings
 from app.core.errors import AppException
@@ -521,16 +521,16 @@ class GoogleDriveClient:
                 ) from e
             raise GoogleDriveConnectorError(f"Google Drive API error: {err_msg}") from e
 
-    def list_files(
+    def list_files_paginated(
         self,
         folder_id: Optional[str] = None,
         recursive: bool = True,
         credentials: Any = None,
-        max_items: int = 500,
-    ) -> List[GoogleDriveFile]:
-        """Traverse folders (or root) and return non-folder Drive files for sync/import."""
+        max_items: int = 5000,
+    ) -> tuple[List[GoogleDriveFile], bool]:
+        """Traverse folders (or root) and return (files, truncated) for safe sync/import."""
         if self.mock_mode:
-            return [meta for meta, _ in self._mock_files.values() if not meta.is_folder]
+            return [meta for meta, _ in self._mock_files.values() if not meta.is_folder], False
 
         try:
             service, _ = self._build_service(credentials=credentials)
@@ -538,8 +538,12 @@ class GoogleDriveClient:
             discovered: List[GoogleDriveFile] = []
             visited_folders: set[str] = set()
             queue: List[str] = [root_target]
+            truncated = False
 
-            while queue and len(discovered) < max_items:
+            while queue:
+                if len(discovered) >= max_items:
+                    truncated = True
+                    break
                 current_folder = queue.pop(0)
                 if current_folder in visited_folders:
                     continue
@@ -547,7 +551,7 @@ class GoogleDriveClient:
 
                 query = f"trashed = false and '{_escape_drive_query(current_folder)}' in parents"
                 page_token: Optional[str] = None
-                while len(discovered) < max_items:
+                while True:
                     results = service.files().list(
                         q=query,
                         pageSize=100,
@@ -557,25 +561,50 @@ class GoogleDriveClient:
                         fields="nextPageToken, files(id, name, mimeType, size, modifiedTime, parents, webViewLink)",
                     ).execute()
 
-                    for item in results.get("files", []):
+                    files_page = results.get("files", [])
+                    for idx, item in enumerate(files_page):
                         mime = item.get("mimeType", "")
                         if mime == FOLDER_MIME_TYPE:
                             if recursive and item.get("id"):
                                 queue.append(item["id"])
                             continue
-                        discovered.append(_to_drive_file(item))
                         if len(discovered) >= max_items:
+                            truncated = True
+                            break
+                        discovered.append(_to_drive_file(item))
+                        if len(discovered) >= max_items and (idx + 1 < len(files_page) or results.get("nextPageToken") or queue):
+                            truncated = True
                             break
 
+                    if truncated:
+                        break
                     page_token = results.get("nextPageToken")
                     if not page_token:
                         break
-            return discovered
+                if truncated:
+                    break
+            return discovered, truncated
         except GoogleDriveConnectorError:
             raise
         except Exception as e:
             logger.error(f"Google Drive list_files failed: {e}")
             raise GoogleDriveConnectorError(f"Google Drive API listing error: {str(e)}") from e
+
+    def list_files(
+        self,
+        folder_id: Optional[str] = None,
+        recursive: bool = True,
+        credentials: Any = None,
+        max_items: int = 5000,
+    ) -> List[GoogleDriveFile]:
+        """Traverse folders (or root) and return non-folder Drive files for sync/import."""
+        files, _ = self.list_files_paginated(
+            folder_id=folder_id,
+            recursive=recursive,
+            credentials=credentials,
+            max_items=max_items,
+        )
+        return files
 
     def get_file_metadata(self, file_id: str, credentials: Any = None) -> GoogleDriveFile:
         if self.mock_mode:
@@ -640,12 +669,19 @@ class GoogleDriveClient:
         except Exception as e:
             raise GoogleDriveConnectorError(f"Google Drive changes listing failed: {str(e)}") from e
 
-    def download_file(self, file_id: str, credentials: Any = None) -> Tuple[str, bytes]:
-        """Download raw binary (or export Google Docs/Sheets) for indexing."""
+    def download_file(
+        self,
+        file_id: str,
+        credentials: Any = None,
+        progress_callback: Optional[Callable[[int, Optional[int], str], None]] = None,
+    ) -> Tuple[str, bytes]:
+        """Download raw binary (or export Google Docs/Sheets) with optional real byte-progress callback."""
         if self.mock_mode:
             if file_id not in self._mock_files:
                 raise GoogleDriveConnectorError(f"File '{file_id}' not found in Google Drive.", status_code=404)
             file_meta, file_bytes = self._mock_files[file_id]
+            if progress_callback:
+                progress_callback(len(file_bytes), len(file_bytes), file_meta.name)
             return file_meta.name, file_bytes
 
         try:
@@ -682,11 +718,20 @@ class GoogleDriveClient:
             else:
                 request = service.files().get_media(fileId=file_id, supportsAllDrives=True)
 
+            known_total: Optional[int] = raw_size if raw_size > 0 else None
+            if progress_callback:
+                progress_callback(0, known_total, filename)
+
             fh = io.BytesIO()
-            downloader = MediaIoBaseDownload(fh, request)
+            downloader = MediaIoBaseDownload(fh, request, chunksize=1024 * 1024)
             done = False
             while not done:
-                _, done = downloader.next_chunk()
+                dl_status, done = downloader.next_chunk()
+                loaded = int(fh.tell())
+                if dl_status is not None and getattr(dl_status, "total_size", None):
+                    known_total = int(dl_status.total_size)
+                if progress_callback:
+                    progress_callback(loaded, known_total, filename)
 
             content = fh.getvalue()
             if len(content) > self.settings.MAX_UPLOAD_SIZE_BYTES:

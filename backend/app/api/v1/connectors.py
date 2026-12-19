@@ -36,6 +36,7 @@ from app.core.security import (
     encrypt_oauth_token,
     get_current_user,
     record_audit_event,
+    sanitize_redirect_path,
     verify_oauth_state_token,
 )
 from app.db.database import get_db
@@ -54,7 +55,9 @@ from app.schemas.connectors import (
 )
 from app.services.document_ingestion import (
     create_pending_document_record,
+    delete_stored_file,
     process_document_lifecycle,
+    purge_document_vectors_and_chunks,
     resolve_user_workspace,
     save_raw_file,
 )
@@ -131,7 +134,6 @@ def _resolve_creds_for_user(
 
 def _format_drive_status(drive_row: DriveIntegrationRecord, client: GoogleDriveClient) -> Dict[str, Any]:
     settings = get_settings()
-    picker_key = settings.GOOGLE_PICKER_API_KEY or settings.GOOGLE_API_KEY
     app_id = settings.GOOGLE_APP_ID or (
         settings.GOOGLE_CLIENT_ID.split("-")[0] if "-" in settings.GOOGLE_CLIENT_ID else ""
     )
@@ -169,7 +171,9 @@ def _format_drive_status(drive_row: DriveIntegrationRecord, client: GoogleDriveC
         "default_folder_id": default_folder,
         "oauth_configured": bool(settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_SECRET),
         "credentials_configured": bool(settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_SECRET) or has_service_account,
-        "picker_configured": bool(picker_key and settings.GOOGLE_CLIENT_ID),
+        # Keep Drive OAuth tokens exclusively on the server side; never expose bearer tokens to browser JS.
+        "picker_configured": False,
+        "server_side_browser": True,
         "app_id": app_id or None,
         "needs_reauth": bool(drive_row.token_revoked or missing_drive_scope),
         "sync_status": drive_row.last_sync_status,
@@ -210,7 +214,7 @@ async def get_drive_oauth_url(
             detail="Google OAuth is not configured on this server (missing GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET).",
         )
 
-    safe_redirect_to = redirect_to if redirect_to.startswith("/") else "/?tab=documents"
+    safe_redirect_to = sanitize_redirect_path(redirect_to, default="/?tab=documents")
     state = create_oauth_state_token(
         redirect_to=safe_redirect_to,
         purpose="drive_connect",
@@ -272,9 +276,7 @@ async def complete_drive_oauth_callback(
             detail="Google Drive OAuth session does not match the currently signed-in account.",
         )
 
-    safe_dest = claims.get("redirect_to")
-    if not isinstance(safe_dest, str) or not safe_dest.startswith("/"):
-        safe_dest = "/?tab=documents"
+    safe_dest = sanitize_redirect_path(claims.get("redirect_to"), default="/?tab=documents")
 
     target_redirect = (
         _resolve_oauth_redirect_uri(payload.redirect_uri, settings)
@@ -431,51 +433,26 @@ async def disconnect_drive_connector(
     return _format_drive_status(drive_row, client)
 
 
-@router.get("/picker-config", summary="Return short-lived access token & Google Picker configuration")
+@router.get("/picker-config", summary="Return server-side Drive browser capability without exposing OAuth tokens")
 async def get_picker_config(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     client: GoogleDriveClient = Depends(get_google_drive_client),
 ) -> Dict[str, Any]:
     settings = get_settings()
-    drive_row = _get_or_create_drive_record(db, current_user.id)
-    picker_key = settings.GOOGLE_PICKER_API_KEY or settings.GOOGLE_API_KEY
+    _ = _get_or_create_drive_record(db, current_user.id)
     app_id = settings.GOOGLE_APP_ID or (
         settings.GOOGLE_CLIENT_ID.split("-")[0] if "-" in settings.GOOGLE_CLIENT_ID else ""
     )
 
-    if client.mock_mode:
-        return {
-            "enabled": False,
-            "reason": "Google Picker is disabled in offline mock mode; use the Drive browser below.",
-            "access_token": None,
-            "developer_key": None,
-            "client_id": settings.GOOGLE_CLIENT_ID or None,
-            "app_id": app_id or None,
-        }
-
-    if not picker_key:
-        return {
-            "enabled": False,
-            "reason": "GOOGLE_PICKER_API_KEY / GOOGLE_API_KEY is not configured; using built-in Drive Browser.",
-            "access_token": None,
-            "developer_key": None,
-            "client_id": settings.GOOGLE_CLIENT_ID or None,
-            "app_id": app_id or None,
-        }
-
-    try:
-        creds = resolve_user_drive_credentials(drive_row, db)
-    except GoogleDriveConnectorError as e:
-        raise HTTPException(status_code=e.status_code, detail=e.message) from e
-
     return {
-        "enabled": True,
-        "access_token": creds.token,
-        "developer_key": picker_key,
-        "client_id": settings.GOOGLE_CLIENT_ID,
-        "app_id": app_id,
-        "account_email": drive_row.service_email,
+        "enabled": False,
+        "server_side_browser": True,
+        "reason": "Server-side Google Drive browser is active; OAuth bearer tokens are kept exclusively on the backend.",
+        "access_token": None,
+        "developer_key": None,
+        "client_id": settings.GOOGLE_CLIENT_ID or None,
+        "app_id": app_id or None,
     }
 
 
@@ -528,7 +505,9 @@ async def update_drive_folder(
     drive_row = _get_or_create_drive_record(db, current_user.id)
     drive_row.folder_id = extract_drive_folder_id(payload.folder_id)
     if payload.workspace_id:
-        drive_row.workspace_id = payload.workspace_id
+        drive_row.workspace_id = resolve_user_workspace(
+            db, current_user.id, payload.workspace_id, strict=True
+        )
     record_audit_event(
         db,
         action="gdrive.folder.update",
@@ -621,8 +600,42 @@ def _sync_single_drive_file(
     vector_store: QdrantVectorStore,
     bm25_index: BM25Index,
 ) -> GoogleDriveImportResult:
+    from app.services.ingestion_progress import publish_document_progress
+
+    progress_doc_id = f"gdrive:{drive_file_id}"
+    scope_key = f"user:{owner_id}"
+
+    def _on_drive_download_progress(loaded: int, total: Optional[int], fname: str) -> None:
+        pct = int(round((max(0, loaded) / total) * 100)) if (total and total > 0) else None
+        publish_document_progress(
+            scope_key=scope_key,
+            document_id=progress_doc_id,
+            filename=fname or drive_file_id,
+            user_id=owner_id,
+            workspace_id=workspace_id,
+            phase="upload",
+            status="uploading",
+            stage="downloading",
+            progress=pct,
+            loaded_bytes=loaded,
+            total_bytes=total,
+            message=(
+                f"Downloading from Google Drive ({pct}%)..."
+                if pct is not None
+                else "Downloading from Google Drive..."
+            ),
+        )
+
     try:
-        filename, file_bytes = client.download_file(file_id=drive_file_id, credentials=credentials)
+        try:
+            filename, file_bytes = client.download_file(
+                file_id=drive_file_id,
+                credentials=credentials,
+                progress_callback=_on_drive_download_progress,
+            )
+        except TypeError:
+            # Backward-compatibility with test doubles that omit progress_callback
+            filename, file_bytes = client.download_file(file_id=drive_file_id, credentials=credentials)
         new_sha = hashlib.sha256(file_bytes).hexdigest()
 
         existing = (
@@ -676,6 +689,33 @@ def _sync_single_drive_file(
             )
             doc_id = row.id
 
+        publish_document_progress(
+            scope_key=scope_key,
+            document_id=progress_doc_id,
+            filename=filename,
+            user_id=owner_id,
+            workspace_id=workspace_id,
+            phase="upload",
+            status="upload_completed",
+            stage="document_received",
+            progress=100,
+            loaded_bytes=len(file_bytes),
+            total_bytes=len(file_bytes),
+            message="Download completed. Starting ingestion...",
+        )
+        publish_document_progress(
+            scope_key=scope_key,
+            document_id=doc_id,
+            filename=filename,
+            user_id=owner_id,
+            workspace_id=workspace_id,
+            phase="ingestion",
+            status="queued",
+            stage="document_received",
+            progress=5,
+            message="Document received on server.",
+        )
+
         resp, err = process_document_lifecycle(
             doc_id=doc_id,
             file_bytes=file_bytes,
@@ -685,12 +725,39 @@ def _sync_single_drive_file(
             bm25_index=bm25_index,
         )
         if err or not resp:
+            publish_document_progress(
+                scope_key=scope_key,
+                document_id=progress_doc_id,
+                filename=filename,
+                user_id=owner_id,
+                workspace_id=workspace_id,
+                phase="ingestion",
+                status="failed",
+                stage="failed",
+                progress=0,
+                message=err or "Processing failed.",
+                error_details=err or "Processing failed.",
+            )
             return GoogleDriveImportResult(
                 file_id=drive_file_id,
                 filename=filename,
                 status="error",
                 error_message=err or "Processing failed.",
             )
+        publish_document_progress(
+            scope_key=scope_key,
+            document_id=progress_doc_id,
+            filename=filename,
+            user_id=owner_id,
+            workspace_id=workspace_id,
+            phase="ingestion",
+            status="completed",
+            stage="completed",
+            progress=100,
+            total_chunks=resp.total_chunks,
+            processed_chunks=resp.total_chunks,
+            message="Successfully indexed and ready for search.",
+        )
         return GoogleDriveImportResult(
             file_id=drive_file_id,
             filename=filename,
@@ -698,6 +765,19 @@ def _sync_single_drive_file(
             ingestion=resp,
         )
     except Exception as e:
+        publish_document_progress(
+            scope_key=scope_key,
+            document_id=progress_doc_id,
+            filename=drive_file_id,
+            user_id=owner_id,
+            workspace_id=workspace_id,
+            phase="upload",
+            status="failed",
+            stage="failed",
+            progress=0,
+            message=str(e),
+            error_details=str(e),
+        )
         return GoogleDriveImportResult(
             file_id=drive_file_id,
             filename=drive_file_id,
@@ -736,7 +816,10 @@ async def sync_google_drive(
     target_folder = (
         extract_drive_folder_id(request.folder_id) if request.folder_id is not None else drive_row.folder_id
     ) or fallback_folder or ""
-    ws_id = resolve_user_workspace(db, current_user.id, request.workspace_id or drive_row.workspace_id)
+    target_ws = request.workspace_id or drive_row.workspace_id
+    ws_id = resolve_user_workspace(
+        db, current_user.id, target_ws, strict=bool(request.workspace_id)
+    )
     eff_chunk_size = request.chunk_size or settings.DEFAULT_CHUNK_SIZE
     eff_chunk_overlap = request.chunk_overlap if request.chunk_overlap is not None else settings.DEFAULT_CHUNK_OVERLAP
 
@@ -795,13 +878,28 @@ async def sync_google_drive(
                 if fobj and fobj.get("mimeType") != FOLDER_MIME_TYPE:
                     files_to_process.append(_to_drive_file(fobj))
         else:
-            files_to_process = client.list_files(folder_id=target_folder or "root", recursive=True, credentials=creds)
-            remote_ids = {f.id for f in files_to_process}
-            for dfid in existing_by_drive_id:
-                if dfid not in remote_ids:
-                    removed_ids.add(dfid)
-            if not client.mock_mode:
-                new_changes_token = client.get_changes_start_token(credentials=creds) or new_changes_token
+            if hasattr(client, "list_files_paginated"):
+                files_to_process, listing_truncated = client.list_files_paginated(
+                    folder_id=target_folder or "root",
+                    recursive=True,
+                    credentials=creds,
+                )
+            else:
+                files_to_process = client.list_files(folder_id=target_folder or "root", recursive=True, credentials=creds)
+                listing_truncated = False
+            if listing_truncated:
+                # Never treat unvisited Drive files past the pagination cap as deleted.
+                logger.warning(
+                    "Google Drive listing reached max_items cap for user '%s'; skipping remote deletion reconciliation.",
+                    current_user.id,
+                )
+            else:
+                remote_ids = {f.id for f in files_to_process}
+                for dfid in existing_by_drive_id:
+                    if dfid not in remote_ids:
+                        removed_ids.add(dfid)
+                if not client.mock_mode:
+                    new_changes_token = client.get_changes_start_token(credentials=creds) or new_changes_token
     except GoogleDriveConnectorError as e:
         drive_row.last_sync_status = "failed"
         drive_row.last_error = e.message
@@ -810,7 +908,23 @@ async def sync_google_drive(
 
     for dfid in removed_ids:
         doc = existing_by_drive_id.get(dfid)
-        if doc:
+        if doc and not doc.is_deleted:
+            try:
+                purge_document_vectors_and_chunks(
+                    db=db,
+                    doc_id=doc.id,
+                    owner_id=current_user.id,
+                    vector_store=vector_store,
+                    bm25_index=bm25_index,
+                    strict=False,
+                )
+            except Exception as exc:
+                logger.warning("Failed purging removed Drive doc '%s': %s", doc.id, exc)
+            if doc.storage_path:
+                delete_stored_file(doc.storage_path)
+            doc.is_deleted = True
+            doc.status = "deleted"
+            doc.current_stage = "deleted"
             doc.error_details = "Remote file removed or trashed in Google Drive."
 
     drive_row.last_sync_status = "downloading"
@@ -885,7 +999,7 @@ async def sync_google_drive(
 
     drive_row.last_sync_at = datetime.now(timezone.utc)
     drive_row.discovered_count = len(files_to_process)
-    drive_row.indexed_count = imported_count + (
+    drive_row.indexed_count = (
         db.query(DocumentRecord)
         .filter(
             DocumentRecord.owner_id == current_user.id,
@@ -986,7 +1100,9 @@ async def batch_import_drive_files(
     except GoogleDriveConnectorError as e:
         raise HTTPException(status_code=e.status_code, detail=e.message) from e
 
-    ws_id = resolve_user_workspace(db, current_user.id, request.workspace_id)
+    ws_id = resolve_user_workspace(
+        db, current_user.id, request.workspace_id, strict=bool(request.workspace_id)
+    )
     eff_chunk_size = request.chunk_size or settings.DEFAULT_CHUNK_SIZE
     eff_chunk_overlap = request.chunk_overlap if request.chunk_overlap is not None else settings.DEFAULT_CHUNK_OVERLAP
 

@@ -30,10 +30,9 @@ def upgrade() -> None:
                 sa.Column(col_name, sa.Float(), nullable=False, server_default="0.0"),
             )
 
-    try:
+    existing_indexes = {idx["name"] for idx in inspector.get_indexes("evaluation_runs")}
+    if "uq_evaluation_run_active_owner" in existing_indexes:
         op.drop_index("uq_evaluation_run_active_owner", table_name="evaluation_runs")
-    except Exception:
-        pass
     op.create_index(
         "uq_evaluation_run_active_owner",
         "evaluation_runs",
@@ -53,10 +52,9 @@ def downgrade() -> None:
     if not inspector.has_table("evaluation_runs"):
         return
 
-    try:
+    existing_indexes = {idx["name"] for idx in inspector.get_indexes("evaluation_runs")}
+    if "uq_evaluation_run_active_owner" in existing_indexes:
         op.drop_index("uq_evaluation_run_active_owner", table_name="evaluation_runs")
-    except Exception:
-        pass
     op.create_index(
         "uq_evaluation_run_active_owner",
         "evaluation_runs",

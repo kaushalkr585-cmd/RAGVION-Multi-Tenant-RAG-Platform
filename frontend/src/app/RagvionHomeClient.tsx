@@ -22,6 +22,8 @@ import { serializeThreadHistory } from "@/lib/provenance";
 import { reconcileEvaluationSnapshot, normalizeLifecycleStatus } from "@/lib/evaluationSync";
 import { evaluationWatcher } from "@/lib/evaluationWatcher";
 import { useTheme } from "@/components/ThemeProvider";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { normalizeHexColor, readStoredAccent } from "@/lib/accent";
 import {
   normalizeKnowledgeMode,
   persistKnowledgeMode,
@@ -71,7 +73,9 @@ import {
   WorkspaceItem,
 } from "@/lib/types";
 import {
+  applyIngestionProgressEvent,
   applyUploadTransferProgress,
+  computeWeightedBatchProgress,
   createUploadTransferItem,
   formatDocumentTypeLabel,
   isDocumentActivelyProcessing,
@@ -94,12 +98,14 @@ import {
   disconnectDriveConnector,
   enqueueEvaluationBenchmark,
   enqueueResumeEvaluationRun,
+  ensureGuestSession,
   fetchAccountProfile,
   fetchDocumentSuggestions,
   fetchEvaluationHistoryStats,
   cancelEvaluationRun,
   cancelDocumentProcessing,
   pauseEvaluationRun,
+  fetchGuestBenchmarkPreview,
   fetchGuestDocumentSuggestions,
   fetchGuestEvalDataset,
   fetchObservabilityStats,
@@ -131,6 +137,8 @@ import {
   sendChatCompletion,
   setAuthSessionHint,
   streamChatCompletion,
+  streamDocumentProgressSSE,
+  streamGuestDocumentProgressSSE,
   updateConversationState,
   updateEvalDataset,
   submitResponseFeedback,
@@ -147,6 +155,12 @@ import { Sidebar } from "@/components/layout/Sidebar";
 import { SearchConversationsModal } from "@/components/layout/SearchConversationsModal";
 import { UnifiedAskView } from "@/components/UnifiedAskView";
 import { VaultView } from "@/components/VaultView";
+import { AmbientGradient } from "@/components/AmbientGradient";
+import {
+  DocumentProcessingCard,
+  UploadBatchSummary,
+  UploadTransferCard,
+} from "@/components/DocumentUploadProgressCard";
 import { TelemetryView } from "@/components/TelemetryView";
 import { SettingsView } from "@/components/SettingsView";
 import { GuestSignInGate } from "@/components/GuestSignInGate";
@@ -263,7 +277,9 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
   const [account, setAccount] = useState<UserAccountState | null>(null);
   const accountRef = useRef<UserAccountState | null>(null);
   accountRef.current = account;
-  const { theme, setTheme } = useTheme();
+  const { theme, setTheme, setAccentColor } = useTheme();
+  const setAccentColorRef = useRef(setAccentColor);
+  setAccentColorRef.current = setAccentColor;
   const [activeTab, setActiveTab] = useState<ActiveTab>("ask");
   const previousTabRef = useRef<ActiveTab>("ask");
   const tabHistoryRef = useRef<ActiveTab[]>([]);
@@ -291,6 +307,21 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
   const isAuthenticated = authStatus === "authenticated" && account?.signed_in === true;
   const isAuthenticatedRef = useRef(false);
   isAuthenticatedRef.current = isAuthenticated;
+
+  useEffect(() => {
+    if (!isGuest) return;
+    let active = true;
+    void ensureGuestSession()
+      .then((session) => {
+        if (active) {
+          guestSessionRef.current = session.guestSessionId;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isGuest]);
 
   // Workspaces & Documents (Document loading kept strictly separate from conversations)
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>([]);
@@ -330,8 +361,10 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
   const [uploadTransfers, setUploadTransfers] = useState<UploadTransferItem[]>([]);
   const [trackedProcessingDocIds, setTrackedProcessingDocIds] = useState<string[]>([]);
   const [dismissedProcessingIds, setDismissedProcessingIds] = useState<string[]>([]);
+  const [driveLiveSyncActive, setDriveLiveSyncActive] = useState(false);
   const uploadAbortMapRef = useRef<Map<string, AbortController>>(new Map());
   const uploadRetryFileMapRef = useRef<Map<string, File>>(new Map());
+  const guestSseAbortRef = useRef<AbortController | null>(null);
   const pollErrorCountRef = useRef(0);
   const guestFileInputRef = useRef<HTMLInputElement>(null);
 
@@ -864,10 +897,31 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
   const clearExpiredAccountState = useCallback(() => {
     conversationListSeqRef.current += 1;
     documentsLoadSeqRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    uploadAbortMapRef.current.forEach((ctrl) => ctrl.abort());
+    uploadAbortMapRef.current.clear();
+    uploadRetryFileMapRef.current.clear();
+    guestSseAbortRef.current?.abort();
+    guestSseAbortRef.current = null;
+    setUploadTransfers([]);
+    setDriveLiveSyncActive(false);
     getPreferencesSaveQueue().reset();
     conversationCache.clearAll();
     setAuthSessionHint(false);
     writeBootstrapSnapshot(null);
+    if (typeof window !== "undefined") {
+      try {
+        Object.keys(window.localStorage).forEach((key) => {
+          if (key.startsWith("ragvion:selected-documents:v1:") || key === "ragvion-knowledge-mode") {
+            window.localStorage.removeItem(key);
+          }
+        });
+        window.sessionStorage.removeItem("suggestionCache");
+      } catch {
+        // Ignore storage errors in restricted browser contexts
+      }
+    }
     authUserIdRef.current = "";
     activeWorkspaceIdRef.current = "";
     setAccount(null);
@@ -877,6 +931,18 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     setActiveWorkspaceId("");
     setDocuments([]);
     setDocumentsLoading(false);
+    setDriveStatus(null);
+    setDriveFiles([]);
+    setDriveBreadcrumbs([{ id: "root", name: "My Drive" }]);
+    setDriveNextPageToken(null);
+    setDriveFolderId("root");
+    setDriveSearchQuery("");
+    setDriveTestReport(null);
+    setDriveLoading(false);
+    setStats(null);
+    setTraces([]);
+    setDatasets([]);
+    setGoldenSamples([]);
     setSessions([]);
     setSearchSessions(null);
     setMessagesById({});
@@ -1054,6 +1120,12 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
       setAuthError(null);
       if (activeThemeOverride && readStoredManualTheme() !== activeThemeOverride) {
         setThemeRef.current(activeThemeOverride);
+      }
+      if (reconciledProfile.signed_in) {
+        const remoteAccent = normalizeHexColor(reconciledProfile.preferences.accent_color);
+        if (remoteAccent && remoteAccent !== readStoredAccent()) {
+          setAccentColorRef.current(remoteAccent);
+        }
       }
       if (shouldSyncBackendTheme) {
         void enqueuePreferencesSaveRef
@@ -1418,6 +1490,87 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     [documents]
   );
 
+  // Real-time SSE progress stream for authenticated uploads & Google Drive imports
+  useEffect(() => {
+    if (!isAuthenticated || (!activePollingDocKey && !driveLiveSyncActive)) {
+      return;
+    }
+    const wsId = activeWorkspaceIdRef.current || activeWorkspaceId || undefined;
+    const controller = new AbortController();
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+
+    const connect = () => {
+      if (cancelled) return;
+      void streamDocumentProgressSSE({
+        workspaceId: wsId,
+        signal: controller.signal,
+        idleTimeoutMs: 45000,
+        onEvent: (evt) => {
+          if (cancelled) return;
+          if (wsId && evt.workspace_id && evt.workspace_id !== wsId) return;
+          setDocuments((prev) => {
+            const idx = prev.findIndex((d) => d.id === evt.document_id);
+            if (idx === -1) {
+              // Surface live Google Drive download/import cards before listDocuments finishes
+              if (evt.document_id.startsWith("gdrive:") && evt.status !== "completed" && evt.status !== "failed") {
+                const synthetic: ManagedDocument = applyIngestionProgressEvent(
+                  {
+                    id: evt.document_id,
+                    workspaceId: evt.workspace_id || wsId || "",
+                    filename: evt.filename,
+                    fileType: formatDocumentTypeLabel(evt.filename),
+                    fileSizeBytes: Number(evt.total_bytes || 0),
+                    source: "google_drive",
+                    totalChunks: Number(evt.total_chunks || 0),
+                    processedChunks: Number(evt.processed_chunks || 0),
+                    selected: false,
+                    status: "downloading" as ManagedDocument["status"],
+                    currentStage: evt.stage,
+                    progressPct: typeof evt.progress === "number" ? evt.progress : 0,
+                    progressIndeterminate: evt.progress === null,
+                    statusMessage: evt.message ?? null,
+                  },
+                  evt
+                );
+                return [synthetic, ...prev];
+              }
+              return prev;
+            }
+            if (evt.document_id.startsWith("gdrive:") && (evt.status === "completed" || evt.status === "failed")) {
+              return prev.filter((d) => d.id !== evt.document_id);
+            }
+            let completedNow = false;
+            const next = prev.map((d) => {
+              if (d.id !== evt.document_id) return d;
+              if (d.status !== "completed" && evt.status === "completed") {
+                completedNow = true;
+              }
+              return applyIngestionProgressEvent(d, evt);
+            });
+            if (completedNow && authUserIdRef.current && wsId) {
+              persistDocumentSelection(next, authUserIdRef.current, wsId);
+              clearCachedDocumentSuggestionsForScope(`auth:${authUserIdRef.current}:${wsId}`);
+            }
+            return next;
+          });
+        },
+        onError: () => {
+          if (!cancelled && !controller.signal.aborted) {
+            reconnectTimer = setTimeout(connect, 2500);
+          }
+        },
+      });
+    };
+
+    connect();
+    return () => {
+      cancelled = true;
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      controller.abort();
+    };
+  }, [activePollingDocKey, activeWorkspaceId, driveLiveSyncActive, isAuthenticated]);
+
   useEffect(() => {
     if (!isAuthenticated || !activePollingDocKey) {
       pollErrorCountRef.current = 0;
@@ -1543,12 +1696,19 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
 
   const loadTelemetry = useCallback(async (wsId: string = activeWorkspaceIdRef.current) => {
     if (!isAuthenticated) return;
+    const failedLabels: string[] = [];
+    const safeFetch = <T,>(label: string, promise: Promise<T>, fallback: T): Promise<T> =>
+      promise.catch((err) => {
+        failedLabels.push(label);
+        console.error(`Failed to load ${label}:`, err);
+        return fallback;
+      });
     const [s, t, ds, r, historyStats, gs] = await Promise.all([
-      fetchObservabilityStats().catch(() => null),
-      fetchRecentTraces(25).catch(() => []),
-      listEvalDatasets().catch(() => []),
-      listEvalRuns(wsId || undefined).catch(() => []),
-      fetchEvaluationHistoryStats().catch(() => null),
+      safeFetch("observability stats", fetchObservabilityStats(), null),
+      safeFetch("recent traces", fetchRecentTraces(25), []),
+      safeFetch("evaluation datasets", listEvalDatasets(), []),
+      safeFetch("evaluation runs", listEvalRuns(wsId || undefined), []),
+      safeFetch("evaluation history", fetchEvaluationHistoryStats(), null),
       fetchGuestEvalDataset().catch(() => []),
     ]);
     setStats(s);
@@ -1557,6 +1717,9 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     setRuns(r);
     setEvaluationHistoryStats(historyStats);
     setGoldenSamples(gs);
+    if (failedLabels.length > 0) {
+      setGlobalError(`Some telemetry data failed to load (${failedLabels.join(", ")}). Please retry.`);
+    }
   }, [isAuthenticated]);
 
   useEffect(() => {
@@ -1570,7 +1733,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
         if (!benchmarkReport && !benchmarkLoading && !autoBenchStartedRef.current) {
           autoBenchStartedRef.current = true;
           setBenchmarkLoading(true);
-          runGuestEvaluationBenchmark(["eval-rag-001"])
+          fetchGuestBenchmarkPreview()
             .then(setBenchmarkReport)
             .catch(() => {})
             .finally(() => setBenchmarkLoading(false));
@@ -1774,13 +1937,129 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
 
     if (isGuest) {
       const gid = getGuestSessionId();
+      const filesArray = Array.from(fileList);
       setGuestUploading(true);
-      try {
-        for (const file of fileList) {
-          const uploaded = await guestUploadDocumentWithProgress(file, gid, chunkStrat);
+
+      // Prepare independent two-phase transfer items immediately
+      const prepared = filesArray.map((file, idx) => {
+        const suffix =
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 8)}`;
+        const clientDocId = `gdoc-${suffix}`;
+        const localId = `guest-upload-${clientDocId}`;
+        const item = createUploadTransferItem({
+          localId,
+          workspaceId: gid,
+          filename: file.name,
+          fileType: formatDocumentTypeLabel(file.name),
+          fileSizeBytes: file.size,
+          strategy: chunkStrat,
+          idempotencyKey: clientDocId,
+        });
+        uploadRetryFileMapRef.current.set(localId, file);
+        return { file, clientDocId, localId, item };
+      });
+      setUploadTransfers((prev) => [...prepared.map((p) => p.item), ...prev]);
+
+      // Open single guest SSE subscription before XHR transfers start so no stage event is missed
+      if (guestSseAbortRef.current) {
+        guestSseAbortRef.current.abort();
+      }
+      const sseController = new AbortController();
+      guestSseAbortRef.current = sseController;
+      void streamGuestDocumentProgressSSE({
+        signal: sseController.signal,
+        idleTimeoutMs: 60000,
+        onEvent: (evt) => {
+          setDocuments((prev) => {
+            const idx = prev.findIndex((d) => d.id === evt.document_id);
+            if (idx === -1) {
+              const matching = prepared.find((p) => p.clientDocId === evt.document_id);
+              const base: ManagedDocument = {
+                id: evt.document_id,
+                workspaceId: gid,
+                filename: evt.filename || matching?.file.name || "guest_doc",
+                fileType: formatDocumentTypeLabel(evt.filename || matching?.file.name || "file"),
+                fileSizeBytes: Number(evt.total_bytes || matching?.file.size || 0),
+                source: "local",
+                totalChunks: Number(evt.total_chunks || 0),
+                processedChunks: Number(evt.processed_chunks || 0),
+                selected: false,
+                strategy: chunkStrat,
+                status: "queued",
+                currentStage: evt.stage,
+                progressPct: typeof evt.progress === "number" ? evt.progress : 5,
+                uploadCompleted: true,
+                statusMessage: evt.message ?? null,
+              };
+              return [applyIngestionProgressEvent(base, evt), ...prev];
+            }
+            return prev.map((d) =>
+              d.id === evt.document_id ? applyIngestionProgressEvent(d, evt) : d
+            );
+          });
+          setTrackedProcessingDocIds((prev) =>
+            prev.includes(evt.document_id) ? prev : [evt.document_id, ...prev]
+          );
+          setDismissedProcessingIds((prev) => prev.filter((id) => id !== evt.document_id));
+        },
+      });
+
+      let firstGuestErr: Error | null = null;
+      const runGuestSingle = async (entry: (typeof prepared)[number]) => {
+        const ctrl = new AbortController();
+        uploadAbortMapRef.current.set(entry.localId, ctrl);
+        try {
+          const uploaded = await guestUploadDocumentWithProgress(entry.file, gid, chunkStrat, {
+            clientDocumentId: entry.clientDocId,
+            signal: ctrl.signal,
+            onProgress: (p) => {
+              setUploadTransfers((prev) =>
+                prev.map((t) =>
+                  t.localId === entry.localId
+                    ? applyUploadTransferProgress(t, p.loadedBytes, p.totalBytes)
+                    : t
+                )
+              );
+              // Once all bytes reach the server, transition smoothly to Phase 2 card
+              if (p.percentage >= 100) {
+                setUploadTransfers((prev) => prev.filter((t) => t.localId !== entry.localId));
+                setDocuments((prev) => {
+                  if (prev.some((d) => d.id === entry.clientDocId)) return prev;
+                  return [
+                    {
+                      id: entry.clientDocId,
+                      workspaceId: gid,
+                      filename: entry.file.name,
+                      fileType: formatDocumentTypeLabel(entry.file.name),
+                      fileSizeBytes: entry.file.size,
+                      source: "local",
+                      totalChunks: 0,
+                      processedChunks: 0,
+                      selected: false,
+                      strategy: chunkStrat,
+                      status: "queued",
+                      currentStage: "document_received",
+                      progressPct: 5,
+                      uploadCompleted: true,
+                      statusMessage: "Upload complete. Starting server ingestion...",
+                    },
+                    ...prev,
+                  ];
+                });
+                setTrackedProcessingDocIds((prev) =>
+                  prev.includes(entry.clientDocId) ? prev : [entry.clientDocId, ...prev]
+                );
+              }
+            },
+          });
           clearCachedDocumentSuggestionsForScope(`guest:${gid}`);
-          setDocuments((prev) => [
-            {
+          setUploadTransfers((prev) => prev.filter((t) => t.localId !== entry.localId));
+          uploadRetryFileMapRef.current.delete(entry.localId);
+          setDocuments((prev) => {
+            const exists = prev.some((d) => d.id === uploaded.document_id);
+            const completedDoc: ManagedDocument = {
               id: uploaded.document_id,
               workspaceId: gid,
               filename: uploaded.filename,
@@ -1794,16 +2073,84 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
               status: "completed",
               currentStage: "ready",
               progressPct: 100,
-            },
-            ...prev,
-          ]);
+              progressIndeterminate: false,
+              uploadCompleted: true,
+              statusMessage: "Successfully indexed and ready for search.",
+            };
+            if (exists) {
+              return prev.map((d) =>
+                d.id === uploaded.document_id ? { ...d, ...completedDoc } : d
+              );
+            }
+            return [completedDoc, ...prev];
+          });
+          setTrackedProcessingDocIds((prev) =>
+            prev.includes(uploaded.document_id) ? prev : [uploaded.document_id, ...prev]
+          );
+        } catch (err: any) {
+          const isAbort = err?.name === "AbortError" || ctrl.signal.aborted;
+          const msg = isAbort ? "Upload cancelled" : err?.message || "Temporary guest file upload failed.";
+          if (!isAbort && !firstGuestErr) {
+            firstGuestErr = err instanceof Error ? err : new Error(msg);
+          }
+          setUploadTransfers((prev) => prev.filter((t) => t.localId !== entry.localId));
+          setDocuments((prev) => {
+            const exists = prev.some((d) => d.id === entry.clientDocId);
+            if (exists) {
+              return prev.map((d) =>
+                d.id === entry.clientDocId
+                  ? {
+                      ...d,
+                      status: isAbort ? "cancelled" : "failed",
+                      errorDetails: isAbort ? null : msg,
+                      progressIndeterminate: false,
+                    }
+                  : d
+              );
+            }
+            return [
+              {
+                id: entry.clientDocId,
+                workspaceId: gid,
+                filename: entry.file.name,
+                fileType: formatDocumentTypeLabel(entry.file.name),
+                fileSizeBytes: entry.file.size,
+                source: "local",
+                totalChunks: 0,
+                processedChunks: 0,
+                selected: false,
+                strategy: chunkStrat,
+                status: isAbort ? "cancelled" : "failed",
+                currentStage: isAbort ? "cancelled" : "failed",
+                progressPct: 0,
+                errorDetails: isAbort ? null : msg,
+              },
+              ...prev,
+            ];
+          });
+          setTrackedProcessingDocIds((prev) =>
+            prev.includes(entry.clientDocId) ? prev : [entry.clientDocId, ...prev]
+          );
+        } finally {
+          uploadAbortMapRef.current.delete(entry.localId);
         }
-      } catch (err: any) {
-        const msg = err.message || "Temporary guest file upload failed.";
-        setGlobalError(msg);
-        if (throwOnError) throw err;
+      };
+
+      try {
+        await Promise.all(prepared.map((entry) => runGuestSingle(entry)));
+        if (firstGuestErr) {
+          const errToReport: Error = firstGuestErr;
+          setGlobalError(errToReport.message);
+          if (throwOnError) throw errToReport;
+        }
       } finally {
         setGuestUploading(false);
+        setTimeout(() => {
+          if (guestSseAbortRef.current === sseController) {
+            sseController.abort();
+            guestSseAbortRef.current = null;
+          }
+        }, 1200);
       }
       return;
     }
@@ -3056,7 +3403,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     setAccount(reconcileAccountTheme(updated).account);
   };
 
-  const handleToggleSidebarCollapse = () => {
+  const handleToggleSidebarCollapse = useCallback(() => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
       try {
@@ -3064,7 +3411,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
       } catch {}
       return next;
     });
-  };
+  }, []);
 
   const handleSearchSessions = useCallback(
     (q: string) => {
@@ -3218,9 +3565,20 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
       />
 
       {/* Right Main Workspace */}
-      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+      <div className="relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+        <AmbientGradient
+          variant={
+            activeTab === "settings"
+              ? "none"
+              : activeTab === "ask"
+              ? activeSession.messages.length === 0
+                ? "primary"
+                : "active"
+              : "minimal"
+          }
+        />
         {/* Compact Mobile-Only Header (< 768px) */}
-        <header className="md:hidden shrink-0 h-14 px-3 grid grid-cols-[40px_minmax(0,1fr)_40px] items-center gap-2 border-b border-[var(--border-subtle)] bg-sidebar/75 backdrop-blur-sm">
+        <header className="relative z-10 md:hidden shrink-0 h-14 px-3 grid grid-cols-[40px_minmax(0,1fr)_40px] items-center gap-2 border-b border-[var(--border-subtle)] bg-sidebar/75 backdrop-blur-sm">
           <button
             type="button"
             onClick={() => setMobileDrawerOpen(true)}
@@ -3259,7 +3617,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
         </header>
 
         {activeTab !== "ask" && (
-          <div className="hidden md:flex h-12 shrink-0 items-center px-6 border-b border-[var(--border-subtle)]">
+          <div className="relative z-10 hidden md:flex h-12 shrink-0 items-center px-6 border-b border-[var(--border-subtle)]">
             <button
               type="button"
               onClick={handleBack}
@@ -3275,7 +3633,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
           <div className="ragvion-banner-enter shrink-0 max-w-4xl w-full mx-auto px-4 pt-3">
             <div className="px-3.5 py-2 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-400 flex items-center gap-2">
               <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>Backend API unreachable on port 8001. Check server status and retry.</span>
+              <span>Backend API unreachable. Check server status and retry.</span>
             </div>
           </div>
         )}
@@ -3295,6 +3653,8 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
         )}
 
         {activeTab === "ask" && (
+          <div className="relative z-10 flex-1 min-h-0 flex flex-col">
+          <ErrorBoundary sectionName="Chat View">
           <UnifiedAskView
             isGuest={isGuest}
             authStatus={authStatus}
@@ -3347,10 +3707,12 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
             userName={account?.name || ""}
             getGuestSessionId={getGuestSessionId}
           />
+          </ErrorBoundary>
+          </div>
         )}
 
         {activeTab === "documents" && (
-          <div key="tab-documents" className="ragvion-view-enter flex-1 min-h-0 overflow-y-auto overscroll-contain">
+          <div key="tab-documents" className="relative z-10 ragvion-view-enter flex-1 min-h-0 overflow-y-auto overscroll-contain">
             {authStatus === "loading" ? (
               <div className="max-w-4xl w-full mx-auto px-5 md:px-10 py-8 space-y-4" aria-label="Restoring documents">
                 <div className="h-8 w-56 rounded ragvion-skeleton" />
@@ -3390,15 +3752,58 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                   <button
                     type="button"
                     onClick={() => guestFileInputRef.current?.click()}
-                    disabled={guestUploading}
                     className="ragvion-card-interactive w-full p-8 rounded-xl border border-dashed border-[var(--border-subtle)] bg-alabaster/60 hover:bg-alabaster flex flex-col items-center gap-2 cursor-pointer"
                   >
-                    {guestUploading ? <Loader2 className="w-6 h-6 animate-spin" /> : <Upload className="w-6 h-6" />}
+                    <Upload className="w-6 h-6" />
                     <span className="text-sm font-semibold text-ink">
-                      {guestUploading ? "Indexing temporary file..." : "Upload Temporary PDF, DOCX, CSV, XLSX, TXT, or MD"}
+                      {guestUploading
+                        ? "Uploading — drop or select more files anytime"
+                        : "Upload Temporary PDF, DOCX, CSV, XLSX, TXT, or MD"}
                     </span>
-                    <span className="text-xs text-muted">Isolated per guest tab &middot; cleared on refresh</span>
+                    <span className="text-xs text-muted">Isolated per guest tab &middot; 30-minute TTL &middot; zero DB persistence</span>
                   </button>
+
+                  {(() => {
+                    const guestTransfers = uploadTransfers.filter((u) => !u.dismissed);
+                    const trackedSet = new Set(trackedProcessingDocIds);
+                    const dismissedSet = new Set(dismissedProcessingIds);
+                    const guestProgressCards = documents.filter(
+                      (d) => !dismissedSet.has(d.id) && (isDocumentActivelyProcessing(d.status) || trackedSet.has(d.id))
+                    );
+                    if (guestTransfers.length === 0 && guestProgressCards.length === 0) return null;
+                    const guestSummary = computeWeightedBatchProgress(guestTransfers, guestProgressCards);
+                    return (
+                      <div className="space-y-2.5 pt-1">
+                        <UploadBatchSummary
+                          summary={guestSummary}
+                          title="Temporary Document Progress"
+                          onDismissCompleted={() => {
+                            for (const doc of guestProgressCards) {
+                              if (doc.status === "completed") {
+                                handleDismissProcessedCard(doc.id);
+                              }
+                            }
+                          }}
+                        >
+                          {guestTransfers.map((item) => (
+                            <UploadTransferCard
+                              key={item.localId}
+                              item={item}
+                              onCancel={handleCancelUploadTransfer}
+                              onDismiss={handleDismissUploadTransfer}
+                            />
+                          ))}
+                          {guestProgressCards.map((doc) => (
+                            <DocumentProcessingCard
+                              key={doc.id}
+                              doc={doc}
+                              onDismiss={handleDismissProcessedCard}
+                            />
+                          ))}
+                        </UploadBatchSummary>
+                      </div>
+                    );
+                  })()}
 
                   {documents.length > 0 && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
@@ -3442,6 +3847,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                 </div>
               </div>
             ) : (
+              <ErrorBoundary sectionName="Documents Vault">
               <VaultView
                 workspaces={workspaces}
                 activeWorkspaceId={activeWorkspaceId}
@@ -3533,6 +3939,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                 onDisconnectDrive={handleDisconnectDrive}
                 onOpenGooglePicker={async (strat) => {
                   setGlobalError(null);
+                  setDriveLiveSyncActive(true);
                   try {
                     const cfg = await getDrivePickerConfig();
                     const picked = await openGoogleDrivePicker(cfg);
@@ -3547,6 +3954,8 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                     }
                   } catch (err: any) {
                     setGlobalError(err.message || "Google Picker failed");
+                  } finally {
+                    setDriveLiveSyncActive(false);
                   }
                 }}
                 onBrowseDriveFolder={async (fid) => {
@@ -3566,6 +3975,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                 }}
                 onBatchImportDriveFiles={async (fids, strat) => {
                   setGlobalError(null);
+                  setDriveLiveSyncActive(true);
                   try {
                     await batchImportGoogleDriveFiles({
                       fileIds: fids,
@@ -3576,6 +3986,8 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                     await refreshDriveFiles();
                   } catch (err: any) {
                     setGlobalError(err?.message || "Google Drive batch import failed");
+                  } finally {
+                    setDriveLiveSyncActive(false);
                   }
                 }}
                 onTestDrive={async (fid) => {
@@ -3600,6 +4012,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                 }}
                 onSyncDrive={async (strat) => {
                   setGlobalError(null);
+                  setDriveLiveSyncActive(true);
                   try {
                     await syncGoogleDrive({
                       folderId: driveFolderId && driveFolderId !== "root" ? driveFolderId : undefined,
@@ -3610,12 +4023,15 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                     await refreshDriveFiles();
                   } catch (err: any) {
                     setGlobalError(err?.message || "Google Drive sync failed");
+                  } finally {
+                    setDriveLiveSyncActive(false);
                   }
                 }}
                 onRefreshDrive={() => refreshDriveFiles()}
                 onImportDriveFile={async (fid, strat) => {
                   setGlobalError(null);
                   setImportingId(fid);
+                  setDriveLiveSyncActive(true);
                   try {
                     await importGoogleDriveFile(fid, strat);
                     if (activeWorkspaceId) setLoadedDocuments(await listDocuments(activeWorkspaceId), activeWorkspaceId);
@@ -3624,17 +4040,20 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                     setGlobalError(err?.message || "Google Drive file import failed");
                   } finally {
                     setImportingId(null);
+                    setDriveLiveSyncActive(false);
                   }
                 }}
                 driveLoading={driveLoading}
                 importingId={importingId}
               />
+              </ErrorBoundary>
             )}
           </div>
         )}
 
         {activeTab === "eval" && (
-          <div key="tab-eval" className="ragvion-view-enter flex-1 min-h-0 overflow-y-auto overscroll-contain">
+          <div key="tab-eval" className="relative z-10 ragvion-view-enter flex-1 min-h-0 overflow-y-auto overscroll-contain">
+            <ErrorBoundary sectionName="Evaluation & Observability">
             <TelemetryView
               isGuest={isGuest}
               stats={stats}
@@ -3800,11 +4219,12 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
               }}
               benchmarkLoading={benchmarkLoading}
             />
+            </ErrorBoundary>
           </div>
         )}
 
         {activeTab === "settings" && (
-          <div key="tab-settings" className="ragvion-view-enter flex-1 min-h-0 overflow-y-auto overscroll-contain">
+          <div key="tab-settings" className="relative z-10 ragvion-view-enter flex-1 min-h-0 overflow-y-auto overscroll-contain">
             {authStatus === "loading" ? (
               <div className="max-w-3xl mx-auto px-5 py-10 space-y-3" aria-label="Restoring account settings">
                 <div className="h-8 w-48 rounded ragvion-skeleton" />
@@ -3821,6 +4241,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                 description="You are currently browsing in ephemeral Guest Mode. Sign in or create an account to manage persistent retrieval defaults, Google Drive credentials, and account settings."
               />
             ) : (
+              <ErrorBoundary sectionName="Account Settings">
               <SettingsView
                 account={account}
                 theme={theme}
@@ -3834,6 +4255,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                 onSavePreferences={handleSavePreferences}
                 onDeleteAccount={handleDeleteAccount}
               />
+              </ErrorBoundary>
             )}
           </div>
         )}

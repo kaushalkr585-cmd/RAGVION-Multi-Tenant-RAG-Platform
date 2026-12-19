@@ -32,3 +32,17 @@ def register_and_login(
     user_id = data["user"]["id"]
     headers = {"Authorization": f"Bearer {token}"}
     return user_id, headers
+
+
+def create_guest_session(
+    client: TestClient,
+    *,
+    new: bool = True,
+) -> Tuple[str, Dict[str, str]]:
+    """Establish a cryptographically signed guest session cookie on client and return (guest_id, csrf_headers)."""
+    res = client.post(f"/api/v1/guest/session?new={'true' if new else 'false'}")
+    assert res.status_code == 200, res.text
+    data = res.json()
+    csrf_headers = {"X-Guest-CSRF": data["csrf_token"]}
+    client.headers.update(csrf_headers)
+    return data["guest_session_id"], csrf_headers

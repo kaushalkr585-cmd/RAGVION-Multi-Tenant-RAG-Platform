@@ -48,7 +48,7 @@ function DynamicGreetingInner({
 
   return (
     <div
-      className="w-full max-w-[720px] mx-auto text-center mb-5 sm:mb-7 md:mb-9 h-[248px] sm:h-[274px] shrink-0 flex flex-col justify-center"
+      className="w-full max-w-[720px] mx-auto text-center mb-3 sm:mb-4 md:mb-5 h-[196px] sm:h-[224px] shrink-0 flex flex-col justify-end pb-2 sm:pb-3"
       data-greeting-initialized={greetingInitialized ? "true" : "false"}
       data-greeting-animation-completed={greetingAnimationCompleted ? "true" : "false"}
       data-greeting-category={greeting?.category ?? "pending"}
@@ -68,15 +68,15 @@ function DynamicGreetingInner({
             }`}
             style={{
               background:
-                "radial-gradient(circle, rgba(128,128,128,0.16) 0%, transparent 70%)",
+                "radial-gradient(circle, var(--ambient-primary) 0%, transparent 72%)",
             }}
           />
           <RagvionLogo showWordmark={false} size="xl" />
         </div>
 
-        <div className="w-full min-w-0 max-w-[600px] mx-auto text-center">
+        <div className="w-full min-w-0 max-w-[620px] mx-auto text-center px-1">
           <h1
-            className="font-display font-light text-[26px] sm:text-3xl md:text-[42px] leading-[1.3] tracking-[-0.02em] text-ink m-0 [overflow-wrap:break-word] [text-wrap:balance] select-text"
+            className="font-display font-light text-[28px] sm:text-[34px] md:text-[44px] leading-[1.22] tracking-[-0.022em] text-ink m-0 [overflow-wrap:break-word] [text-wrap:balance] select-text"
           >
             {!greetingInitialized || !greeting ? (
               "\u00A0"
@@ -99,7 +99,7 @@ function DynamicGreetingInner({
         </div>
 
         <p
-          className={`text-[13.5px] sm:text-[15px] text-secondary font-sans max-w-[520px] mx-auto leading-relaxed m-0 select-text ${
+          className={`text-[13.5px] sm:text-[14.5px] text-secondary/90 font-sans max-w-[520px] mx-auto leading-[1.6] tracking-[-0.005em] m-0 select-text ${
             !greetingInitialized
               ? "opacity-0"
               : shouldAnimate

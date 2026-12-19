@@ -4,6 +4,7 @@ Maintains multi-turn conversation sessions, hydrates from PostgreSQL/SQLite when
 applies sliding window context truncation, and synthesizes context-aware follow-up questions.
 """
 
+from collections import OrderedDict
 import re
 from datetime import datetime, timezone
 from typing import Dict, List, Literal, Optional
@@ -266,17 +267,25 @@ class ConversationMemoryManager:
             ),
         )
 
+    _MAX_CACHED_SESSIONS = 512
+
     def __init__(self, max_turns: Optional[int] = None) -> None:
         settings = get_settings()
         self.max_turns = max_turns or settings.MAX_CONVERSATION_TURNS
-        self._sessions: Dict[str, List[ChatMessage]] = {}
-        self._session_modes: Dict[str, Literal["general_chat", "rag"]] = {}
+        self._sessions: OrderedDict[str, List[ChatMessage]] = OrderedDict()
+        self._session_modes: OrderedDict[str, Literal["general_chat", "rag"]] = OrderedDict()
+
+    def _evict_lru(self, mapping: OrderedDict) -> None:
+        while len(mapping) > self._MAX_CACHED_SESSIONS:
+            mapping.popitem(last=False)
 
     def set_last_mode(
         self, conversation_id: str, mode: Literal["general_chat", "rag"]
     ) -> None:
         """Record the routing mode used in the latest completed turn."""
         self._session_modes[conversation_id] = mode
+        self._session_modes.move_to_end(conversation_id)
+        self._evict_lru(self._session_modes)
 
     def get_last_mode(
         self, conversation_id: str

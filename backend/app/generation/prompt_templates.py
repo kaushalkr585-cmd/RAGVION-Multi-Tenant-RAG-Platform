@@ -4,6 +4,7 @@ Provides strict system instructions, XML structural isolation delimiters to prev
 prompt injection, and indirect-injection-sanitized context assembly utilities.
 """
 
+import re
 from typing import List
 from app.guardrails.input_guard import InputGuardrail
 from app.schemas.chat import RetrievedChunk
@@ -163,6 +164,22 @@ GENERAL AI MODE RULES:
 DEFAULT_MAX_CONTEXT_CHARS = 14000
 
 
+_BOUNDARY_XML_TAG_RE = re.compile(
+    r"<\s*/?\s*(retrieved_context|user_query|system_instructions|system|source|selected_text_context|actual_user_question)\b[^>]*>",
+    flags=re.IGNORECASE,
+)
+
+
+def _escape_boundary_tags(text: str) -> str:
+    """Escape XML tags matching prompt-isolation delimiters without mangling ordinary prose."""
+    if not text:
+        return text
+    return _BOUNDARY_XML_TAG_RE.sub(
+        lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
+        text,
+    )
+
+
 def format_context_passages(
     chunks: List[RetrievedChunk],
     max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
@@ -172,6 +189,8 @@ def format_context_passages(
     Preserves highest-ranked chunks in full and only trims lower-ranked tail chunks if
     exceeding `max_context_chars`, never dropping source metadata or middle numbers silently.
     """
+    from xml.sax.saxutils import escape
+
     if not chunks:
         return "<retrieved_context>\nNo relevant context passages were found.\n</retrieved_context>"
 
@@ -180,8 +199,12 @@ def format_context_passages(
     for idx, chunk in enumerate(chunks, start=1):
         # Neutralize any suspected indirect prompt injection embedded in document text
         clean_text, _ = InputGuardrail.sanitize_context_text(chunk.text.strip())
-        page_attr = f' page="{chunk.page_number}"' if chunk.page_number else ""
-        header = f'<source id="{idx}" file="{chunk.filename}"{page_attr}>'
+        clean_text = _escape_boundary_tags(clean_text)
+        raw_filename = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", str(chunk.filename or "document")).strip()
+        clean_filename, _ = InputGuardrail.sanitize_context_text(raw_filename)
+        safe_filename = escape(clean_filename, {'"': "&quot;", "'": "&apos;"})
+        page_attr = f' page="{int(chunk.page_number)}"' if chunk.page_number else ""
+        header = f'<source id="{idx}" file="{safe_filename}"{page_attr}>'
         overhead = len(header) + len("\n\n</source>") + 4
         if len(clean_text) + overhead > remaining_chars:
             if idx == 1:
@@ -204,10 +227,11 @@ def format_context_passages(
 
 def build_rag_user_prompt(query: str, context: str) -> str:
     """Format the final user message isolating retrieved context and user query."""
+    safe_query = _escape_boundary_tags(query)
     return f"""{context}
 
 <user_query>
-{query}
+{safe_query}
 </user_query>
 
 Response:"""
@@ -215,8 +239,9 @@ Response:"""
 
 def build_selected_context_query(question: str, selected_context: str | None) -> str:
     """Wrap selected text as escaped, untrusted context distinct from the question."""
+    safe_question = _escape_boundary_tags(question)
     if not selected_context:
-        return question
+        return safe_question
     from xml.sax.saxutils import escape
 
     safe_context = escape(selected_context)
@@ -225,7 +250,7 @@ def build_selected_context_query(question: str, selected_context: str | None) ->
         f"{safe_context}\n"
         "</selected_text_context>\n\n"
         "<actual_user_question>\n"
-        f"{question}\n"
+        f"{safe_question}\n"
         "</actual_user_question>"
     )
 

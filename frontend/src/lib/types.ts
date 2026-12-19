@@ -42,6 +42,7 @@ export interface WorkspaceItem {
 
 export interface RagvionPreferences {
   theme: ThemeMode;
+  accent_color?: string;
   default_retrieval_strategy: RetrievalStrategy;
   default_query_mode: QueryMode;
   default_chunking_strategy: ChunkingStrategy;
@@ -116,6 +117,9 @@ export interface ManagedDocument {
   status: DocumentLifecycleStatus;
   currentStage?: string | null;
   progressPct: number;
+  progressIndeterminate?: boolean;
+  statusMessage?: string | null;
+  uploadCompleted?: boolean;
   retryCount?: number;
   jobId?: string | null;
   errorDetails?: string | null;
@@ -731,6 +735,7 @@ export interface DocumentPreviewResponse {
   kind: "pdf" | "docx" | "markdown" | "text" | "table" | "unsupported";
   total_pages?: number | null;
   pdf_base64?: string;
+  stream_binary?: boolean;
   blocks?: DocxPreviewBlock[];
   content?: string;
   total_chars?: number;

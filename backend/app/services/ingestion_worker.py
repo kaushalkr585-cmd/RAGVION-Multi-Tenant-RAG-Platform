@@ -148,20 +148,18 @@ def is_retryable_ingestion_error(exc: Exception) -> bool:
 
 
 def recover_stale_ingestion_jobs(*, startup: bool = False) -> int:
-    """Re-queue abandoned processing jobs or orphaned pending documents after crashes/restarts."""
+    """Re-queue expired worker leases safely without stealing live healthy workers' jobs."""
     now = _utcnow()
     recovered = 0
     with SessionLocal() as db:
-        stale_condition = (
-            (DocumentIngestionJobRecord.status == "processing")
-            if startup
-            else and_(
-                DocumentIngestionJobRecord.status == "processing",
-                or_(
-                    DocumentIngestionJobRecord.lease_expires_at.is_(None),
-                    DocumentIngestionJobRecord.lease_expires_at < now,
-                ),
-            )
+        # Always respect lease_expires_at (even when startup=True) so rolling restarts/replicas
+        # never hijack active healthy workers renewing their heartbeats.
+        stale_condition = and_(
+            DocumentIngestionJobRecord.status == "processing",
+            or_(
+                DocumentIngestionJobRecord.lease_expires_at.is_(None),
+                DocumentIngestionJobRecord.lease_expires_at < now,
+            ),
         )
         stale_jobs = db.query(DocumentIngestionJobRecord).filter(stale_condition).all()
         for job in stale_jobs:
@@ -434,13 +432,17 @@ async def _heartbeat_loop(job_id: str, worker_id: str, done_evt: asyncio.Event) 
 async def ingestion_worker_loop(worker_id: str, stop: asyncio.Event) -> None:
     """Async worker loop claiming and executing document ingestion jobs without blocking the event loop."""
     settings = get_settings()
-    poll_interval = max(0.2, float(settings.INGESTION_QUEUE_POLL_SECONDS))
+    base_poll = max(0.2, float(settings.INGESTION_QUEUE_POLL_SECONDS))
+    max_poll = max(base_poll, float(getattr(settings, "INGESTION_IDLE_POLL_MAX_SECONDS", 30.0)))
+    current_poll = base_poll
     while not stop.is_set():
         try:
             claimed = await asyncio.to_thread(claim_next_ingestion_job, worker_id)
             if claimed is None:
-                await _wait_for_wakeup(stop, timeout=poll_interval)
+                await _wait_for_wakeup(stop, timeout=current_poll)
+                current_poll = min(max_poll, current_poll * 2.0)
                 continue
+            current_poll = base_poll
             job_id, doc_id = claimed
             done_evt = asyncio.Event()
             hb_task = asyncio.create_task(_heartbeat_loop(job_id, worker_id, done_evt))
@@ -457,14 +459,14 @@ async def ingestion_worker_loop(worker_id: str, stop: asyncio.Event) -> None:
         except Exception:
             logger.exception("Document ingestion worker iteration failed", extra={"worker_id": worker_id})
             try:
-                await asyncio.wait_for(stop.wait(), timeout=1.0)
+                await asyncio.wait_for(stop.wait(), timeout=min(max_poll, 2.0))
             except asyncio.TimeoutError:
                 pass
 
 
 async def ingestion_lease_reaper(stop: asyncio.Event) -> None:
     """Periodically recover expired document ingestion leases."""
-    interval = max(15.0, get_settings().INGESTION_WORKER_LEASE_SECONDS / 3)
+    interval = max(40.0, get_settings().INGESTION_WORKER_LEASE_SECONDS / 3)
     while not stop.is_set():
         try:
             await asyncio.to_thread(recover_stale_ingestion_jobs, startup=False)

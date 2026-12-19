@@ -54,6 +54,13 @@ const config: Config = {
         secondary: "var(--ink-secondary)",
         muted: "var(--ink-muted)",
         obsidian: "var(--obsidian)",
+        accent: {
+          DEFAULT: "var(--accent-primary)",
+          hover: "var(--accent-hover)",
+          fg: "var(--accent-foreground)",
+          subtle: "var(--accent-subtle)",
+          border: "var(--accent-border)",
+        },
       },
       boxShadow: {
         capsule:

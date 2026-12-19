@@ -716,29 +716,31 @@ export function UnifiedAskView({
               </div>
             )}
 
-            <PromptCapsule
-              documentsLoading={documentsLoading}
-              query={query}
-              onChangeQuery={onChangeQuery}
-              onSubmit={() => handleUserSubmit()}
-              onStop={onStopGeneration}
-              isLoading={isLoading}
-              selectedFiles={selectedFiles}
-              onOpenVault={onOpenDocuments}
-              onOpenGoogleDrive={onOpenDocuments}
-              onUploadLocalFiles={onUploadLocalFiles}
-              onToggleFile={onToggleDocument}
-              onSelectDocument={(doc) => setPreviewDoc(doc)}
-              strategy={strategy}
-              onChangeStrategy={onChangeStrategy}
-              queryMode={queryMode}
-              onChangeQueryMode={onChangeQueryMode}
-              knowledgeMode={knowledgeMode}
-              onChangeKnowledgeMode={onChangeKnowledgeMode}
-              topK={topK}
-              onChangeTopK={onChangeTopK}
-              placeholder={selectedContext ? "Ask anything about this selection..." : undefined}
-            />
+            <div className="ragvion-prompt-aura w-full max-w-[720px] flex justify-center">
+              <PromptCapsule
+                documentsLoading={documentsLoading}
+                query={query}
+                onChangeQuery={onChangeQuery}
+                onSubmit={() => handleUserSubmit()}
+                onStop={onStopGeneration}
+                isLoading={isLoading}
+                selectedFiles={selectedFiles}
+                onOpenVault={onOpenDocuments}
+                onOpenGoogleDrive={onOpenDocuments}
+                onUploadLocalFiles={onUploadLocalFiles}
+                onToggleFile={onToggleDocument}
+                onSelectDocument={(doc) => setPreviewDoc(doc)}
+                strategy={strategy}
+                onChangeStrategy={onChangeStrategy}
+                queryMode={queryMode}
+                onChangeQueryMode={onChangeQueryMode}
+                knowledgeMode={knowledgeMode}
+                onChangeKnowledgeMode={onChangeKnowledgeMode}
+                topK={topK}
+                onChangeTopK={onChangeTopK}
+                placeholder={selectedContext ? "Ask anything about this selection..." : undefined}
+              />
+            </div>
 
             {/* Hybrid Context-Aware Suggestions */}
             <section
@@ -810,7 +812,7 @@ export function UnifiedAskView({
                       )}
                     </div>
                   )}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {documentSuggestions.slice(0, 5).map((chip, idx) => {
                       const matchedItem =
                         documentSuggestionItems[idx]?.question === chip
@@ -828,9 +830,9 @@ export function UnifiedAskView({
                           key={`${suggestionMode}-doc-${idx}-${chip.slice(0, 24)}`}
                           type="button"
                           onClick={() => handleUserSubmit(chip, provenance)}
-                          className="ragvion-card-interactive ragvion-section-reveal group w-full rounded-xl bg-paper/70 hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] px-3.5 py-2.5 text-left cursor-pointer select-none"
+                          className="ragvion-card-interactive ragvion-section-reveal group w-full rounded-xl bg-paper/75 dark:bg-white/[0.03] hover:bg-[var(--surface-hover)]/85 dark:hover:bg-white/[0.06] backdrop-blur-[2px] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] px-4 py-3 text-left transition-[border-color,background-color,transform] duration-200 cursor-pointer select-none"
                         >
-                          <span className="block text-[12.5px] leading-snug text-secondary group-hover:text-ink line-clamp-2">
+                          <span className="block text-[12.5px] leading-snug text-ink/80 group-hover:text-ink line-clamp-2">
                             {chip}
                           </span>
                         </button>
@@ -854,18 +856,18 @@ export function UnifiedAskView({
                       <RefreshCw className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {emptySuggestions.map((item) => (
                       <button
                         key={item.id}
                         type="button"
                         onClick={() => handleUserSubmit(item.text)}
-                        className="ragvion-card-interactive ragvion-section-reveal group w-full rounded-xl bg-paper/70 hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] px-3.5 py-2.5 text-left cursor-pointer select-none"
+                        className="ragvion-card-interactive ragvion-section-reveal group w-full rounded-xl bg-paper/75 dark:bg-white/[0.03] hover:bg-[var(--surface-hover)]/85 dark:hover:bg-white/[0.06] backdrop-blur-[2px] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] px-4 py-3 text-left transition-[border-color,background-color,transform] duration-200 cursor-pointer select-none"
                       >
-                        <span className="block text-[10.5px] font-medium text-muted mb-0.5 truncate">
+                        <span className="block text-[10.5px] font-medium text-muted group-hover:text-secondary mb-1 truncate tracking-[0.01em] transition-colors">
                           {item.categoryLabel}
                         </span>
-                        <span className="block text-[12.5px] leading-snug text-secondary group-hover:text-ink line-clamp-2">
+                        <span className="block text-[12.5px] leading-snug text-ink/85 group-hover:text-ink line-clamp-2 transition-colors">
                           {item.text}
                         </span>
                       </button>

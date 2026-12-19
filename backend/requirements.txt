@@ -1,8 +1,9 @@
 # Runtime dependencies. Exact direct pins make image rebuilds repeatable; update
 # these deliberately, then run the backend test and container verification jobs.
+# Optional extras (install when enabling PDF tables/OCR or Langfuse cloud export):
+#   PyMuPDF, pytesseract, Pillow, langfuse
 alembic==1.18.4
 bcrypt==5.0.0
-cloudinary==1.46.3
 cryptography==50.0.0
 email-validator==2.3.0
 fastapi==0.162.0

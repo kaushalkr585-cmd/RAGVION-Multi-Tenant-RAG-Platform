@@ -8,17 +8,78 @@ of large documents up to 50 MB - 200 MB+.
 import csv
 import io
 import os
+import re
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple, Union
+import zipfile
 from docx import Document as DocxDocument
+from docx.table import Table
+from docx.text.paragraph import Paragraph
 import openpyxl
 from pypdf import PdfReader
 
-from app.core.errors import DocumentParsingError, InvalidFileTypeError
+from app.core.config import get_settings
+from app.core.errors import DocumentParsingError, FileSizeLimitError, InvalidFileTypeError
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".markdown", ".csv", ".xlsx"}
 
 FileInputType = Union[bytes, str, Path]
+
+
+def validate_zip_archive_safety(
+    filename: str,
+    file_bytes: Optional[bytes] = None,
+    file_path: Optional[Union[str, Path]] = None,
+) -> None:
+    """Validate OOXML (.docx/.xlsx) ZIP central directory against ZIP bombs, path traversal, and corruption."""
+    settings = get_settings()
+    max_uncompressed = int(getattr(settings, "MAX_OOXML_UNCOMPRESSED_BYTES", 150 * 1024 * 1024))
+    max_entries = int(getattr(settings, "MAX_OOXML_ENTRY_COUNT", 10000))
+    max_ratio = float(getattr(settings, "MAX_OOXML_COMPRESSION_RATIO", 100.0))
+
+    source = str(file_path) if file_path is not None else io.BytesIO(file_bytes or b"")
+    try:
+        with zipfile.ZipFile(source, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > max_entries:
+                raise DocumentParsingError(
+                    f"Archive '{filename}' contains {len(infos)} entries, exceeding maximum allowed ({max_entries})."
+                )
+            total_uncompressed = 0
+            total_compressed = 0
+            for info in infos:
+                entry_name = info.filename or ""
+                if entry_name.startswith(("/", "\\")) or ".." in Path(entry_name).parts:
+                    raise DocumentParsingError(
+                        f"Archive '{filename}' contains unsafe entry path '{entry_name}'."
+                    )
+                if info.flag_bits & 0x1:
+                    raise DocumentParsingError(
+                        f"Archive '{filename}' contains encrypted entries and cannot be processed."
+                    )
+                total_uncompressed += max(0, int(info.file_size))
+                total_compressed += max(0, int(info.compress_size))
+                if total_uncompressed > max_uncompressed:
+                    raise FileSizeLimitError(
+                        f"Archive '{filename}' uncompressed contents exceed maximum allowed limit "
+                        f"({max_uncompressed / (1024 * 1024):.1f} MB)."
+                    )
+            if total_uncompressed > (10 * 1024 * 1024):
+                denom = max(1, total_compressed)
+                ratio = total_uncompressed / denom
+                if ratio > max_ratio:
+                    raise DocumentParsingError(
+                        f"Archive '{filename}' suspicious compression ratio ({ratio:.1f}:1) rejected as potential ZIP bomb."
+                    )
+    except (DocumentParsingError, FileSizeLimitError):
+        raise
+    except zipfile.BadZipFile as exc:
+        raise DocumentParsingError(
+            f"File '{filename}' is not a valid ZIP/OOXML container: {exc}"
+        ) from exc
 
 
 def validate_file_content(
@@ -54,6 +115,7 @@ def validate_file_content(
     elif lower.endswith((".docx", ".xlsx")):
         if not header_bytes.startswith(b"PK\x03\x04"):
             raise DocumentParsingError(f"File '{filename}' does not appear to be a valid Office Open XML container.")
+        validate_zip_archive_safety(filename=filename, file_bytes=file_bytes, file_path=file_path)
     elif lower.endswith((".txt", ".md", ".markdown", ".csv")):
         if b"\x00" in header_bytes[:4096]:
             raise DocumentParsingError(f"Text/CSV file '{filename}' contains unexpected null binary bytes.")
@@ -74,7 +136,99 @@ class BaseParser:
 
 
 class PDFParser(BaseParser):
-    """Extracts text from PDF documents page by page using pypdf."""
+    """Extracts text and tables page-by-page with optional OCR fallback for scanned pages."""
+
+    @staticmethod
+    def _ocr_page_with_fitz(fitz_page: object) -> str:
+        """Render a single scanned/low-text PDF page and run OCR if pytesseract/Tesseract are ready."""
+        try:
+            import pytesseract
+            from PIL import Image
+        except ImportError:
+            return ""
+        try:
+            pix = fitz_page.get_pixmap(dpi=200)  # type: ignore[attr-defined]
+            img = Image.open(io.BytesIO(pix.tobytes("png")))
+            text = pytesseract.image_to_string(img) or ""
+            return text.strip()
+        except Exception as exc:
+            logger.debug("Optional PDF page OCR skipped/unavailable: %s", exc)
+            return ""
+
+    @staticmethod
+    def _format_table_markdown(rows: List[List[Optional[str]]]) -> str:
+        cleaned_rows: List[List[str]] = []
+        for row in rows:
+            cleaned = [
+                re.sub(r"\s+", " ", str(cell or "")).strip()
+                for cell in row
+            ]
+            if any(cleaned):
+                cleaned_rows.append(cleaned)
+        if not cleaned_rows:
+            return ""
+        max_cols = max(len(r) for r in cleaned_rows)
+        padded = [r + [""] * (max_cols - len(r)) for r in cleaned_rows]
+        lines = [" | ".join(padded[0])]
+        if len(padded) > 1:
+            lines.append(" | ".join(["---"] * max_cols))
+            for r in padded[1:]:
+                lines.append(" | ".join(r))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _extract_fitz_page_content(fitz_page: object) -> str:
+        """Extract page text preserving tables as Markdown WITHOUT duplicating table text twice."""
+        table_blocks: List[str] = []
+        table_bboxes: List[tuple[float, float, float, float]] = []
+        if hasattr(fitz_page, "find_tables"):
+            try:
+                finder = fitz_page.find_tables()  # type: ignore[attr-defined]
+                for tbl in getattr(finder, "tables", []) or []:
+                    extracted_rows = tbl.extract() or []
+                    md_table = PDFParser._format_table_markdown(extracted_rows)
+                    if md_table:
+                        table_blocks.append(md_table)
+                        bbox = getattr(tbl, "bbox", None)
+                        if bbox and len(bbox) == 4:
+                            table_bboxes.append(tuple(float(v) for v in bbox))
+            except Exception:
+                pass
+
+        if table_bboxes and hasattr(fitz_page, "get_text"):
+            try:
+                # Filter out text blocks whose center lies inside a detected table bounding box
+                blocks = fitz_page.get_text("blocks") or []  # type: ignore[attr-defined]
+                prose_parts: List[str] = []
+                for blk in blocks:
+                    if len(blk) < 5:
+                        continue
+                    bx0, by0, bx1, by1, btext = blk[0], blk[1], blk[2], blk[3], str(blk[4] or "").strip()
+                    if not btext:
+                        continue
+                    cx, cy = (bx0 + bx1) / 2.0, (by0 + by1) / 2.0
+                    in_table = any(
+                        tx0 - 2.0 <= cx <= tx1 + 2.0 and ty0 - 2.0 <= cy <= ty1 + 2.0
+                        for tx0, ty0, tx1, ty1 in table_bboxes
+                    )
+                    if not in_table:
+                        prose_parts.append(btext)
+                base_text = "\n\n".join(prose_parts).strip()
+            except Exception:
+                base_text = (fitz_page.get_text("text") or "").strip()  # type: ignore[attr-defined]
+        else:
+            base_text = (fitz_page.get_text("text") or "").strip()  # type: ignore[attr-defined]
+
+        if table_blocks and base_text:
+            return f"{base_text}\n\n" + "\n\n".join(table_blocks)
+        if table_blocks:
+            return "\n\n".join(table_blocks)
+        return base_text
+
+    def _run_optional_ocr(self, fitz_doc: Optional[object], page_index: int) -> str:
+        if fitz_doc is not None:
+            return self._ocr_page_with_fitz(fitz_doc[page_index])  # type: ignore[index]
+        return ""
 
     def parse(
         self,
@@ -82,33 +236,75 @@ class PDFParser(BaseParser):
         filename: str,
         progress_callback: Optional[Callable[[int, int], None]] = None,
     ) -> Tuple[str, Optional[int], Dict[int, str]]:
+        settings = get_settings()
+        ocr_enabled = bool(getattr(settings, "PDF_OCR_ENABLED", True))
+        min_page_chars = int(getattr(settings, "PDF_OCR_MIN_PAGE_CHARS", 30))
+        max_ocr_pages = int(getattr(settings, "PDF_OCR_MAX_PAGES", 25))
+
+        fitz_doc = None
+        reader = None
         try:
-            if isinstance(file_input, (str, Path)):
-                reader = PdfReader(str(file_input))
-            else:
-                reader = PdfReader(io.BytesIO(file_input))
+            try:
+                import fitz  # type: ignore
 
-            if getattr(reader, "is_encrypted", False):
-                raise DocumentParsingError(
-                    f"PDF file '{filename}' is encrypted or password-protected and cannot be indexed."
+                fitz_doc = (
+                    fitz.open(str(file_input))
+                    if isinstance(file_input, (str, Path))
+                    else fitz.open(stream=file_input, filetype="pdf")
                 )
+                if getattr(fitz_doc, "needs_pass", False):
+                    raise DocumentParsingError(
+                        f"PDF file '{filename}' is encrypted or password-protected and cannot be indexed."
+                    )
+                total_pages = len(fitz_doc)
+            except DocumentParsingError:
+                raise
+            except Exception:
+                fitz_doc = None
 
-            total_pages = len(reader.pages)
+            if fitz_doc is None:
+                if isinstance(file_input, (str, Path)):
+                    reader = PdfReader(str(file_input))
+                else:
+                    reader = PdfReader(io.BytesIO(file_input))
+                if getattr(reader, "is_encrypted", False):
+                    raise DocumentParsingError(
+                        f"PDF file '{filename}' is encrypted or password-protected and cannot be indexed."
+                    )
+                total_pages = len(reader.pages)
+
             if total_pages == 0:
                 raise DocumentParsingError(f"PDF file '{filename}' contains 0 pages.")
 
             page_texts: Dict[int, str] = {}
             full_text_parts: List[str] = []
             page_errors = 0
+            ocr_pages_used = 0
             report_every = max(1, total_pages // 8)
 
-            for idx, page in enumerate(reader.pages):
+            for idx in range(total_pages):
                 page_num = idx + 1
+                extracted = ""
                 try:
-                    extracted = page.extract_text() or ""
-                except Exception as page_exc:
+                    if fitz_doc is not None:
+                        extracted = self._extract_fitz_page_content(fitz_doc[idx])
+                    elif reader is not None:
+                        extracted = reader.pages[idx].extract_text() or ""
+                except Exception:
                     page_errors += 1
                     extracted = ""
+
+                compact_len = len("".join(extracted.split()))
+                if compact_len < min_page_chars and ocr_enabled and ocr_pages_used < max_ocr_pages:
+                    ocr_pages_used += 1
+                    ocr_text = self._run_optional_ocr(fitz_doc, idx)
+                    if ocr_text and len("".join(ocr_text.split())) > compact_len:
+                        extracted = (
+                            f"{extracted.strip()}\n\n{ocr_text}".strip()
+                            if extracted.strip()
+                            else ocr_text
+                        )
+
                 page_texts[page_num] = extracted
                 if extracted.strip():
                     full_text_parts.append(extracted)
@@ -124,7 +320,8 @@ class PDFParser(BaseParser):
                         f"PDF file '{filename}' appears corrupted and could not be extracted."
                     )
                 raise DocumentParsingError(
-                    f"PDF file '{filename}' contains no extractable text (it may be scanned or image-only)."
+                    f"PDF file '{filename}' contains no extractable text (it may be scanned or image-only, "
+                    "and OCR did not recover readable content)."
                 )
 
             full_text = "\n\n".join(full_text_parts)
@@ -134,33 +331,57 @@ class PDFParser(BaseParser):
             if isinstance(e, DocumentParsingError):
                 raise e
             raise DocumentParsingError(f"Failed to parse PDF '{filename}': {str(e)}") from e
+        finally:
+            if fitz_doc is not None:
+                try:
+                    fitz_doc.close()
+                except Exception:
+                    pass
 
 
 class DocxParser(BaseParser):
-    """Extracts text and table content from Microsoft Word DOCX files."""
+    """Extracts paragraphs and tables from Microsoft Word DOCX files in true document reading order."""
 
     def parse(self, file_input: FileInputType, filename: str) -> Tuple[str, Optional[int], Dict[int, str]]:
         try:
             if isinstance(file_input, (str, Path)):
+                validate_zip_archive_safety(filename=filename, file_path=file_input)
                 doc = DocxDocument(str(file_input))
             else:
+                validate_zip_archive_safety(filename=filename, file_bytes=file_input)
                 doc = DocxDocument(io.BytesIO(file_input))
 
             parts: List[str] = []
-            for p in doc.paragraphs:
-                text = p.text.strip()
-                if text:
-                    parts.append(text)
-
-            for table in doc.tables:
-                for row in table.rows:
-                    row_cells = [cell.text.strip() for cell in row.cells if cell.text.strip()]
-                    if row_cells:
-                        parts.append(" | ".join(row_cells))
+            for child in doc.element.body:
+                tag = child.tag or ""
+                if tag.endswith("}p"):
+                    para = Paragraph(child, doc)
+                    text = para.text.strip()
+                    if text:
+                        parts.append(text)
+                elif tag.endswith("}tbl"):
+                    table = Table(child, doc)
+                    for row in table.rows:
+                        seen_cells: set[int] = set()
+                        row_cells: List[str] = []
+                        for cell in row.cells:
+                            tc_id = id(cell._tc)
+                            if tc_id in seen_cells:
+                                continue
+                            seen_cells.add(tc_id)
+                            cell_text = re.sub(r"\s+", " ", cell.text).strip()
+                            if cell_text:
+                                row_cells.append(cell_text)
+                        if row_cells:
+                            parts.append(" | ".join(row_cells))
 
             full_text = "\n\n".join(parts)
+            if not full_text.strip():
+                raise DocumentParsingError(f"DOCX document '{filename}' contains no extractable text.")
             return full_text, None, {1: full_text}
 
+        except (DocumentParsingError, FileSizeLimitError):
+            raise
         except Exception as e:
             raise DocumentParsingError(f"Failed to parse DOCX '{filename}': {str(e)}") from e
 
@@ -233,7 +454,12 @@ class XLSXParser(BaseParser):
 
     def parse(self, file_input: FileInputType, filename: str) -> Tuple[str, Optional[int], Dict[int, str]]:
         try:
-            source = str(file_input) if isinstance(file_input, (str, Path)) else io.BytesIO(file_input)
+            if isinstance(file_input, (str, Path)):
+                validate_zip_archive_safety(filename=filename, file_path=file_input)
+                source = str(file_input)
+            else:
+                validate_zip_archive_safety(filename=filename, file_bytes=file_input)
+                source = io.BytesIO(file_input)
             wb = openpyxl.load_workbook(source, read_only=True, data_only=True)
             sheet_texts: Dict[int, str] = {}
             all_sections: List[str] = []

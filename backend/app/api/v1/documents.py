@@ -13,7 +13,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 import anyio
 from sqlalchemy.orm import Session
 
@@ -28,7 +28,7 @@ from app.chunking.benchmark import BenchmarkReport, ChunkingBenchmark
 from app.chunking.factory import ChunkingStrategy
 from app.core.config import Settings, get_settings
 from app.core.errors import AppException, FileSizeLimitError
-from app.core.security import get_current_user, record_audit_event
+from app.core.security import get_current_user, get_current_user_detached, record_audit_event
 from app.db.database import get_db
 from app.db.models import DocumentIngestionJobRecord, DocumentRecord, User
 from app.embeddings.fastembed_bge import FastEmbedBGEProvider
@@ -53,12 +53,17 @@ from app.services.document_ingestion import (
     delete_stored_file,
     enqueue_document_ingestion_job,
     ensure_document_bm25_synced,
+    ensure_documents_bm25_synced_batch,
     process_document_lifecycle,
     purge_document_vectors_and_chunks,
     resolve_user_workspace,
     sanitize_filename,
     stream_upload_file,
     to_document_record_out,
+)
+from app.services.ingestion_progress import (
+    get_ingestion_progress_bus,
+    publish_document_progress,
 )
 from app.services.ingestion_worker import signal_ingestion_worker
 from app.services.document_preview import (
@@ -96,7 +101,8 @@ async def list_documents(
         DocumentRecord.is_deleted.is_(False),
     )
     if workspace_id:
-        query = query.filter(DocumentRecord.workspace_id == workspace_id)
+        verified_ws = resolve_user_workspace(db, current_user.id, workspace_id, strict=True)
+        query = query.filter(DocumentRecord.workspace_id == verified_ws)
     rows = (
         query.order_by(DocumentRecord.created_at.desc())
         .offset(offset)
@@ -115,9 +121,7 @@ async def list_documents(
         for job in job_rows:
             if job.document_id not in job_map:
                 job_map[job.document_id] = job
-        for r in rows:
-            if r.status == "completed":
-                ensure_document_bm25_synced(db, r, bm25_index)
+        ensure_documents_bm25_synced_batch(db, rows, bm25_index)
     return [to_document_record_out(r, job_map.get(r.id)) for r in rows]
 
 
@@ -162,7 +166,10 @@ async def upload_document(
     """Receive document upload via stream, validate bytes, persist DB record + original file, and index or queue."""
     settings = get_settings()
     filename = file.filename or "uploaded_document"
-    resolved_ws = resolve_user_workspace(db, current_user.id, workspace_id or workspace_id_form)
+    raw_ws = workspace_id or workspace_id_form
+    resolved_ws = resolve_user_workspace(
+        db, current_user.id, raw_ws, strict=bool(raw_ws)
+    )
     eff_chunk_size = chunk_size or settings.DEFAULT_CHUNK_SIZE
     eff_chunk_overlap = chunk_overlap if chunk_overlap is not None else settings.DEFAULT_CHUNK_OVERLAP
     clean_idem = idempotency_key.strip()[:128] if idempotency_key and idempotency_key.strip() else None
@@ -306,6 +313,20 @@ async def upload_document(
 
     if async_process:
         job_row = enqueue_document_ingestion_job(db, doc_row, idempotency_key=clean_idem)
+        publish_document_progress(
+            scope_key=f"user:{current_user.id}",
+            document_id=doc_row.id,
+            filename=filename,
+            user_id=current_user.id,
+            workspace_id=resolved_ws,
+            phase="ingestion",
+            status="queued",
+            stage="document_received",
+            progress=5,
+            message="Document received on server. Queued for processing...",
+            loaded_bytes=file_size,
+            total_bytes=file_size,
+        )
         signal_ingestion_worker()
         payload = IngestionResponse(
             document_id=doc_row.id,
@@ -322,14 +343,21 @@ async def upload_document(
         )
         return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload.model_dump())
 
-    resp, err = process_document_lifecycle(
-        doc_id=doc_row.id,
-        file_bytes=None,
-        ingestion=ingestion,
-        embedder=embedder,
-        vector_store=vector_store,
-        bm25_index=bm25_index,
-        file_path=str(target_path),
+    doc_id_to_process = doc_row.id
+    storage_path_to_process = str(target_path)
+    # Release request DB session before process_document_lifecycle opens its own SessionLocal()
+    db.close()
+
+    resp, err = await anyio.to_thread.run_sync(
+        lambda: process_document_lifecycle(
+            doc_id=doc_id_to_process,
+            file_bytes=None,
+            ingestion=ingestion,
+            embedder=embedder,
+            vector_store=vector_store,
+            bm25_index=bm25_index,
+            file_path=storage_path_to_process,
+        )
     )
     if err or not resp:
         raise HTTPException(
@@ -408,15 +436,47 @@ async def get_documents_status_batch(
             if job.document_id not in job_map:
                 job_map[job.document_id] = job
 
+    ensure_documents_bm25_synced_batch(db, list(doc_by_id.values()), bm25_index)
     statuses: List[DocumentStatusOut] = []
     for doc_id in unique_ids:
         doc_row = doc_by_id.get(doc_id)
         if not doc_row:
             continue
-        if doc_row.status == "completed":
-            ensure_document_bm25_synced(db, doc_row, bm25_index)
         statuses.append(build_document_status_out(doc_row, job_map.get(doc_row.id)))
     return BatchDocumentStatusResponse(statuses=statuses)
+
+
+@router.get(
+    "/progress/stream",
+    summary="Stream real-time document upload and ingestion progress via SSE",
+)
+async def stream_document_progress(
+    workspace_id: Optional[str] = Query(default=None),
+    document_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user_detached),
+) -> StreamingResponse:
+    """Push real-time tenant-isolated ingestion progress events without holding a DB session open."""
+    verified_ws: Optional[str] = None
+    if workspace_id:
+        from app.db.database import SessionLocal
+
+        with SessionLocal() as short_db:
+            verified_ws = resolve_user_workspace(short_db, current_user.id, workspace_id, strict=True)
+
+    bus = get_ingestion_progress_bus()
+    return StreamingResponse(
+        bus.stream_sse(
+            scope_key=f"user:{current_user.id}",
+            workspace_id=verified_ws,
+            document_id=document_id,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post(
@@ -468,6 +528,19 @@ async def cancel_document_ingestion(
         latest_job.lease_expires_at = None
         latest_job.error_message = "Ingestion cancelled by user."
     db.commit()
+    publish_document_progress(
+        scope_key=f"user:{current_user.id}",
+        document_id=doc_row.id,
+        filename=doc_row.filename,
+        user_id=current_user.id,
+        workspace_id=doc_row.workspace_id,
+        phase="ingestion",
+        status="cancelled",
+        stage="cancelled",
+        progress=int(doc_row.progress_pct or 0),
+        message="Ingestion cancelled by user.",
+        error_details="Ingestion cancelled by user.",
+    )
 
     if was_queued:
         try:
@@ -622,19 +695,26 @@ async def rechunk_document(
         )
         return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload.model_dump())
 
-    resp, err = process_document_lifecycle(
-        doc_id=doc_row.id,
-        file_bytes=None,
-        ingestion=ingestion,
-        embedder=embedder,
-        vector_store=vector_store,
-        bm25_index=bm25_index,
-        file_path=doc_row.storage_path,
+    doc_id_to_rechunk = doc_row.id
+    filename_to_rechunk = doc_row.filename
+    storage_path_to_rechunk = doc_row.storage_path
+    db.close()
+
+    resp, err = await anyio.to_thread.run_sync(
+        lambda: process_document_lifecycle(
+            doc_id=doc_id_to_rechunk,
+            file_bytes=None,
+            ingestion=ingestion,
+            embedder=embedder,
+            vector_store=vector_store,
+            bm25_index=bm25_index,
+            file_path=storage_path_to_rechunk,
+        )
     )
     if err or not resp:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=err or f"Failed re-chunking document '{doc_row.filename}'.",
+            detail=err or f"Failed re-chunking document '{filename_to_rechunk}'.",
         )
     return resp
 
@@ -690,13 +770,18 @@ async def retry_document_ingestion(
         )
         return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload.model_dump())
 
-    resp, err = process_document_lifecycle(
-        doc_id=doc_row.id,
-        file_bytes=None,
-        ingestion=ingestion,
-        embedder=embedder,
-        vector_store=vector_store,
-        bm25_index=bm25_index,
+    doc_id_to_retry = doc_row.id
+    db.close()
+
+    resp, err = await anyio.to_thread.run_sync(
+        lambda: process_document_lifecycle(
+            doc_id=doc_id_to_retry,
+            file_bytes=None,
+            ingestion=ingestion,
+            embedder=embedder,
+            vector_store=vector_store,
+            bm25_index=bm25_index,
+        )
     )
     if err or not resp:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=err or "Retry failed.")
@@ -794,8 +879,20 @@ async def benchmark_chunking(
     ingestion: IngestionPipeline = Depends(get_ingestion_pipeline),
 ) -> BenchmarkReport:
     """Run all 4 strategies (Fixed, Recursive, Semantic, Agentic) and return a comparison report."""
+    settings = get_settings()
     filename = file.filename or "benchmark_doc"
-    file_bytes = await file.read()
+    chunks_buf = bytearray()
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        chunks_buf.extend(chunk)
+        if len(chunks_buf) > settings.MAX_UPLOAD_SIZE_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Uploaded file exceeds maximum allowed size of {settings.MAX_UPLOAD_SIZE_MB} MB.",
+            )
+    file_bytes = bytes(chunks_buf)
     if not file_bytes:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -803,19 +900,21 @@ async def benchmark_chunking(
         )
 
     try:
-        document, page_texts = ingestion.process_file(
-            file_bytes=file_bytes,
-            filename=filename,
-            content_type=file.content_type,
-        )
-        report = ChunkingBenchmark.run_full_benchmark(
-            document=document,
-            page_texts=page_texts,
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
-            test_query=test_query,
-        )
-        return report
+        def _run_bench() -> BenchmarkReport:
+            document, page_texts = ingestion.process_file(
+                file_bytes=file_bytes,
+                filename=filename,
+                content_type=file.content_type,
+            )
+            return ChunkingBenchmark.run_full_benchmark(
+                document=document,
+                page_texts=page_texts,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+                test_query=test_query,
+            )
+
+        return await anyio.to_thread.run_sync(_run_bench)
     except AppException as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=e.message) from e
     except Exception as e:
@@ -839,7 +938,8 @@ async def get_document_stats(
         DocumentRecord.is_deleted.is_(False),
     )
     if workspace_id:
-        query = query.filter(DocumentRecord.workspace_id == workspace_id)
+        verified_ws = resolve_user_workspace(db, current_user.id, workspace_id, strict=True)
+        query = query.filter(DocumentRecord.workspace_id == verified_ws)
     user_docs = query.all()
     user_chunks = sum(d.chunk_count for d in user_docs)
     completed_docs = sum(1 for d in user_docs if d.status == "completed")
@@ -868,10 +968,11 @@ async def get_workspace_document_suggestions(
     llm: GroqLLMClient = Depends(get_llm_client),
 ) -> DocumentSuggestionsResponse:
     """Return 3-5 AI-generated questions grounded in active tenant documents with fingerprint caching."""
-    target_ws = (
-        payload.workspace_id
-        if payload.workspace_id is not None
-        else resolve_user_workspace(db, current_user.id, None)
+    target_ws = resolve_user_workspace(
+        db,
+        current_user.id,
+        payload.workspace_id,
+        strict=bool(payload.workspace_id),
     )
     contexts = extract_authenticated_document_contexts(
         db=db,

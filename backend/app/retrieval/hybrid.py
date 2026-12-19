@@ -85,20 +85,119 @@ class HybridRetriever:
         self._query_embedding_lock = Lock()
 
     def _embed_query_cached(self, query: str) -> List[float]:
-        """Reuse workspace-independent query vectors across strategy comparisons."""
+        """Reuse workspace-independent query vectors without holding the cache lock during inference."""
         model_name = str(getattr(self.embedder, "_model_name", type(self.embedder).__name__))
         fingerprint = hashlib.sha256(query.encode("utf-8")).hexdigest()
         key = (model_name, fingerprint)
         with self._query_embedding_lock:
-            vector = self._query_embedding_cache.get(key)
-            if vector is None:
-                vector = tuple(float(value) for value in self.embedder.embed_query(query))
-                self._query_embedding_cache[key] = vector
-                if len(self._query_embedding_cache) > 1024:
-                    self._query_embedding_cache.popitem(last=False)
-            else:
+            cached = self._query_embedding_cache.get(key)
+            if cached is not None:
                 self._query_embedding_cache.move_to_end(key)
+                return list(cached)
+
+        # Compute expensive ONNX embedding inference OUTSIDE the global cache lock
+        vector = tuple(float(value) for value in self.embedder.embed_query(query))
+        with self._query_embedding_lock:
+            self._query_embedding_cache[key] = vector
+            self._query_embedding_cache.move_to_end(key)
+            if len(self._query_embedding_cache) > 1024:
+                self._query_embedding_cache.popitem(last=False)
         return list(vector)
+
+    def _calibrated_hybrid_rerank(
+        self,
+        *,
+        query: str,
+        rerank_pool: List[RetrievedChunk],
+        top_k: int,
+        dense_rank_by_id: Dict[str, int],
+        bm25_rank_by_id: Dict[str, int],
+    ) -> List[RetrievedChunk]:
+        """Blend calibrated cross-encoder scores with RRF consensus while preserving high-consensus anchors."""
+        if not rerank_pool or not self.reranker:
+            return []
+
+        if hasattr(self.reranker, "score_candidates"):
+            scored_triples = self.reranker.score_candidates(query=query, chunks=rerank_pool)
+        else:
+            fallback_res = self.reranker.rerank(
+                query=query, chunks=rerank_pool, top_k=len(rerank_pool)
+            )
+            by_id = {c.chunk_id: c.score for c in fallback_res}
+            scored_triples = [
+                (
+                    float(by_id.get(c.chunk_id, 0.0)),
+                    max(0.0, min(1.0, float(by_id.get(c.chunk_id, 0.0)))),
+                    c,
+                )
+                for c in rerank_pool
+            ]
+
+        raw_vals = [raw for raw, _, _ in scored_triples]
+        min_raw = min(raw_vals) if raw_vals else 0.0
+        max_raw = max(raw_vals) if raw_vals else 0.0
+        span = max_raw - min_raw
+
+        max_rrf = max(
+            (float(c.rrf_score if c.rrf_score is not None else c.score) for c in rerank_pool),
+            default=1.0,
+        ) or 1.0
+
+        blended_items: List[tuple[float, int, str, RetrievedChunk]] = []
+        for idx, (raw_ce, cal_ce, chunk) in enumerate(scored_triples, start=1):
+            orig_rank = chunk.original_rank or idx
+            orig_rrf = float(chunk.rrf_score if chunk.rrf_score is not None else chunk.score)
+
+            pool_minmax = ((raw_ce - min_raw) / span) if span > 1e-9 else cal_ce
+            ce_norm = max(0.0, min(1.0, 0.85 * cal_ce + 0.15 * pool_minmax))
+
+            rrf_rel = orig_rrf / max_rrf
+            rank_decay = 1.0 / (1.0 + 0.35 * max(0, orig_rank - 1))
+            rrf_norm = 0.55 * rrf_rel + 0.45 * rank_decay
+
+            in_dense = chunk.chunk_id in dense_rank_by_id
+            in_bm25 = chunk.chunk_id in bm25_rank_by_id
+            bm25_r = bm25_rank_by_id.get(chunk.chunk_id, 9999)
+            consensus_bonus = 0.12 if (in_dense and in_bm25) else 0.0
+            anchor_bonus = (
+                0.15
+                if (orig_rank <= top_k and ((in_dense and in_bm25) or bm25_r <= 2))
+                else 0.0
+            )
+            tail_adjustment = -0.08 if (orig_rank > top_k and cal_ce < 0.75) else 0.0
+
+            final_score = max(
+                0.0,
+                min(
+                    1.0,
+                    0.50 * ce_norm
+                    + 0.50 * rrf_norm
+                    + consensus_bonus
+                    + anchor_bonus
+                    + tail_adjustment,
+                ),
+            )
+            rerank_method = (
+                "heuristic_overlap"
+                if bool(getattr(self.reranker, "_fallback_mode", False))
+                else "cross_encoder"
+            )
+            updated = chunk.model_copy(
+                update={
+                    "score": round(final_score, 4),
+                    "retrieval_method": rerank_method,
+                    "original_rank": orig_rank,
+                    "rrf_score": round(orig_rrf, 6),
+                    "rerank_score": round(ce_norm, 4),
+                }
+            )
+            blended_items.append((round(final_score, 4), -orig_rank, chunk.chunk_id, updated))
+
+        blended_items.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        deduped = _deduplicate_chunks([item[3] for item in blended_items])[:top_k]
+        for final_rank, item in enumerate(deduped, start=1):
+            item.final_rank = final_rank
+        return deduped
 
     def search(
         self,
@@ -205,8 +304,10 @@ class HybridRetriever:
                     user_id=user_id,
                     workspace_id=workspace_id,
                 )
-            for r in results:
+            for rank_idx, r in enumerate(results, start=1):
                 r.dense_score = r.score
+                r.original_rank = rank_idx
+                r.final_rank = rank_idx
             dense_latency_ms = (time.perf_counter() - t0) * 1000.0
             dense_search_executed = True
             total_candidates = len(results)
@@ -222,12 +323,15 @@ class HybridRetriever:
                     user_id=user_id,
                     workspace_id=workspace_id,
                 )
+            for rank_idx, r in enumerate(results, start=1):
+                r.original_rank = rank_idx
+                r.final_rank = rank_idx
             bm25_latency_ms = (time.perf_counter() - t0) * 1000.0
             bm25_executed = True
             total_candidates = len(results)
 
         elif strategy in ("hybrid", "hybrid_rerank"):
-            candidate_pool_size = max(top_k * 3, 12)
+            candidate_pool_size = max(top_k * 5, 20)
 
             # Run BM25 lexical search concurrently while embedding + Qdrant vector search execute
             def _run_bm25():
@@ -292,31 +396,38 @@ class HybridRetriever:
 
             # Stage 3: Reciprocal Rank Fusion (preserving underlying Qdrant cosine score)
             dense_score_by_id = {c.chunk_id: c.score for c in dense_candidates}
+            dense_rank_by_id = {c.chunk_id: i for i, c in enumerate(dense_candidates, start=1)}
+            bm25_rank_by_id = {c.chunk_id: i for i, c in enumerate(bm25_candidates, start=1)}
             with measured_stage("Reciprocal Rank Fusion", {"rrf_k": self.settings.RRF_K}):
                 fused_candidates = reciprocal_rank_fusion(
                     ranked_lists=[dense_candidates, bm25_candidates],
                     k=self.settings.RRF_K,
                 )
-            for fc in fused_candidates:
+            for orig_rank, fc in enumerate(fused_candidates, start=1):
                 fc.dense_score = dense_score_by_id.get(fc.chunk_id)
+                fc.original_rank = orig_rank
+                fc.rrf_score = round(fc.score, 6)
             fused_candidates = _deduplicate_chunks(fused_candidates)
             total_candidates = len(fused_candidates)
 
             if strategy == "hybrid_rerank" and self.reranker:
-                # Stage 4: Cross-Encoder Reranking
+                # Stage 4: Calibrated Cross-Encoder Reranking blended with RRF Consensus
                 t2 = time.perf_counter()
                 rerank_pool = fused_candidates[:candidate_pool_size]
                 with measured_stage("Cross-Encoder Reranking", {"candidate_count": len(rerank_pool), "top_k": top_k}):
-                    results = self.reranker.rerank(
+                    results = self._calibrated_hybrid_rerank(
                         query=query,
-                        chunks=rerank_pool,
+                        rerank_pool=rerank_pool,
                         top_k=top_k,
+                        dense_rank_by_id=dense_rank_by_id,
+                        bm25_rank_by_id=bm25_rank_by_id,
                     )
-                results = _deduplicate_chunks(results)
                 rerank_latency_ms = (time.perf_counter() - t2) * 1000.0
                 reranking_executed = True
             else:
                 results = fused_candidates[:top_k]
+                for final_idx, r in enumerate(results, start=1):
+                    r.final_rank = final_idx
 
         else:
             raise ValueError(f"Unsupported retrieval strategy: '{strategy}'")
@@ -325,6 +436,8 @@ class HybridRetriever:
         if cutoff > 0.0:
             with measured_stage("Relevance Filtering", {"score_threshold": cutoff, "input_count": len(results)}):
                 results = [c for c in results if c.score >= cutoff]
+                for final_idx, r in enumerate(results, start=1):
+                    r.final_rank = final_idx
 
         total_latency_ms = (time.perf_counter() - start_time) * 1000.0
 

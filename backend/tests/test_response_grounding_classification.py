@@ -557,12 +557,15 @@ def test_guest_stream_good_ragvion_under_strict_mode() -> None:
     fake_llm = _ClassificationTestLLM()
     app.dependency_overrides[get_llm_client] = lambda: fake_llm
     try:
+        from tests.helpers import create_guest_session
+
         with TestClient(app) as client:
+            gid, _ = create_guest_session(client)
             res = client.post(
                 "/api/v1/guest/chat/stream",
                 json={
                     "message": "good ragvion",
-                    "guest_session_id": "guest-badge-test-session",
+                    "guest_session_id": gid,
                     "knowledge_mode": "strict_document",
                     "strategy": "hybrid_rerank",
                     "query_mode": "rewrite",

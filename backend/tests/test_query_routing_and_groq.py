@@ -138,11 +138,14 @@ def test_greetings_never_trigger_vector_retrieval(client: TestClient) -> None:
             assert '"conversation_mode": "general_chat"' in body
             assert UNSUPPORTED_REFUSAL_MESSAGE not in body
 
+            from tests.helpers import create_guest_session
+
+            guest_sid, _ = create_guest_session(client)
             with client.stream(
                 "POST",
                 "/api/v1/guest/chat/stream",
                 json={
-                    "guest_session_id": "guest_routercheck99",
+                    "guest_session_id": guest_sid,
                     "message": q,
                     "strategy": "hybrid_rerank",
                     "query_mode": "rewrite",

@@ -212,4 +212,4 @@ class SemanticChunker(BaseChunker):
                 global_idx += 1
                 char_offset += len(seg)
 
-        return all_chunks
+        return self.inherit_document_metadata(document, all_chunks)

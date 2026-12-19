@@ -17,6 +17,7 @@ from qdrant_client.models import (
     Distance,
     FieldCondition,
     Filter,
+    HasIdCondition,
     MatchAny,
     MatchValue,
     PayloadSchemaType,
@@ -414,9 +415,8 @@ class QdrantVectorStore:
                     match=MatchValue(value=user_id),
                 )
             )
-        # Only filter by workspace_id if document scope is not already explicitly set.
-        # This prevents accidental workspace mismatches from discarding valid user documents.
-        if workspace_id and not scoped_doc_ids:
+        # Always enforce workspace_id when provided, even when document_id/document_ids are set.
+        if workspace_id:
             must_conditions.append(
                 FieldCondition(
                     key="workspace_id",
@@ -489,11 +489,14 @@ class QdrantVectorStore:
 
         return self._execute_with_retry("count_by_document", _do_count_by_doc)
 
-    def delete_by_document(self, document_id: str, user_id: Optional[str] = None) -> None:
-        """Idempotently delete all vector points belonging to document_id."""
-        conditions = [FieldCondition(key="document_id", match=MatchValue(value=document_id))]
-        if user_id:
-            conditions.append(FieldCondition(key="user_id", match=MatchValue(value=user_id)))
+    def delete_by_document(self, document_id: str, user_id: str) -> None:
+        """Idempotently delete vector points belonging to document_id owned by user_id."""
+        if not user_id or not str(user_id).strip():
+            raise ValueError("user_id is required for scoped Qdrant document deletion.")
+        conditions = [
+            FieldCondition(key="document_id", match=MatchValue(value=document_id)),
+            FieldCondition(key="user_id", match=MatchValue(value=user_id)),
+        ]
         points_filter = Filter(must=conditions)
 
         def _do_delete():
@@ -518,6 +521,30 @@ class QdrantVectorStore:
                 raise
 
         self._execute_with_retry("delete_by_document", _do_delete)
+
+    def delete_chunk_ids(self, document_id: str, user_id: str, chunk_ids: Sequence[str]) -> None:
+        """Delete specific stale chunk IDs scoped to document_id and user_id."""
+        if not user_id or not str(user_id).strip():
+            raise ValueError("user_id is required for scoped Qdrant chunk deletion.")
+        ids = [str(cid) for cid in chunk_ids if cid]
+        if not ids:
+            return
+        points_filter = Filter(
+            must=[
+                FieldCondition(key="document_id", match=MatchValue(value=document_id)),
+                FieldCondition(key="user_id", match=MatchValue(value=user_id)),
+                HasIdCondition(has_id=ids),
+            ]
+        )
+
+        def _do_delete():
+            self.client.delete(
+                collection_name=self.collection_name,
+                points_selector=points_filter,
+                wait=True,
+            )
+
+        self._execute_with_retry("delete_chunk_ids", _do_delete)
 
     def delete_by_user(self, user_id: str) -> None:
         """Delete all vector points belonging to a given tenant user_id."""

@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Loader2, AlertCircle } from "@/components/icons";
 import { AuthShell } from "@/components/AuthShell";
-import { authGoogleCallback, completeDriveOAuthCallback } from "@/lib/api";
+import { authGoogleCallback, completeDriveOAuthCallback, sanitizeRedirectPath } from "@/lib/api";
 
 function parseOAuthStatePurpose(stateToken: string): "drive_connect" | "login" {
   try {
@@ -54,10 +54,7 @@ function GoogleCallbackInner() {
     if (detectedPurpose === "drive_connect") {
       completeDriveOAuthCallback(code, state)
         .then((res) => {
-          const dest =
-            res.redirect_to && res.redirect_to.startsWith("/")
-              ? res.redirect_to
-              : "/?tab=documents";
+          const dest = sanitizeRedirectPath(res.redirect_to, "/?tab=documents");
           router.replace(dest);
         })
         .catch((err: any) => {
@@ -68,7 +65,7 @@ function GoogleCallbackInner() {
 
     authGoogleCallback(code, state)
       .then((res) => {
-        const dest = res.redirect_to && res.redirect_to.startsWith("/") ? res.redirect_to : "/";
+        const dest = sanitizeRedirectPath(res.redirect_to, "/");
         router.replace(dest);
       })
       .catch((err: any) => {

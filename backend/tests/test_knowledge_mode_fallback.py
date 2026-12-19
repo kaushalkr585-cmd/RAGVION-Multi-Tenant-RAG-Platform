@@ -445,10 +445,13 @@ def test_end_to_end_retrieval_first_fallback_provenance_history_and_guest(client
         ]
 
         # F. Guest mode preserves general_ai direct mode & provenance cleanly
+        from tests.helpers import create_guest_session
+
+        guest_sid, _ = create_guest_session(client)
         guest_res = client.post(
             "/api/v1/guest/chat/stream",
             json={
-                "guest_session_id": "guest_prov_mode_01",
+                "guest_session_id": guest_sid,
                 "message": "Explain CAP theorem briefly.",
                 "knowledge_mode": "general_ai",
             },

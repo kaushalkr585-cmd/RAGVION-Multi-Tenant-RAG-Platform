@@ -95,4 +95,4 @@ class FixedSizeChunker(BaseChunker):
                 start_idx=0,
             )
 
-        return all_chunks
+        return self.inherit_document_metadata(document, all_chunks)

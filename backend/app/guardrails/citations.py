@@ -10,18 +10,22 @@ from app.ingestion.cleaner import TextCleaner
 from app.schemas.chat import RetrievedChunk
 from app.schemas.guardrails import CitationItem
 
-# Matches explicit [Source 1], [Source 1, Page 4], [Source 1, 2], [Source 1, Source 2], or small standalone [1] / 【1】
+# Matches explicit [Source 1], [Source 1, Page 4], [1, page 2], 【1, page 2】, 【N, p. M】, [1], 【1】
 SOURCE_BLOCK_PATTERN = re.compile(
-    r"[\[\【]([^\]\】]{1,64})[\]\】]",
+    r"[\[\【]([^\]\】]{1,80})[\]\】]",
     flags=re.IGNORECASE,
 )
 EXPLICIT_SOURCE_ITEM_PATTERN = re.compile(
-    r"source\s*(\d+)(?:\s*(?:,|at|on)?\s*(?:page|p\.?)\s*(\d+))?",
+    r"source\s*(\d+)(?:\s*(?:,|at|on|;|-)?\s*(?:page|pg\.?|p\.?)\s*(\d+))?",
+    flags=re.IGNORECASE,
+)
+NUMBER_PAGE_PAIR_PATTERN = re.compile(
+    r"(?:^|[;,])\s*(\d{1,3})\s*(?:,|;|-|\bat\b|\bon\b)?\s*(?:page|pg\.?|p\.?)\s*(\d{1,5})\b",
     flags=re.IGNORECASE,
 )
 # Keep backward-compatible regex export for callers inspecting single refs
 SOURCE_REF_PATTERN = re.compile(
-    r"[\[\【](?:Source\s*)?(\d+)(?:\s*,\s*(?:Page|p\.?)\s*\d+)?[\]\】]",
+    r"[\[\【](?:Source\s*)?(\d+)(?:\s*(?:,|;|-|\bat\b|\bon\b)?\s*(?:Page|pg\.?|p\.?)\s*\d+)?[\]\】]",
     flags=re.IGNORECASE,
 )
 
@@ -38,7 +42,7 @@ def _extract_refs_from_block(block: str, max_chunks: int) -> List[Tuple[int, Opt
         for idx_str, page_str in explicit_matches:
             pairs.append((int(idx_str), int(page_str) if page_str else None))
         # Also parse trailing list indices in "[Source 1, 2, 3]" when no "Page" keyword follows
-        if not re.search(r"\b(?:page|p\.?)\b", text, flags=re.IGNORECASE):
+        if not re.search(r"\b(?:page|pg\.?|p\.?)\b", text, flags=re.IGNORECASE):
             extra_nums = [int(n) for n in re.findall(r"\b(\d+)\b", text)]
             seen_idxs = {idx for idx, _ in pairs}
             for num in extra_nums:
@@ -46,6 +50,12 @@ def _extract_refs_from_block(block: str, max_chunks: int) -> List[Tuple[int, Opt
                     pairs.append((num, None))
                     seen_idxs.add(num)
         return pairs
+
+    # Support [N, page M], 【N, page M】, 【N, p. M】, [N, p. M] without requiring "Source"
+    if re.search(r"\b(?:page|pg\.?|p\.?)\s*\d+\b", text, flags=re.IGNORECASE):
+        page_pairs = NUMBER_PAGE_PAIR_PATTERN.findall(text)
+        if page_pairs:
+            return [(int(idx_str), int(page_str)) for idx_str, page_str in page_pairs]
 
     # Bare [1], [1, 2], 【1】 — guard against matching years [2024] or huge numbers unrelated to chunks
     if re.fullmatch(r"\d+(?:\s*,\s*\d+)*", text):

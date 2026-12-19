@@ -700,20 +700,31 @@ def validate_suggestion_answerability(
 
 
 def _build_llm_prompt(contexts: Sequence[DocumentContextInput], count: int) -> str:
+    from xml.sax.saxutils import escape as xml_escape
+
     doc_blocks: List[str] = []
     for item in contexts[:_MAX_DOCS_IN_PROMPT]:
-        attrs = [f'id="{item.document_id}"', f'name="{item.filename}"', f'type="{item.file_type}"']
+        safe_id = xml_escape(str(item.document_id), {'"': "&quot;"})
+        safe_name = xml_escape(str(item.filename), {'"': "&quot;"})
+        safe_type = xml_escape(str(item.file_type), {'"': "&quot;"})
+        attrs = [f'id="{safe_id}"', f'name="{safe_name}"', f'type="{safe_type}"']
         if item.total_pages:
             attrs.append(f'pages="{item.total_pages}"')
         header = f"<document {' '.join(attrs)}>"
         lines = [header]
         if item.headings:
-            lines.append(f"Headings: {' | '.join(item.headings)}")
+            lines.append(f"Headings: {' | '.join(xml_escape(str(h)) for h in item.headings)}")
         for chunk in item.chunks[:8]:
             page_attr = f' page="{chunk.page_number}"' if chunk.page_number else ""
-            sec_attr = f' section="{chunk.section}"' if chunk.section else ""
+            sec_attr = (
+                f' section="{xml_escape(str(chunk.section), {chr(34): "&quot;"})}"'
+                if chunk.section
+                else ""
+            )
+            safe_cid = xml_escape(str(chunk.chunk_id), {'"': "&quot;"})
+            safe_text = xml_escape(chunk.text[:420])
             lines.append(
-                f'<chunk id="{chunk.chunk_id}"{page_attr}{sec_attr}>{chunk.text[:420]}</chunk>'
+                f'<chunk id="{safe_cid}"{page_attr}{sec_attr}>{safe_text}</chunk>'
             )
         lines.append("</document>")
         doc_blocks.append("\n".join(lines))
@@ -721,7 +732,7 @@ def _build_llm_prompt(contexts: Sequence[DocumentContextInput], count: int) -> s
     multi_doc_guidance = (
         "When suggesting a cross-document comparison question, verify that BOTH compared policies, timelines, metrics, or concepts appear verbatim in separate <chunk> blocks and cite chunk IDs from BOTH documents."
         if len(contexts) > 1
-        else f"Focus questions strictly on verified facts, policies, figures, or methods inside {contexts[0].filename}'s <chunk> blocks."
+        else f"Focus questions strictly on verified facts, policies, figures, or methods inside {xml_escape(str(contexts[0].filename))}'s <chunk> blocks."
     )
 
     return (

@@ -1,6 +1,7 @@
 """Account, Authentication, Theme, Connector & Ragvion Preferences Schemas."""
 
 from datetime import datetime, timezone
+import re
 from typing import List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
@@ -13,6 +14,7 @@ class RagvionPreferences(BaseModel):
     """User-configurable runtime preferences for Ragvion."""
 
     theme: Literal["light", "dark"] = Field(default="light")
+    accent_color: str = Field(default="#F1F1F1")
     default_retrieval_strategy: RetrievalStrategyType = Field(default="hybrid_rerank")
     default_query_mode: QueryModeType = Field(default="rewrite")
     default_chunking_strategy: ChunkingStrategy = Field(default="recursive")
@@ -20,6 +22,16 @@ class RagvionPreferences(BaseModel):
     default_top_k: int = Field(default=4, ge=1, le=10)
     knowledge_mode: KnowledgeModeType = Field(default="hybrid_knowledge")
     enable_guardrails: bool = Field(default=True)
+
+    @field_validator("accent_color", mode="before")
+    @classmethod
+    def _validate_accent_color(cls, value: Optional[str]) -> str:
+        if value is None or not str(value).strip():
+            return "#F1F1F1"
+        cleaned = str(value).strip().upper()
+        if not re.fullmatch(r"#[0-9A-F]{6}", cleaned):
+            raise ValueError("accent_color must be a valid #RRGGBB hex color.")
+        return cleaned
 
     @field_validator("knowledge_mode", mode="before")
     @classmethod

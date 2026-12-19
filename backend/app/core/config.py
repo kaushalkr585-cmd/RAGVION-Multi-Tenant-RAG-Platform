@@ -37,7 +37,30 @@ class Settings(BaseSettings):
     # --- Relational Database (SQLite / PostgreSQL) ---
     DATABASE_URL: str = Field(
         default="sqlite:///./rag_app.db",
-        description="SQL connection string (SQLite for local, PostgreSQL for cloud/Neon/Supabase).",
+        description="SQL connection string (SQLite for local, PostgreSQL for AWS RDS/Neon/Supabase).",
+    )
+    DB_POOL_SIZE: int = Field(default=5, ge=1, le=50)
+    DB_MAX_OVERFLOW: int = Field(default=5, ge=0, le=50)
+    DB_POOL_TIMEOUT_SECONDS: int = Field(default=15, ge=5, le=120)
+    DB_POOL_RECYCLE_SECONDS: int = Field(
+        default=1800,
+        ge=60,
+        le=7200,
+        description="Recycle idle DB connections to avoid stale TCP/TLS sockets (use 1800 for RDS, 300 for serverless).",
+    )
+    DB_SSL_MODE: str = Field(
+        default="",
+        description="Optional psycopg2 sslmode (e.g. 'require', 'verify-full'). Auto-set to 'require' for *.rds.amazonaws.com in production.",
+    )
+    RATE_LIMIT_BACKEND: Literal["database", "memory"] = Field(
+        default="database",
+        description="Rate limit backing store: 'database' for multi-replica consistency, 'memory' for single-container deployments.",
+    )
+    BM25_DB_SYNC_INTERVAL_SECONDS: float = Field(
+        default=5.0,
+        ge=0.25,
+        le=300.0,
+        description="Minimum seconds between incremental BM25 DB fingerprint checks per (user, workspace).",
     )
 
     # --- Authentication (Google OAuth2 & JWT) ---
@@ -130,7 +153,15 @@ class Settings(BaseSettings):
         description="Run lightweight in-process evaluation worker during API lifespan when not in testing mode.",
     )
     EVALUATION_QUEUE_POLL_SECONDS: float = Field(default=0.5, ge=0.1, le=60.0)
+    EVALUATION_IDLE_POLL_MAX_SECONDS: float = Field(
+        default=30.0,
+        ge=1.0,
+        le=600.0,
+        description="Maximum exponential backoff between empty evaluation queue polls (reduces RDS CPU credits & idle load).",
+    )
     EVALUATION_WORKER_LEASE_SECONDS: int = Field(default=90, ge=30, le=3600)
+    SSE_IDLE_TIMEOUT_SECONDS: float = Field(default=60.0, ge=5.0, le=600.0)
+    SSE_EVAL_IDLE_TIMEOUT_SECONDS: float = Field(default=300.0, ge=10.0, le=1800.0)
     EVALUATION_CASE_TIMEOUT_SECONDS: float = Field(default=180.0, ge=10.0, le=3600.0)
     EVALUATION_PROVIDER_WAIT_TIMEOUT_SECONDS: float = Field(
         default=300.0, ge=0.0, le=1800.0
@@ -143,6 +174,12 @@ class Settings(BaseSettings):
         description="Run background document ingestion worker during FastAPI lifespan when not externally disabled.",
     )
     INGESTION_QUEUE_POLL_SECONDS: float = Field(default=1.0, ge=0.2, le=60.0)
+    INGESTION_IDLE_POLL_MAX_SECONDS: float = Field(
+        default=30.0,
+        ge=1.0,
+        le=600.0,
+        description="Maximum exponential backoff between empty ingestion queue polls (reduces RDS CPU credits & idle load).",
+    )
     INGESTION_WORKER_LEASE_SECONDS: int = Field(default=120, ge=30, le=3600)
     INGESTION_HEARTBEAT_INTERVAL_SECONDS: float = Field(default=10.0, ge=2.0, le=120.0)
     INGESTION_MAX_RETRIES: int = Field(default=3, ge=0, le=10)
@@ -288,6 +325,37 @@ class Settings(BaseSettings):
         default=50 * 1024 * 1024,  # 50 MB
         description="Maximum allowable file upload size in bytes (protects memory).",
     )
+    MAX_OOXML_UNCOMPRESSED_BYTES: int = Field(
+        default=150 * 1024 * 1024,  # 150 MB
+        ge=1024 * 1024,
+        description="Maximum total uncompressed payload allowed inside OOXML (.docx/.xlsx) archives to prevent ZIP bombs.",
+    )
+    MAX_OOXML_ENTRY_COUNT: int = Field(
+        default=10000,
+        ge=10,
+        description="Maximum ZIP archive entries permitted inside .docx/.xlsx files.",
+    )
+    MAX_OOXML_COMPRESSION_RATIO: float = Field(
+        default=100.0,
+        ge=5.0,
+        description="Maximum allowable uncompressed/compressed ratio for archives expanding beyond 10 MB.",
+    )
+    PDF_OCR_ENABLED: bool = Field(
+        default=True,
+        description="Enable optional OCR fallback on scanned or low-text PDF pages when OCR backend is available.",
+    )
+    PDF_OCR_MIN_PAGE_CHARS: int = Field(
+        default=30,
+        ge=5,
+        le=500,
+        description="Minimum extracted non-whitespace characters per PDF page before invoking optional OCR.",
+    )
+    PDF_OCR_MAX_PAGES: int = Field(
+        default=25,
+        ge=1,
+        le=200,
+        description="Maximum pages per document to run OCR fallback on.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -374,6 +442,18 @@ class Settings(BaseSettings):
         default=True,
         description="Mask emails, phone numbers, and potential secrets in traces before export.",
     )
+    LANGFUSE_MAX_MEMORY_TRACES: int = Field(
+        default=500,
+        ge=10,
+        le=10000,
+        description="Maximum active traces cached in memory (oldest LRU entries evicted after persisting to DB).",
+    )
+    LANGFUSE_TRACE_TTL_SECONDS: int = Field(
+        default=1800,
+        ge=60,
+        le=86400,
+        description="TTL in seconds before completed in-memory trace cache entries are evicted.",
+    )
 
     # --- Owner notifications ---
     RESEND_API_KEY: str = Field(default="", description="Backend-only Resend API key.")
@@ -402,6 +482,52 @@ class Settings(BaseSettings):
         case_sensitive=True,
         extra="ignore",
     )
+
+    @model_validator(mode="after")
+    def validate_production_security(self) -> "Settings":
+        """Fail fast on insecure or incomplete security settings in production."""
+        if self.APP_ENV != "production":
+            return self
+
+        insecure_jwt_values = {
+            "",
+            "temporary_development_secret_key_change_in_production",
+            "local-compose-only-change-before-deployment",
+            "replace_with_64_hex_char_secret",
+            "changeme",
+            "secret",
+        }
+        jwt_secret = (self.JWT_SECRET_KEY or "").strip()
+        if jwt_secret in insecure_jwt_values or len(jwt_secret) < 32:
+            raise ValueError(
+                "Invalid production configuration: JWT_SECRET_KEY must be a unique secret of at least 32 characters."
+            )
+
+        if self.DEBUG:
+            raise ValueError("Invalid production configuration: DEBUG must be false in production.")
+
+        if not (self.FRONTEND_URL or "").strip():
+            raise ValueError("Invalid production configuration: FRONTEND_URL must be set in production.")
+
+        cors_origins = [o.strip() for o in (self.CORS_ORIGINS or "").split(",") if o.strip()]
+        if not cors_origins or "*" in cors_origins:
+            raise ValueError(
+                "Invalid production configuration: CORS_ORIGINS must specify explicit origins (never '*') in production."
+            )
+
+        if self.GOOGLE_CLIENT_ID.strip() and not self.GOOGLE_CLIENT_SECRET.strip():
+            raise ValueError(
+                "Invalid production configuration: GOOGLE_CLIENT_SECRET must be set when GOOGLE_CLIENT_ID is configured."
+            )
+
+        if self.GOOGLE_CLIENT_ID.strip() and not self.GOOGLE_DRIVE_MOCK_MODE:
+            drive_key = (self.DRIVE_TOKEN_ENCRYPTION_KEY or "").strip()
+            if not drive_key or len(drive_key) < 32 or drive_key == jwt_secret:
+                raise ValueError(
+                    "Invalid production configuration: DRIVE_TOKEN_ENCRYPTION_KEY must be a dedicated >= 32 character secret distinct from JWT_SECRET_KEY."
+                )
+
+        return self
 
 
 @lru_cache(maxsize=1)

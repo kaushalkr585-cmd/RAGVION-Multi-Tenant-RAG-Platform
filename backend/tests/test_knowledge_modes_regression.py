@@ -385,10 +385,14 @@ def test_group2_strict_document_mode_zero_docs_and_irrelevant_docs(client: TestC
         assert "knowledge_mode:STRICT_DOCUMENT" in zero_meta["execution_trace"]
 
         # Guest empty Strict Document Mode also enforces INSUFFICIENT_EVIDENCE cleanly
-        guest_strict = client.post(
+        from tests.helpers import create_guest_session
+
+        guest_client = TestClient(app)
+        strict_gid, _ = create_guest_session(guest_client)
+        guest_strict = guest_client.post(
             "/api/v1/guest/chat/stream",
             json={
-                "guest_session_id": "guest_strict_empty_01",
+                "guest_session_id": strict_gid,
                 "message": "What is photosynthesis?",
                 "knowledge_mode": "strict_document",
                 "include_demo_knowledge": False,
@@ -656,17 +660,21 @@ def test_group4_mode_switching_retry_refresh_and_concurrency(client: TestClient)
         assert len(d4["citations"]) >= 1
 
         # Step 9: Guest mode with general_ai + active uploaded guest doc bypasses retrieval completely
-        guest_up = client.post(
-            "/api/v1/guest/documents/upload?guest_session_id=guest_modes_isolated_01",
+        from tests.helpers import create_guest_session
+
+        guest_iso_client = TestClient(app)
+        iso_gid, _ = create_guest_session(guest_iso_client)
+        guest_up = guest_iso_client.post(
+            f"/api/v1/guest/documents/upload?guest_session_id={iso_gid}",
             files={"file": ("policy.txt", io.BytesIO(b"P1 outages target 15m SLA."), "text/plain")},
         )
         assert guest_up.status_code == 201
         g_doc_id = guest_up.json()["document_id"]
         with patch("app.retrieval.hybrid.HybridRetriever.search_with_metrics") as mock_g_ret:
-            guest_gen = client.post(
+            guest_gen = guest_iso_client.post(
                 "/api/v1/guest/chat/stream",
                 json={
-                    "guest_session_id": "guest_modes_isolated_01",
+                    "guest_session_id": iso_gid,
                     "document_id": g_doc_id,
                     "message": "Who was the oldest living person?",
                     "knowledge_mode": "general_ai",

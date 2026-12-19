@@ -9,11 +9,15 @@ Provides:
 5. Statistical significance hypothesis testing (two-sample z-test for proportion differences).
 """
 
+from collections import deque
 from datetime import datetime, timezone
 import hashlib
 import logging
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, Deque, Dict, List, Optional
+
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
 from app.db.database import SessionLocal
@@ -29,130 +33,203 @@ from app.schemas.experiments import (
 logger = logging.getLogger(__name__)
 
 
+class ExperimentConflictError(Exception):
+    """Raised when a tenant attempts to overwrite another tenant's experiment ID."""
+
+
+class ImmutableExperimentError(Exception):
+    """Raised when attempting to modify or delete a built-in system template."""
+
+
+def _build_default_templates() -> MappingProxyType[str, Experiment]:
+    control = PipelineVariant(
+        name="control_hybrid",
+        description="Baseline Hybrid (Dense + BM25 via RRF k=60, top_k=4, rewrite)",
+        retrieval_strategy="hybrid",
+        top_k=4,
+        query_mode="rewrite",
+        score_threshold=0.005,
+        traffic_weight=0.5,
+        is_control=True,
+    )
+    challenger = PipelineVariant(
+        name="challenger_rerank",
+        description="Neural Cross-Encoder Rerank (Cross-attention MiniLM, top_k=3, decompose)",
+        retrieval_strategy="hybrid_rerank",
+        top_k=3,
+        query_mode="decompose",
+        score_threshold=0.0,
+        traffic_weight=0.5,
+        is_control=False,
+    )
+    exp1 = Experiment(
+        experiment_id="rag_retrieval_v1",
+        name="Hybrid Search vs. Neural Cross-Encoder Reranker",
+        description="Evaluate whether Cross-Encoder reranking increases answer satisfaction despite higher latency.",
+        status="active",
+        variants=[control, challenger],
+        tags=["retrieval", "reranker", "milestone_8"],
+    )
+    return MappingProxyType({exp1.experiment_id: exp1})
+
+
+_BUILTIN_EXPERIMENT_TEMPLATES: MappingProxyType[str, Experiment] = _build_default_templates()
+
+
 class ExperimentManager:
     """Orchestrates RAG A/B experiments, consistent hashing allocation, and analytics."""
-
-    # Class-level registry shared across application instances
-    _experiments: Dict[str, Experiment] = {}
-    _impressions: List[Dict[str, Any]] = []
 
     def __init__(self) -> None:
         self.settings = get_settings()
         self.enabled = self.settings.EXPERIMENTS_ENABLED
-        if not self._experiments:
-            self._init_default_experiments()
+        # Instance-scoped ephemeral store ONLY for unauthenticated/offline unit tests (owner_id=None).
+        # Authenticated tenant experiments live strictly in PostgreSQL/SQLite scoped by owner_id.
+        self._ephemeral_experiments: Dict[str, Experiment] = {}
+        self._ephemeral_impressions: Deque[Dict[str, Any]] = deque(maxlen=2000)
 
-    def _init_default_experiments(self) -> None:
-        """Seed initial benchmark experiment comparing Standard Hybrid vs Reranked Challenger."""
-        control = PipelineVariant(
-            name="control_hybrid",
-            description="Baseline Hybrid (Dense + BM25 via RRF k=60, top_k=4, rewrite)",
-            retrieval_strategy="hybrid",
-            top_k=4,
-            query_mode="rewrite",
-            score_threshold=0.005,
-            traffic_weight=0.5,
-            is_control=True,
+    @staticmethod
+    def _record_to_schema(row: ExperimentRecord) -> Experiment:
+        variants = [PipelineVariant(**v) for v in (row.variants_json or [])]
+        return Experiment(
+            experiment_id=row.id,
+            name=row.name,
+            description=row.description or "",
+            status=row.status,  # type: ignore[arg-type]
+            variants=variants,
+            tags=list(row.tags_json or []),
+            created_at=row.created_at.isoformat(),
         )
-
-        challenger = PipelineVariant(
-            name="challenger_rerank",
-            description="Neural Cross-Encoder Rerank (Cross-attention MiniLM, top_k=3, decompose)",
-            retrieval_strategy="hybrid_rerank",
-            top_k=3,
-            query_mode="decompose",
-            score_threshold=0.0,
-            traffic_weight=0.5,
-            is_control=False,
-        )
-
-        exp1 = Experiment(
-            experiment_id="rag_retrieval_v1",
-            name="Hybrid Search vs. Neural Cross-Encoder Reranker",
-            description="Evaluate whether Cross-Encoder reranking increases answer satisfaction despite higher latency.",
-            status="active",
-            variants=[control, challenger],
-            tags=["retrieval", "reranker", "milestone_8"],
-        )
-        self._experiments[exp1.experiment_id] = exp1
 
     def list_experiments(self, owner_id: Optional[str] = None) -> List[Experiment]:
-        """Return all registered experiments (combining defaults with DB-persisted tenant experiments)."""
-        merged: Dict[str, Experiment] = dict(self._experiments)
-        try:
+        """Return immutable built-in templates plus DB-persisted experiments owned by owner_id."""
+        merged: Dict[str, Experiment] = {
+            k: v.model_copy(deep=True) for k, v in _BUILTIN_EXPERIMENT_TEMPLATES.items()
+        }
+        if owner_id:
             with SessionLocal() as db:
-                q = db.query(ExperimentRecord)
-                if owner_id:
-                    q = q.filter(ExperimentRecord.owner_id == owner_id)
-                for row in q.all():
-                    variants = [PipelineVariant(**v) for v in (row.variants_json or [])]
-                    merged[row.id] = Experiment(
-                        experiment_id=row.id,
-                        name=row.name,
-                        description=row.description or "",
-                        status=row.status,  # type: ignore[arg-type]
-                        variants=variants,
-                        tags=row.tags_json or [],
-                        created_at=row.created_at.isoformat(),
-                    )
-        except Exception:
-            pass
+                rows = (
+                    db.query(ExperimentRecord)
+                    .filter(ExperimentRecord.owner_id == owner_id)
+                    .order_by(ExperimentRecord.created_at.asc())
+                    .all()
+                )
+                for row in rows:
+                    merged[row.id] = self._record_to_schema(row)
+        else:
+            for exp_id, exp in self._ephemeral_experiments.items():
+                merged[exp_id] = exp.model_copy(deep=True)
         return list(merged.values())
 
     def get_experiment(self, experiment_id: str, owner_id: Optional[str] = None) -> Optional[Experiment]:
-        """Get an experiment by ID."""
-        try:
+        """Get an experiment by ID, strictly enforcing tenant ownership."""
+        if owner_id:
             with SessionLocal() as db:
-                q = db.query(ExperimentRecord).filter(ExperimentRecord.id == experiment_id)
-                if owner_id:
-                    q = q.filter(ExperimentRecord.owner_id == owner_id)
-                row = q.first()
-                if row:
-                    return Experiment(
-                        experiment_id=row.id,
-                        name=row.name,
-                        description=row.description or "",
-                        status=row.status,  # type: ignore[arg-type]
-                        variants=[PipelineVariant(**v) for v in (row.variants_json or [])],
-                        tags=row.tags_json or [],
-                        created_at=row.created_at.isoformat(),
+                row = (
+                    db.query(ExperimentRecord)
+                    .filter(
+                        ExperimentRecord.id == experiment_id,
+                        ExperimentRecord.owner_id == owner_id,
                     )
-        except Exception:
-            pass
-        return self._experiments.get(experiment_id)
+                    .first()
+                )
+                if row:
+                    return self._record_to_schema(row)
+        else:
+            ephemeral = self._ephemeral_experiments.get(experiment_id)
+            if ephemeral is not None:
+                return ephemeral.model_copy(deep=True)
+
+        builtin = _BUILTIN_EXPERIMENT_TEMPLATES.get(experiment_id)
+        return builtin.model_copy(deep=True) if builtin is not None else None
 
     def register_experiment(self, experiment: Experiment, owner_id: Optional[str] = None) -> Experiment:
-        """Add or update an experiment specification in DB and active cache."""
-        self._experiments[experiment.experiment_id] = experiment
+        """Create or update a tenant-owned experiment specification in DB."""
+        if experiment.experiment_id in _BUILTIN_EXPERIMENT_TEMPLATES:
+            raise ImmutableExperimentError(
+                f"Built-in experiment template '{experiment.experiment_id}' cannot be modified."
+            )
+
         if owner_id:
-            try:
-                with SessionLocal() as db:
-                    user_exists = db.query(User).filter(User.id == owner_id).first()
-                    if user_exists:
-                        row = db.query(ExperimentRecord).filter(ExperimentRecord.id == experiment.experiment_id).first()
-                        v_json = [v.model_dump() for v in experiment.variants]
-                        if not row:
-                            db.add(
-                                ExperimentRecord(
-                                    id=experiment.experiment_id,
-                                    owner_id=owner_id,
-                                    name=experiment.name,
-                                    description=experiment.description,
-                                    status=experiment.status,
-                                    variants_json=v_json,
-                                    tags_json=experiment.tags,
-                                )
-                            )
-                        else:
-                            row.name = experiment.name
-                            row.description = experiment.description
-                            row.status = experiment.status
-                            row.variants_json = v_json
-                            row.tags_json = experiment.tags
+            with SessionLocal() as db:
+                user_exists = db.query(User.id).filter(User.id == owner_id).first()
+                if not user_exists:
+                    raise PermissionError("Authenticated user account not found for experiment creation.")
+                existing = (
+                    db.query(ExperimentRecord)
+                    .filter(ExperimentRecord.id == experiment.experiment_id)
+                    .first()
+                )
+                v_json = [v.model_dump() for v in experiment.variants]
+                if existing is None:
+                    db.add(
+                        ExperimentRecord(
+                            id=experiment.experiment_id,
+                            owner_id=owner_id,
+                            name=experiment.name,
+                            description=experiment.description,
+                            status=experiment.status,
+                            variants_json=v_json,
+                            tags_json=list(experiment.tags),
+                        )
+                    )
+                    try:
                         db.commit()
-            except Exception as exc:
-                logger.debug(f"Experiment DB persist skipped: {exc}")
-        return experiment
+                    except IntegrityError as exc:
+                        db.rollback()
+                        raise ExperimentConflictError(
+                            f"Experiment ID '{experiment.experiment_id}' is already registered."
+                        ) from exc
+                elif existing.owner_id != owner_id:
+                    raise ExperimentConflictError(
+                        f"Experiment ID '{experiment.experiment_id}' already exists and cannot be overwritten."
+                    )
+                else:
+                    existing.name = experiment.name
+                    existing.description = experiment.description
+                    existing.status = experiment.status
+                    existing.variants_json = v_json
+                    existing.tags_json = list(experiment.tags)
+                    db.commit()
+                    db.refresh(existing)
+                    return self._record_to_schema(existing)
+
+                saved = (
+                    db.query(ExperimentRecord)
+                    .filter(
+                        ExperimentRecord.id == experiment.experiment_id,
+                        ExperimentRecord.owner_id == owner_id,
+                    )
+                    .first()
+                )
+                if saved is not None:
+                    return self._record_to_schema(saved)
+            return experiment.model_copy(deep=True)
+
+        self._ephemeral_experiments[experiment.experiment_id] = experiment.model_copy(deep=True)
+        return experiment.model_copy(deep=True)
+
+    def delete_experiment(self, experiment_id: str, owner_id: Optional[str] = None) -> bool:
+        """Delete a tenant-owned experiment, enforcing ownership."""
+        if experiment_id in _BUILTIN_EXPERIMENT_TEMPLATES:
+            raise ImmutableExperimentError(
+                f"Built-in experiment template '{experiment_id}' cannot be deleted."
+            )
+        if owner_id:
+            with SessionLocal() as db:
+                row = (
+                    db.query(ExperimentRecord)
+                    .filter(
+                        ExperimentRecord.id == experiment_id,
+                        ExperimentRecord.owner_id == owner_id,
+                    )
+                    .first()
+                )
+                if row is None:
+                    return False
+                db.delete(row)
+                db.commit()
+                return True
+        return self._ephemeral_experiments.pop(experiment_id, None) is not None
 
     def assign_variant(
         self,
@@ -173,7 +250,8 @@ class ExperimentManager:
             ExperimentAssignment with chosen variant and configuration.
         """
         exp_id = experiment_id or self.settings.DEFAULT_EXPERIMENT_NAME
-        exp = self._experiments.get(exp_id)
+        owner_lookup = user_id if user_id and user_id != "default" else None
+        exp = self.get_experiment(exp_id, owner_id=owner_lookup)
 
         # Fallback if experiment not found or disabled
         if not self.enabled or not exp or exp.status != "active":
@@ -249,23 +327,11 @@ class ExperimentManager:
         unsupported: bool = False,
         feedback_score: Optional[float] = None,
     ) -> None:
-        """Log an execution event under an experiment variant in DB & memory."""
-        record = {
-            "experiment_id": experiment_id,
-            "variant_name": variant_name,
-            "user_id": user_id,
-            "trace_id": trace_id,
-            "latency_ms": latency_ms,
-            "tokens_consumed": tokens_consumed,
-            "cost_usd": cost_usd,
-            "unsupported": unsupported,
-            "feedback_score": feedback_score,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        self._impressions.append(record)
+        """Log an execution event under an experiment variant in DB (or ephemeral test store)."""
+        persisted = False
         try:
             with SessionLocal() as db:
-                if db.query(User).filter(User.id == user_id).first():
+                if db.query(User.id).filter(User.id == user_id).first():
                     db.add(
                         ExperimentImpressionRecord(
                             experiment_id=experiment_id,
@@ -280,26 +346,50 @@ class ExperimentManager:
                         )
                     )
                     db.commit()
+                    persisted = True
         except Exception as exc:
             logger.debug(f"Impression DB persistence skipped: {exc}")
 
-    def update_impression_feedback(self, trace_id: str, score: float) -> bool:
-        """Bind feedback score to recorded impression."""
+        if not persisted:
+            self._ephemeral_impressions.append(
+                {
+                    "experiment_id": experiment_id,
+                    "variant_name": variant_name,
+                    "user_id": user_id,
+                    "trace_id": trace_id,
+                    "latency_ms": latency_ms,
+                    "tokens_consumed": tokens_consumed,
+                    "cost_usd": cost_usd,
+                    "unsupported": unsupported,
+                    "feedback_score": feedback_score,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+
+    def update_impression_feedback(
+        self, trace_id: str, score: float, owner_id: Optional[str] = None
+    ) -> bool:
+        """Bind feedback score to recorded impression, scoped by owner_id when provided."""
         updated = False
-        for imp in self._impressions:
-            if imp.get("trace_id") == trace_id:
+        for imp in self._ephemeral_impressions:
+            if imp.get("trace_id") == trace_id and (not owner_id or imp.get("user_id") == owner_id):
                 imp["feedback_score"] = score
                 updated = True
         try:
             with SessionLocal() as db:
-                rows = db.query(ExperimentImpressionRecord).filter(ExperimentImpressionRecord.trace_id == trace_id).all()
+                q = db.query(ExperimentImpressionRecord).filter(
+                    ExperimentImpressionRecord.trace_id == trace_id
+                )
+                if owner_id:
+                    q = q.filter(ExperimentImpressionRecord.owner_id == owner_id)
+                rows = q.all()
                 for row in rows:
                     row.feedback_score = score
                     updated = True
                 if rows:
                     db.commit()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Impression feedback DB update failed: {exc}")
         return updated
 
     def generate_report(self, experiment_id: str, owner_id: Optional[str] = None) -> Optional[ExperimentReport]:
@@ -309,37 +399,35 @@ class ExperimentManager:
             return None
 
         exp_impressions: List[Dict[str, Any]] = []
-        try:
+        if owner_id:
             with SessionLocal() as db:
-                q = db.query(ExperimentImpressionRecord).filter(
-                    ExperimentImpressionRecord.experiment_id == experiment_id
+                db_rows = (
+                    db.query(ExperimentImpressionRecord)
+                    .filter(
+                        ExperimentImpressionRecord.experiment_id == experiment_id,
+                        ExperimentImpressionRecord.owner_id == owner_id,
+                    )
+                    .all()
                 )
-                if owner_id:
-                    q = q.filter(ExperimentImpressionRecord.owner_id == owner_id)
-                db_rows = q.all()
-                if db_rows:
-                    exp_impressions = [
-                        {
-                            "experiment_id": r.experiment_id,
-                            "variant_name": r.variant_name,
-                            "user_id": r.owner_id,
-                            "trace_id": r.trace_id,
-                            "latency_ms": r.latency_ms,
-                            "tokens_consumed": r.tokens_consumed,
-                            "cost_usd": r.cost_usd,
-                            "unsupported": r.unsupported,
-                            "feedback_score": r.feedback_score,
-                        }
-                        for r in db_rows
-                    ]
-        except Exception:
-            pass
-
-        if not exp_impressions:
+                exp_impressions = [
+                    {
+                        "experiment_id": r.experiment_id,
+                        "variant_name": r.variant_name,
+                        "user_id": r.owner_id,
+                        "trace_id": r.trace_id,
+                        "latency_ms": r.latency_ms,
+                        "tokens_consumed": r.tokens_consumed,
+                        "cost_usd": r.cost_usd,
+                        "unsupported": r.unsupported,
+                        "feedback_score": r.feedback_score,
+                    }
+                    for r in db_rows
+                ]
+        else:
             exp_impressions = [
                 i
-                for i in self._impressions
-                if i["experiment_id"] == experiment_id and (not owner_id or i.get("user_id") == owner_id)
+                for i in self._ephemeral_impressions
+                if i["experiment_id"] == experiment_id
             ]
         total_traffic = len(exp_impressions)
 
