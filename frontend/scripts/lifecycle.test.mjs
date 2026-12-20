@@ -230,3 +230,30 @@ test("RagvionHomeClient strictly decouples auth init, conversation init, and bac
   // Background refresh does not trigger skeleton loading state
   assert.match(homeSrc, /conversationsLoading=\{conversationInitStatus === "initializing" && sessions\.length === 0\}/);
 });
+
+test("refreshAccessSession clears stale session hint on 403 CSRF rejection instead of throwing temporary error", async () => {
+  window.sessionStorage.clear();
+  window.localStorage.clear();
+  setAuthSessionHint(true);
+  assert.equal(hasClientSessionHint(), true);
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/auth/refresh")) {
+      return new Response(JSON.stringify({ detail: "Invalid or missing CSRF token." }), {
+        status: 403,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ detail: "Authentication required." }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  try {
+    await assert.rejects(() => apiMod.fetchAccountProfile(), (err) => err.status === 401);
+    assert.equal(hasClientSessionHint(), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

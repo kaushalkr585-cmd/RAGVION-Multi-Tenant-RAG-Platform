@@ -229,7 +229,7 @@ async function refreshAccessSession(): Promise<boolean> {
         setAuthSessionHint(true);
         return true;
       }
-      if (refreshRes.status === 400 || refreshRes.status === 401) clearStoredTokens();
+      if (refreshRes.status === 400 || refreshRes.status === 401 || refreshRes.status === 403) clearStoredTokens();
       else throw new ApiError("Session refresh is temporarily unavailable.", refreshRes.status);
       return false;
     })().finally(() => {

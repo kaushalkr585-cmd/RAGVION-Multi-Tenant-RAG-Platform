@@ -43,7 +43,9 @@ WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential && \
     rm -rf /var/lib/apt/lists/*
 COPY backend/requirements.txt ./requirements.txt
-RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt
+# Install CPU-only PyTorch first so sentence-transformers does not pull multi-GB CUDA wheels.
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.2,<3" && \
+    pip install --no-cache-dir -r requirements.txt
 
 FROM python:3.12.16-slim-bookworm AS backend-runtime
 ENV VIRTUAL_ENV=/opt/venv \
