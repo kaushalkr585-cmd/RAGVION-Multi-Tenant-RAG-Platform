@@ -336,3 +336,188 @@ export function buildFallbackDocumentSuggestions(
     `Summarize the main methodologies or recommendations across your active documents.`,
   ];
 }
+
+const CONVERSATIONAL_FOLLOW_UP_RE =
+  /(?:\?|\bwhat\s+(?:can|could|should|would)\s+(?:i|we)\s+(?:help|do|assist|explore|start|work)\b|\bwhat\s+(?:topic|task|question|concept|file|document|code|issue)\s+(?:would\s+you|do\s+you|are\s+you)\b|\b(?:do|would|could|did)\s+you\s+(?:need|want|like|prefer|have\s+a\s+specific|have\s+any)\b|\bis\s+there\s+(?:a|any|anything|something)\b|\b(?:can|could|may|shall)\s+i\s+(?:help|assist|clarify|explain|start|suggest)\b|\bhow\s+(?:can|may|could|should)\s+i\s+(?:help|assist)\b|\b(?:let\s+me\s+know|tell\s+me\s+what|anything\s+else|which\s+(?:one|topic)\s+would)\b|\b(?:struggling\s+to\s+understand|specific\s+code\s+snippet|particular\s+task|help\s+you\s+with)\b|\b(?:like\s+to\s+start|explore\s+first|happy\s+to\s+help|need\s+assistance|assist\s+you)\b|\b(?:feel\s+free\s+to|got\s+any\s+questions|questions\s+about\s+your)\b)/i;
+
+const FOLLOW_UP_STOPWORDS = new Set([
+  "a", "an", "the", "this", "that", "these", "those", "your", "my", "our",
+  "for", "to", "in", "on", "of", "with", "and", "or", "from", "into", "about",
+  "as", "by", "at", "is", "are", "me", "it",
+]);
+
+function followUpTokens(text: string): Set<string> {
+  const words = (text || "").toLowerCase().match(/[a-z0-9]+/g) || [];
+  return new Set(words.filter((w) => w.length > 1 && !FOLLOW_UP_STOPWORDS.has(w)));
+}
+
+function isDuplicateFollowUp(candidate: string, priorTexts: readonly string[]): boolean {
+  const candNorm = (candidate || "").toLowerCase().replace(/\W+/g, " ").trim();
+  if (!candNorm) return true;
+  const candToks = followUpTokens(candidate);
+  for (const prior of priorTexts) {
+    const priorNorm = (prior || "").toLowerCase().replace(/\W+/g, " ").trim();
+    if (!priorNorm) continue;
+    if (candNorm === priorNorm) return true;
+    const priorToks = followUpTokens(prior);
+    if (candToks.size > 0 && priorToks.size > 0) {
+      let shared = 0;
+      candToks.forEach((t) => {
+        if (priorToks.has(t)) shared += 1;
+      });
+      const union = candToks.size + priorToks.size - shared;
+      if (union > 0 && shared / union >= 0.72) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true if a follow-up chip is a generic conversational question
+ * rather than an actionable task (also strips legacy chips from older chats).
+ */
+export function isConversationalFollowUp(text: string): boolean {
+  const cleaned = (text || "").trim();
+  if (!cleaned) return true;
+  return CONVERSATIONAL_FOLLOW_UP_RE.test(cleaned);
+}
+
+/**
+ * Filters follow-up suggestions to at most 3 unique, actionable, non-conversational
+ * items, removing anything already asked, displayed, or completed.
+ */
+export function filterActionableFollowUps(
+  rawFollowUps: readonly string[] | undefined,
+  options: {
+    priorUserMessages?: readonly string[];
+    completedActions?: readonly string[];
+    isGuest?: boolean;
+    hasDocuments?: boolean;
+    maxItems?: number;
+  } = {}
+): string[] {
+  if (!rawFollowUps || rawFollowUps.length === 0) return [];
+  const maxItems = Math.min(Math.max(0, options.maxItems ?? 3), 3);
+  if (maxItems === 0) return [];
+
+  const priors: string[] = [
+    ...(options.priorUserMessages || []),
+    ...(options.completedActions || []),
+  ];
+  const results: string[] = [];
+
+  for (const item of rawFollowUps) {
+    const cleaned = (item || "").trim();
+    if (!cleaned || isConversationalFollowUp(cleaned)) continue;
+    const low = cleaned.toLowerCase();
+    // Never suggest Google Drive connect for guest sessions.
+    if (options.isGuest && low.includes("google drive")) continue;
+    // Don't tell a user with active documents to upload the very first document on greeting chips.
+    if (options.hasDocuments && /^upload a (?:document|file)$/i.test(cleaned)) continue;
+    if (isDuplicateFollowUp(cleaned, [...priors, ...results])) continue;
+    results.push(cleaned);
+    if (results.length >= maxItems) break;
+  }
+  return results;
+}
+
+export type FollowUpAction =
+  | { kind: "upload" }
+  | { kind: "connect_drive" }
+  | { kind: "explore_workspace" }
+  | { kind: "prompt"; prompt: string };
+
+/**
+ * Resolves an actionable suggestion chip label into either a direct UI workflow
+ * action (upload, Drive connect, workspace explorer) or an executable task prompt.
+ */
+export function resolveFollowUpAction(
+  label: string,
+  context: {
+    hasDocuments?: boolean;
+    documentCount?: number;
+    documentNames?: readonly string[];
+  } = {}
+): FollowUpAction {
+  const cleaned = (label || "").trim();
+  const low = cleaned.toLowerCase();
+
+  if (/^upload\s+(?:a\s+)?(?:document|file|documents|files)\b/.test(low)) {
+    return { kind: "upload" };
+  }
+  if (/^(?:connect|link|import\s+from)\s+google\s+drive\b/.test(low)) {
+    return { kind: "connect_drive" };
+  }
+  if (/^(?:explore|open|browse|view)\s+(?:the\s+|your\s+)?(?:workspace|documents|vault)\b/.test(low)) {
+    return { kind: "explore_workspace" };
+  }
+
+  const docCount = context.documentCount ?? (context.hasDocuments ? 1 : 0);
+  const docName = context.documentNames?.[0];
+
+  if (/^summarize\s+documents?\b/.test(low)) {
+    return {
+      kind: "prompt",
+      prompt:
+        docCount >= 2
+          ? "Summarize the active documents with main topics, key findings, and citations."
+          : docName
+            ? `Summarize ${docName} with key sections, takeaways, and citations.`
+            : "Summarize the active document with key sections, takeaways, and citations.",
+    };
+  }
+  if (/^extract\s+key\s+insights\b/.test(low)) {
+    return {
+      kind: "prompt",
+      prompt: docName
+        ? `Extract the key insights, metrics, and conclusions from ${docName} with citations.`
+        : "Extract the key insights, metrics, and conclusions from the active documents with citations.",
+    };
+  }
+  if (/^generate\s+faqs?\b/.test(low)) {
+    return {
+      kind: "prompt",
+      prompt: docName
+        ? `Generate concise FAQs with grounded answers and citations from ${docName}.`
+        : "Generate concise FAQs with grounded answers and citations from the active documents.",
+    };
+  }
+  if (/^compare\s+documents\b/.test(low)) {
+    return {
+      kind: "prompt",
+      prompt: "Compare the active documents in a structured table highlighting agreements, differences, and key citations.",
+    };
+  }
+  if (/^find\s+supporting\s+evidence\b/.test(low)) {
+    return {
+      kind: "prompt",
+      prompt: "Find the strongest supporting evidence and exact citations for the key claims in your previous answer.",
+    };
+  }
+  if (/^generate\s+(?:a\s+)?structured\s+report\b/.test(low)) {
+    return {
+      kind: "prompt",
+      prompt: "Generate a structured report with an executive summary, key findings, supporting evidence, and open risks.",
+    };
+  }
+  if (/^generate\s+(?:a\s+)?code\s+example\b/.test(low)) {
+    return {
+      kind: "prompt",
+      prompt: "Generate a clean, runnable code example demonstrating the concept from your previous answer.",
+    };
+  }
+  if (/^show\s+implementation\s+steps\b/.test(low)) {
+    return {
+      kind: "prompt",
+      prompt: "Show concise, numbered implementation steps for the approach from your previous answer.",
+    };
+  }
+  if (/^create\s+(?:a\s+)?practical\s+example\b/.test(low)) {
+    return {
+      kind: "prompt",
+      prompt: "Create a concrete, practical real-world example illustrating the concept from your previous answer.",
+    };
+  }
+
+  return { kind: "prompt", prompt: cleaned };
+}

@@ -42,7 +42,9 @@ import {
 } from "@/lib/greetings";
 import {
   EMPTY_SUGGESTION_ROTATION_COUNT,
+  filterActionableFollowUps,
   getEmptyStateSuggestions,
+  resolveFollowUpAction,
 } from "@/lib/suggestions";
 import {
   createMessageAnimationTrackerState,
@@ -184,6 +186,8 @@ export function UnifiedAskView({
   // Auto-scroll management
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const followUpUploadInputRef = useRef<HTMLInputElement>(null);
+  const clickedFollowUpsBySessionRef = useRef<Map<string, string[]>>(new Map());
   const userScrolledUpRef = useRef<boolean>(false);
   const lastScrollTopRef = useRef<number>(0);
   const isProgrammaticScrollRef = useRef<boolean>(false);
@@ -357,7 +361,7 @@ export function UnifiedAskView({
           el.scrollTop = targetTop;
           lastScrollTopRef.current = el.scrollTop;
           const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-          setShowJumpToPresent(dist > 80);
+          setShowJumpToPresent(dist > 120);
           requestAnimationFrame(() => {
             isProgrammaticScrollRef.current = false;
           });
@@ -399,7 +403,7 @@ export function UnifiedAskView({
 
     const { scrollTop, scrollHeight, clientHeight } = container;
     const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
-    setShowJumpToPresent(distanceFromBottom > 80);
+    setShowJumpToPresent(distanceFromBottom > 120);
 
     if (!isProgrammaticScrollRef.current) {
       if (scrollTop < lastScrollTopRef.current - 4 && distanceFromBottom > 60) {
@@ -434,7 +438,7 @@ export function UnifiedAskView({
       el.scrollTop = targetTop;
       lastScrollTopRef.current = el.scrollTop;
       const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-      setShowJumpToPresent(dist > 80);
+      setShowJumpToPresent(dist > 120);
       if (convId && convId !== "draft") {
         onSaveScrollState?.(convId, el.scrollTop, dist <= 60);
       }
@@ -521,10 +525,32 @@ export function UnifiedAskView({
   );
 
   const handleFollowUpClick = useCallback(
-    (fq: string) => {
-      handleUserSubmit(fq);
+    (label: string) => {
+      const sessionKey = activeSession.id || "draft";
+      const existingClicked = clickedFollowUpsBySessionRef.current.get(sessionKey) || [];
+      if (!existingClicked.includes(label)) {
+        clickedFollowUpsBySessionRef.current.set(sessionKey, [...existingClicked, label]);
+      }
+
+      const activeDocs = documents.filter((d) => d.selected && d.status === "completed");
+      const readyDocs = activeDocs.length > 0 ? activeDocs : documents.filter((d) => d.status === "completed");
+      const action = resolveFollowUpAction(label, {
+        hasDocuments: readyDocs.length > 0,
+        documentCount: readyDocs.length,
+        documentNames: readyDocs.map((d) => d.filename).filter(Boolean),
+      });
+
+      if (action.kind === "upload") {
+        followUpUploadInputRef.current?.click();
+        return;
+      }
+      if (action.kind === "connect_drive" || action.kind === "explore_workspace") {
+        onOpenDocuments();
+        return;
+      }
+      handleUserSubmit(action.prompt);
     },
-    [handleUserSubmit]
+    [activeSession.id, documents, handleUserSubmit, onOpenDocuments]
   );
 
   const handleRegenerateClick = useCallback(
@@ -902,7 +928,7 @@ export function UnifiedAskView({
                 ref={messagesContainerRef}
                 data-thread-scroll="true"
                 onScroll={handleContainerScroll}
-                className="h-full overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-8 pt-5 pb-14 md:pb-8"
+                className="h-full overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-8 pt-5 pb-16 md:pb-8"
               >
                 <div
                   key={stableThreadSwitchKey}
@@ -961,6 +987,27 @@ export function UnifiedAskView({
                       ? { ...msg, content: streamingText }
                       : msg;
 
+                  const isLatestMessage = idx === activeSession.messages.length - 1;
+                  const readyDocCount = documents.filter((d) => d.status === "completed").length;
+                  const priorUserMessages = isLatestMessage
+                    ? activeSession.messages
+                        .filter((m) => m.role === "user")
+                        .map((m) => m.content)
+                    : [];
+                  const completedActions = isLatestMessage
+                    ? clickedFollowUpsBySessionRef.current.get(activeSession.id || "draft") || []
+                    : [];
+                  const filteredFollowUps =
+                    isLatestMessage && !isCurrentStreaming
+                      ? filterActionableFollowUps(effectiveMsg.responseMeta?.suggested_follow_ups, {
+                          priorUserMessages,
+                          completedActions,
+                          isGuest,
+                          hasDocuments: readyDocCount > 0,
+                          maxItems: 3,
+                        })
+                      : [];
+
                   return (
                     <div key={msg.id} className={animatedMessageIds.has(msg.id) ? "ragvion-msg-enter" : undefined}>
                       <AssistantMessage
@@ -974,6 +1021,8 @@ export function UnifiedAskView({
                         onOpenSources={() => handleOpenSourcesPanel(msg.id)}
                         onOpenTrace={() => handleOpenTracePanel(msg.id)}
                         onFollowUpClick={handleFollowUpClick}
+                        followUpsOverride={filteredFollowUps}
+                        showFollowUps={isLatestMessage && !isCurrentStreaming}
                         activeCitationIndex={
                           inspectedAssistantWithMeta?.id === msg.id
                             ? (selectedCitation?.citation_index ?? null)
@@ -987,16 +1036,37 @@ export function UnifiedAskView({
                   <div ref={messagesEndRef} className="h-2" />
                 </div>
               </div>
+              <input
+                ref={followUpUploadInputRef}
+                type="file"
+                multiple
+                accept=".pdf,.docx,.txt,.md,.markdown,.csv,.xlsx"
+                className="sr-only"
+                tabIndex={-1}
+                aria-hidden="true"
+                onChange={(e) => {
+                  const files = e.target.files;
+                  if (files && files.length > 0) {
+                    void onUploadLocalFiles(files);
+                  }
+                  e.target.value = "";
+                }}
+              />
               {showJumpToPresent && (
-                <button
-                  type="button"
-                  onClick={jumpToPresent}
-                  className="ragvion-btn ragvion-popover-enter absolute bottom-3 left-1/2 z-10 inline-flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-alabaster/95 text-ink shadow-lg backdrop-blur-sm hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/40 md:hidden cursor-pointer"
-                  aria-label="Jump to present"
-                  title="Jump to present"
+                <div
+                  data-scroll-to-bottom-wrapper="mobile"
+                  className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center md:hidden"
                 >
-                  <ArrowDown className="h-4 w-4" aria-hidden="true" />
-                </button>
+                  <button
+                    type="button"
+                    onClick={jumpToPresent}
+                    className="ragvion-btn ragvion-popover-enter pointer-events-auto inline-flex h-9 w-9 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-alabaster/95 text-ink shadow-lg backdrop-blur-sm hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/40 cursor-pointer"
+                    aria-label="Jump to present"
+                    title="Jump to present"
+                  >
+                    <ArrowDown className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </div>
               )}
             </div>
 

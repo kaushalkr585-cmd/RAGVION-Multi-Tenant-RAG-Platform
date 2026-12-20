@@ -38,6 +38,8 @@ interface AssistantMessageProps {
   onOpenSources?: () => void;
   onOpenTrace?: () => void;
   onFollowUpClick?: (prompt: string) => void;
+  followUpsOverride?: string[];
+  showFollowUps?: boolean;
   activeCitationIndex?: number | null;
   isGuest?: boolean;
 }
@@ -55,6 +57,8 @@ export const AssistantMessage = React.memo(
     onOpenSources,
     onOpenTrace,
     onFollowUpClick,
+    followUpsOverride,
+    showFollowUps = true,
     activeCitationIndex,
     isGuest = false,
   }: AssistantMessageProps) {
@@ -69,7 +73,7 @@ export const AssistantMessage = React.memo(
 
   const meta = message.responseMeta;
   const citations = meta?.citations || [];
-  const followUps = meta?.suggested_follow_ups || [];
+  const followUps = showFollowUps ? (followUpsOverride ?? meta?.suggested_follow_ups ?? []) : [];
   const traceId = meta?.trace_id;
   const provenance = meta?.provenance || meta?.guardrails?.provenance || null;
 

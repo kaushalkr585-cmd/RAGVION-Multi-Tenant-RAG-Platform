@@ -1861,13 +1861,23 @@ async def chat_stream(
                                 followup_task is None
                                 and gen_chars >= 260
                                 and llm.is_live
+                                and not is_casual_conv
                             ):
+                                _chat_doc_count = (
+                                    len(effective_document_ids)
+                                    if effective_document_ids
+                                    else (1 if (effective_document_id or has_user_docs) else 0)
+                                )
                                 followup_task = asyncio.create_task(
                                     workflow.memory.suggest_follow_ups(
                                         query=sanitized_query,
-                                        answer="".join(gen_parts)[:300],
+                                        answer="".join(gen_parts)[:360],
                                         context_chunks=[],
                                         llm_client=llm,
+                                        history=history,
+                                        document_count=_chat_doc_count,
+                                        is_casual=is_casual_conv,
+                                        is_guest=False,
                                     )
                                 )
                         leftover = gen_stream_guard.drain_buffered()
@@ -1914,7 +1924,12 @@ async def chat_stream(
                     except Exception:
                         if not followup_task.done():
                             followup_task.cancel()
-                elif len(complete.strip()) >= 40 and llm.is_live:
+                elif len(complete.strip()) >= 20:
+                    _chat_doc_count = (
+                        len(effective_document_ids)
+                        if effective_document_ids
+                        else (1 if (effective_document_id or has_user_docs) else 0)
+                    )
                     try:
                         follow_ups = await asyncio.wait_for(
                             workflow.memory.suggest_follow_ups(
@@ -1922,6 +1937,10 @@ async def chat_stream(
                                 answer=complete,
                                 context_chunks=[],
                                 llm_client=llm,
+                                history=history,
+                                document_count=_chat_doc_count,
+                                is_casual=is_casual_conv,
+                                is_guest=False,
                             ),
                             timeout=0.9,
                         )
@@ -3251,12 +3270,21 @@ async def chat_stream(
                             and rag_chars >= 260
                             and llm.is_live
                         ):
+                            _rag_doc_count = (
+                                len(effective_document_ids)
+                                if effective_document_ids
+                                else (1 if (effective_document_id or has_user_docs) else 0)
+                            )
                             rag_followup_task = asyncio.create_task(
                                 workflow.memory.suggest_follow_ups(
                                     query=sanitized_query,
-                                    answer="".join(full_answer_parts)[:300],
+                                    answer="".join(full_answer_parts)[:360],
                                     context_chunks=retrieved_chunks,
                                     llm_client=llm,
+                                    history=history,
+                                    document_count=_rag_doc_count,
+                                    is_casual=False,
+                                    is_guest=False,
                                 )
                             )
                     rag_leftover = rag_stream_guard.drain_buffered()
@@ -3448,6 +3476,11 @@ async def chat_stream(
                     if not rag_followup_task.done():
                         rag_followup_task.cancel()
             elif len(complete_answer.strip()) >= 40 and llm.is_live:
+                _rag_doc_count = (
+                    len(effective_document_ids)
+                    if effective_document_ids
+                    else (1 if (effective_document_id or has_user_docs) else 0)
+                )
                 try:
                     follow_ups = await asyncio.wait_for(
                         workflow.memory.suggest_follow_ups(
@@ -3455,6 +3488,10 @@ async def chat_stream(
                             answer=complete_answer,
                             context_chunks=retrieved_chunks,
                             llm_client=llm,
+                            history=history,
+                            document_count=_rag_doc_count,
+                            is_casual=False,
+                            is_guest=False,
                         ),
                         timeout=0.9,
                     )

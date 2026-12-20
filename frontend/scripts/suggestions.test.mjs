@@ -20,7 +20,10 @@ const {
   writeCachedDocumentSuggestions,
   clearCachedDocumentSuggestionsForScope,
   buildFallbackDocumentSuggestions,
+  filterActionableFollowUps,
+  isConversationalFollowUp,
   isDocumentProcessingStatus,
+  resolveFollowUpAction,
 } = suggestionsMod;
 
 function installMockSessionStorage() {
@@ -156,4 +159,85 @@ test("status detection and metadata fallbacks handle single and multi-doc collec
   ]);
   assert.equal(multi.length, 4);
   assert.ok(multi[0].includes("alpha.pdf") && multi[0].includes("beta.pdf"));
+});
+
+test("filterActionableFollowUps strips legacy conversational questions, duplicates, guest Drive, and caps at 3", () => {
+  const mixed = [
+    "What can I help you with today?",
+    "Do you need help with a specific code snippet?",
+    "Connect Google Drive",
+    "Upload a document",
+    "Summarize document",
+    "Extract key insights",
+    "Generate FAQs",
+    "Generate a structured report",
+  ];
+
+  // Guest with no docs: Drive removed, conversational removed, max 3
+  assert.deepEqual(
+    filterActionableFollowUps(mixed, { isGuest: true, hasDocuments: false }),
+    ["Upload a document", "Summarize document", "Extract key insights"]
+  );
+
+  // Authenticated with active doc and prior Summarize request
+  assert.deepEqual(
+    filterActionableFollowUps(mixed, {
+      isGuest: false,
+      hasDocuments: true,
+      priorUserMessages: ["Summarize document"],
+      completedActions: ["Extract key insights"],
+    }),
+    ["Connect Google Drive", "Generate FAQs", "Generate a structured report"]
+  );
+
+  // Legacy-only list yields zero suggestions
+  assert.deepEqual(
+    filterActionableFollowUps([
+      "What topic would you like to explore first?",
+      "Is there a particular task you'd like to start?",
+    ]),
+    []
+  );
+  assert.equal(isConversationalFollowUp("What can I help you with today?"), true);
+  assert.equal(isConversationalFollowUp("Generate code example"), false);
+});
+
+test("resolveFollowUpAction routes workspace actions directly and expands task prompts", () => {
+  assert.deepEqual(resolveFollowUpAction("Upload a document"), { kind: "upload" });
+  assert.deepEqual(resolveFollowUpAction("Connect Google Drive"), { kind: "connect_drive" });
+  assert.deepEqual(resolveFollowUpAction("Explore workspace"), { kind: "explore_workspace" });
+
+  const summarize = resolveFollowUpAction("Summarize document", {
+    hasDocuments: true,
+    documentCount: 1,
+    documentNames: ["report.pdf"],
+  });
+  assert.equal(summarize.kind, "prompt");
+  assert.match(summarize.prompt, /report\.pdf/);
+
+  const compare = resolveFollowUpAction("Compare documents", {
+    hasDocuments: true,
+    documentCount: 2,
+  });
+  assert.equal(compare.kind, "prompt");
+  assert.match(compare.prompt, /structured table/i);
+
+  const code = resolveFollowUpAction("Generate code example");
+  assert.equal(code.kind, "prompt");
+  assert.match(code.prompt, /code example/i);
+});
+
+test("UnifiedAskView centers mobile scroll-to-bottom button via flex wrapper without competing transform", async () => {
+  const askSrc = await readFile(
+    new URL("../src/components/UnifiedAskView.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.match(
+    askSrc,
+    /data-scroll-to-bottom-wrapper="mobile"\s+className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center md:hidden"/
+  );
+  assert.doesNotMatch(
+    askSrc,
+    /ragvion-popover-enter[^\n]*-translate-x-1\/2/
+  );
 });

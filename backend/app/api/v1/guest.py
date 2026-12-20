@@ -1557,11 +1557,18 @@ async def guest_chat_stream(
                     conversation_context_used=route_decision.uses_conversation_context,
                     execution_trace=trace_steps,
                 )
+                _guest_doc_count = len(_GUEST_SESSION_DOCS.get(gid, set())) or (
+                    1 if has_guest_docs else 0
+                )
                 follow_ups = await followup_suggester.suggest_follow_ups(
                     query=sanitized_query,
                     answer=complete,
                     context_chunks=[],
                     llm_client=llm,
+                    history=guest_history,
+                    document_count=_guest_doc_count,
+                    is_casual=is_casual_conv,
+                    is_guest=True,
                 )
                 _GUEST_LAST_MODE[gid] = "general_chat"
 

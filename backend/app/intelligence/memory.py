@@ -7,7 +7,7 @@ applies sliding window context truncation, and synthesizes context-aware follow-
 from collections import OrderedDict
 import re
 from datetime import datetime, timezone
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from sqlalchemy.orm import Session
 
@@ -20,6 +20,170 @@ from app.schemas.chat import ChatMessage, RetrievedChunk
 from app.schemas.guardrails import CitationItem
 
 logger = get_logger(__name__)
+
+
+_CONVERSATIONAL_SUGGESTION_RE = re.compile(
+    r"(?:"
+    r"\?|"
+    r"\bwhat\s+(?:can|could|should|would)\s+(?:i|we)\s+(?:help|do|assist|explore|start|work)\b|"
+    r"\bwhat\s+(?:topic|task|question|concept|file|document|code|issue)\s+(?:would\s+you|do\s+you|are\s+you)\b|"
+    r"\b(?:do|would|could|did)\s+you\s+(?:need|want|like|prefer|have\s+a\s+specific|have\s+any)\b|"
+    r"\bis\s+there\s+(?:a|any|anything|something)\b|"
+    r"\b(?:can|could|may|shall)\s+i\s+(?:help|assist|clarify|explain|start|suggest)\b|"
+    r"\bhow\s+(?:can|may|could|should)\s+i\s+(?:help|assist)\b|"
+    r"\b(?:let\s+me\s+know|tell\s+me\s+what|anything\s+else|which\s+(?:one|topic)\s+would)\b|"
+    r"\b(?:struggling\s+to\s+understand|specific\s+code\s+snippet|particular\s+task|help\s+you\s+with)\b|"
+    r"\b(?:like\s+to\s+start|explore\s+first|happy\s+to\s+help|need\s+assistance|assist\s+you)\b|"
+    r"\b(?:feel\s+free\s+to|got\s+any\s+questions|questions\s+about\s+your)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_CLOSING_COURTESY_RE = re.compile(
+    r"^\s*(?:"
+    r"thanks?(?:\s+(?:a\s+lot|so\s+much|ragvion|again))?|thank\s+you(?:\s+(?:very\s+much|so\s+much|ragvion))?|thx|ty|"
+    r"bye|goodbye|see\s+(?:you|ya)(?:\s+later)?|cya|have\s+a\s+(?:good|great|nice)\s+day|"
+    r"ok(?:ay)?|k|cool|great|awesome|got\s+it|understood|makes\s+sense|sounds\s+good|perfect|nice(?:\s+one)?|well\s+done"
+    r")[!.,?\s]*$",
+    flags=re.IGNORECASE,
+)
+
+_META_CHATBOT_PROMPT_RE = re.compile(
+    r"^\s*(?:"
+    r"what\s+can\s+(?:i|you)\s+(?:help|do)(?:\s+(?:you|me))?\s*(?:with)?(?:\s+today)?|"
+    r"what\s+topic\s+would\s+you\s+like\s+to\s+explore(?:\s+first)?|"
+    r"do\s+you\s+need\s+(?:help|assistance)\s+with\s+(?:any\s+)?specific\s+(?:files?|documents?|code(?:\s+snippet)?)|"
+    r"is\s+there\s+a\s+(?:particular\s+task|concept)\s+you(?:'d|\s+would|\s+are)"
+    r")[!.,?\s]*$",
+    flags=re.IGNORECASE,
+)
+
+_ACTION_VERB_START_RE = re.compile(
+    r"^(?:"
+    r"upload|connect|explore|browse|open|summarize|summarise|extract|generate|create|build|"
+    r"compare|contrast|find|verify|check|trace|list|show|explain|walk|break|map|outline|"
+    r"convert|format|export|draft|write|add|run|test|benchmark|debug|refactor|optimize|optimise|"
+    r"review|analyze|analyse|audit|highlight|distill|simplify|expand|deepen|calculate|validate|"
+    r"derive|apply|implement|visualize|visualise|turn|identify|translate|rewrite|shorten|clarify|"
+    r"inspect|prepare|produce|cite|cross[- ]?check|diagram|troubleshoot|estimate"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+_SUGGESTION_STOPWORDS = frozenset({
+    "a", "an", "the", "this", "that", "these", "those", "your", "my", "our",
+    "for", "to", "in", "on", "of", "with", "and", "or", "from", "into", "about",
+    "as", "by", "at", "is", "are", "me", "it",
+})
+
+
+def _suggestion_tokens(text: str) -> set[str]:
+    words = re.findall(r"[a-z0-9]+", (text or "").lower())
+    return {w for w in words if w not in _SUGGESTION_STOPWORDS and len(w) > 1}
+
+
+def _is_duplicate_suggestion(candidate: str, prior_texts: List[str]) -> bool:
+    cand_norm = re.sub(r"\W+", " ", (candidate or "").lower()).strip()
+    if not cand_norm:
+        return True
+    cand_toks = _suggestion_tokens(candidate)
+    for prior in prior_texts:
+        prior_norm = re.sub(r"\W+", " ", (prior or "").lower()).strip()
+        if not prior_norm:
+            continue
+        if cand_norm == prior_norm:
+            return True
+        prior_toks = _suggestion_tokens(prior)
+        if cand_toks and prior_toks:
+            overlap = len(cand_toks & prior_toks) / len(cand_toks | prior_toks)
+            if overlap >= 0.72:
+                return True
+    return False
+
+
+def is_conversational_suggestion(text: str) -> bool:
+    """Return True if a candidate suggestion is a conversational/meta question instead of an action."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    return bool(_CONVERSATIONAL_SUGGESTION_RE.search(cleaned))
+
+
+def _is_valid_action_suggestion(text: str) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned or cleaned.upper() in {"NONE", "N/A", "NULL"}:
+        return False
+    if is_conversational_suggestion(cleaned):
+        return False
+    word_count = len(cleaned.split())
+    if word_count < 2 or word_count > 10:
+        return False
+    if len(cleaned) > 68:
+        return False
+    if not _ACTION_VERB_START_RE.match(cleaned):
+        return False
+    return True
+
+
+def _extract_history_user_texts(history: Optional[List[Any]]) -> List[str]:
+    texts: List[str] = []
+    if not history:
+        return texts
+    for item in history[-10:]:
+        if isinstance(item, dict):
+            role = str(item.get("role", "")).lower()
+            content = str(item.get("content", "") or "")
+        else:
+            role = str(getattr(item, "role", "")).lower()
+            content = str(getattr(item, "content", "") or "")
+        if role == "user" and content.strip():
+            texts.append(content.strip())
+    return texts
+
+
+def build_workspace_action_suggestions(
+    *,
+    document_count: int = 0,
+    is_guest: bool = False,
+    prior_texts: Optional[List[str]] = None,
+    limit: int = 3,
+) -> List[str]:
+    """Return workspace-state-aware actionable suggestions for greetings without calling an LLM."""
+    if limit <= 0:
+        return []
+    priors = list(prior_texts or [])
+    if document_count >= 2:
+        pool = [
+            "Compare documents",
+            "Summarize documents",
+            "Extract key insights",
+            "Generate a structured report",
+        ]
+    elif document_count == 1:
+        pool = [
+            "Summarize document",
+            "Extract key insights",
+            "Generate FAQs",
+            "Generate a structured report",
+        ]
+    elif is_guest:
+        pool = [
+            "Upload a document",
+            "Explore workspace",
+        ]
+    else:
+        pool = [
+            "Upload a document",
+            "Connect Google Drive",
+            "Explore workspace",
+        ]
+    results: List[str] = []
+    for candidate in pool:
+        if not _is_duplicate_suggestion(candidate, priors + results):
+            results.append(candidate)
+        if len(results) >= min(limit, 3):
+            break
+    return results
 
 
 class ConversationMemoryManager:
@@ -532,18 +696,63 @@ class ConversationMemoryManager:
         context_chunks: List[RetrievedChunk],
         llm_client: Optional[GroqLLMClient] = None,
         count: int = 3,
+        history: Optional[List[Any]] = None,
+        document_count: int = 0,
+        is_casual: bool = False,
+        is_guest: bool = False,
     ) -> List[str]:
-        """Generate context-aware follow-up question suggestions when naturally appropriate.
+        """Generate up to 3 concise, actionable next-step tasks (never conversational questions).
 
-        Avoids spamming repetitive generic questions after short, conversational, or refusal turns.
+        - For closings, thanks, refusals, or errors: returns [] (zero suggestions).
+        - For pure greetings / legacy meta-questions: returns deterministic workspace actions
+          without making an unnecessary LLM call.
+        - For substantive document or technical turns: asks the LLM for 0-3 imperative,
+          context-anchored next actions, strictly rejecting questions, conversational loops,
+          and duplicates of prior user prompts.
         """
-        # Never append follow-ups on refusals, errors, or trivial responses
-        low_ans = answer.lower()
+        max_items = min(max(0, count), 3)
+        if max_items == 0:
+            return []
+
+        raw_query = (query or "").strip()
+        raw_answer = (answer or "").strip()
+        low_ans = raw_answer.lower()
+
         if (
             "do not have enough relevant information" in low_ans
             or "i cannot process" in low_ans
-            or len(answer.strip()) < 40
+            or "could not verify" in low_ans
+            or len(raw_answer) < 20
         ):
+            return []
+
+        if _CLOSING_COURTESY_RE.match(raw_query):
+            return []
+
+        distinct_chunk_docs = {
+            c.filename for c in (context_chunks or []) if getattr(c, "filename", None)
+        }
+        effective_doc_count = max(int(document_count or 0), len(distinct_chunk_docs))
+        history_user_texts = _extract_history_user_texts(history)
+        prior_texts = [raw_query, *history_user_texts]
+
+        # Greeting or legacy meta-question clicked from old threads -> zero LLM calls, pure actionable tasks.
+        from app.intelligence.router import is_pure_casual_conversation
+
+        is_greeting_or_meta = (
+            is_casual
+            or is_pure_casual_conversation(raw_query)
+            or bool(_META_CHATBOT_PROMPT_RE.match(raw_query))
+        )
+        if is_greeting_or_meta:
+            return build_workspace_action_suggestions(
+                document_count=effective_doc_count,
+                is_guest=is_guest,
+                prior_texts=prior_texts,
+                limit=max_items,
+            )
+
+        if len(raw_answer) < 40:
             return []
 
         llm = llm_client or GroqLLMClient()
@@ -556,49 +765,67 @@ class ConversationMemoryManager:
                 for c in context_chunks[:3]
             )
             if context_chunks
-            else "No document context is active. Base suggestions ONLY on general concepts from the user's question and assistant's answer; never invent or assume uploaded documents."
+            else (
+                f"No document passages were retrieved for this turn "
+                f"(workspace has {effective_doc_count} uploaded document(s)). "
+                "Base actions strictly on the actual concepts discussed in the query and answer; "
+                "do NOT invent uploaded document contents."
+            )
+        )
+        recent_actions_text = (
+            "; ".join(history_user_texts[-4:]) if history_user_texts else "None"
         )
         prompt = (
-            "Given the user's question, the assistant's answer, and optional document context, "
-            "suggest 2 or 3 short, distinct follow-up questions (maximum 12 words each). "
-            "Rules:\n"
-            "- Directly continue the user's actual question with a logical next angle.\n"
-            "- When document context is provided, anchor questions strictly in entities or topics present in that context.\n"
-            "- Never invent facts, company names, or assumptions not supported by the question/context.\n"
-            "- Never claim or imply documents contain facts that were just reported as missing.\n"
-            "- Return ONLY the questions, one per line, without numbering or bullets.\n\n"
-            f"User Question: {query}\n"
-            f"Answer Summary: {answer[:300]}\n"
+            "Suggest 0 to 3 concise, ACTIONABLE next tasks the user can click to execute immediately "
+            "after this turn. Every item MUST be a short imperative command (2 to 8 words).\n"
+            "STRICT RULES:\n"
+            "- NEVER write questions or include '?'.\n"
+            "- NEVER write conversational filler (no 'What can I help you with', 'Do you need help', "
+            "'Would you like', 'Is there a', 'Let me know', etc.).\n"
+            "- Start every item with a strong action verb (e.g. Summarize, Extract, Generate, Find, "
+            "Compare, Show, Create, Build, Outline, Verify, Convert, List, Explain, Map).\n"
+            "- When document passages are present, suggest document-grounded tasks (e.g. 'Find supporting "
+            "evidence for <topic>', 'Extract key insights', 'Generate a structured report', "
+            "'Compare documents' only if 2+ documents exist).\n"
+            "- When answering a technical/conceptual question, suggest practical follow-through "
+            "(e.g. 'Generate code example', 'Show implementation steps', 'Create a practical example').\n"
+            "- Do NOT repeat or paraphrase the current request or recent user actions.\n"
+            "- If no genuinely useful next action exists, output ONLY: NONE\n"
+            "- Output ONLY the action labels, one per line, without numbering, bullets, or quotes.\n\n"
+            f"Workspace Documents: {effective_doc_count}\n"
+            f"Recent User Actions: {recent_actions_text}\n"
+            f"Current User Message: {raw_query}\n"
+            f"Assistant Answer Excerpt: {raw_answer[:360]}\n"
             f"Context: {context_snippet}\n\n"
-            "Suggested Follow-ups:"
+            "Actionable Next Steps:"
         )
 
         try:
             raw = (
                 await llm.generate_prompt(
                     prompt=prompt,
-                    temperature=0.6,
+                    temperature=0.35,
                     model_override=llm.fast_model,
-                    max_tokens=160,
+                    max_tokens=120,
                     timeout=6.0,
                 )
             ).strip()
-            questions: List[str] = []
-            seen = set()
+            if not raw or raw.upper() == "NONE":
+                return []
+            actions: List[str] = []
             for line in raw.splitlines():
-                question = line.strip().lstrip("-*123456789. ").strip('"\' ')
-                normalized = re.sub(r"\W+", " ", question.lower()).strip()
-                if (
-                    question
-                    and "?" in question
-                    and len(question.split()) <= 12
-                    and normalized not in seen
-                ):
-                    questions.append(question)
-                    seen.add(normalized)
-                if len(questions) >= count:
+                candidate = line.strip().lstrip("-*•123456789.) ").strip('"\' ')
+                if candidate.upper() == "NONE":
+                    continue
+                candidate = candidate.rstrip(".;:")
+                if not _is_valid_action_suggestion(candidate):
+                    continue
+                if _is_duplicate_suggestion(candidate, prior_texts + actions):
+                    continue
+                actions.append(candidate)
+                if len(actions) >= max_items:
                     break
-            return questions
+            return actions
         except Exception as e:
             logger.debug(
                 f"Follow-up generation skipped or failed ({e}). Returning empty list."

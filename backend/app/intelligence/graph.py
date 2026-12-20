@@ -716,6 +716,10 @@ class RAGWorkflowOrchestrator:
                 answer=answer,
                 context_chunks=[],
                 llm_client=generation_llm,
+                history=history,
+                document_count=1 if state.get("has_user_documents", False) else 0,
+                is_casual=is_casual,
+                is_guest=state.get("user_id", "").startswith("guest_"),
             )
 
         self.memory.add_turn(
@@ -910,6 +914,10 @@ class RAGWorkflowOrchestrator:
                 answer=answer,
                 context_chunks=[],
                 llm_client=generation_llm,
+                history=history,
+                document_count=1 if state.get("has_user_documents", False) else 0,
+                is_casual=False,
+                is_guest=state.get("user_id", "").startswith("guest_"),
             )
 
         self.memory.add_turn(
@@ -1512,6 +1520,13 @@ class RAGWorkflowOrchestrator:
                 answer=answer,
                 context_chunks=chunks,
                 llm_client=generation_llm,
+                history=state.get("history", []),
+                document_count=max(
+                    len({c.filename for c in chunks if getattr(c, "filename", None)}),
+                    1 if state.get("has_user_documents", False) else 0,
+                ),
+                is_casual=False,
+                is_guest=state.get("user_id", "").startswith("guest_"),
             )
 
         self.memory.add_turn(
