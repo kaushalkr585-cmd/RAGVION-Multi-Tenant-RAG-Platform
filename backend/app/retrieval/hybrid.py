@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 from collections import OrderedDict
+import re
 from threading import Lock
 import time
 from typing import Any, Callable, Dict, Generator, List, Optional
@@ -31,6 +32,53 @@ from app.schemas.retrieval import (
 
 logger = get_logger(__name__)
 _HYBRID_SEARCH_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ragvion-hybrid")
+
+_TARGETED_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "what", "when", "where",
+    "which", "who", "whom", "whose", "why", "how", "are", "was", "were", "have",
+    "has", "had", "does", "did", "can", "could", "will", "would", "should", "find",
+    "give", "tell", "show", "pull", "fetch", "get", "extract", "search", "lookup",
+    "please", "uploaded", "upload", "attached", "file", "files", "pdf", "pdfs",
+    "doc", "docs", "docx", "xlsx", "csv", "document", "documents", "address",
+    "listed", "present", "available", "me", "my", "our", "your", "of", "in", "on",
+    "at", "to", "is", "be", "an", "a", "it",
+})
+_CONTACT_INTENT_RE = re.compile(
+    r"\b(email|e-mail|mail|contact|hr|recruiter|recruiting|talent|hiring|reach\s+out|careers?)\b",
+    flags=re.IGNORECASE,
+)
+_EMAIL_EXTRACT_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+
+def build_targeted_entity_query(query: str) -> Optional[str]:
+    """Build a focused secondary lexical query for entity/email/table lookups when initial recall is weak."""
+    raw = (query or "").strip()
+    if not raw:
+        return None
+    emails = _EMAIL_EXTRACT_RE.findall(raw)
+    words = re.findall(r"\b[A-Za-z0-9][A-Za-z0-9\-]*\b", raw)
+    entities = [
+        w for w in words
+        if w.lower() not in _TARGETED_STOPWORDS
+        and (len(w) >= 3 or w.isupper() or w.lower() in {"hr", "ey", "hp", "ge", "ai", "ml"})
+    ]
+    is_contact = bool(_CONTACT_INTENT_RE.search(raw))
+    if not emails and not entities:
+        return None
+    terms: List[str] = []
+    seen: set[str] = set()
+    for t in [*emails, *entities]:
+        low = t.lower()
+        if low not in seen:
+            terms.append(t)
+            seen.add(low)
+    if is_contact:
+        for syn in ("email", "hr", "contact", "recruiter"):
+            if syn not in seen:
+                terms.append(syn)
+                seen.add(syn)
+    expanded = " ".join(terms[:12]).strip()
+    return expanded if expanded and expanded.lower() != raw.lower() else None
 
 
 def _deduplicate_chunks(chunks: List[RetrievedChunk]) -> List[RetrievedChunk]:
@@ -466,6 +514,50 @@ class HybridRetriever:
             results=results,
             metrics=metrics,
         )
+
+    def search_secondary_targeted(
+        self,
+        *,
+        query: str,
+        top_k: int = 4,
+        document_id: Optional[str] = None,
+        document_ids: Optional[List[str]] = None,
+        user_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> List[RetrievedChunk]:
+        """Run a focused tenant-scoped lexical secondary retrieval pass before declaring absence."""
+        targeted_q = build_targeted_entity_query(query)
+        if not targeted_q:
+            return []
+        pool_k = max(top_k * 2, 8)
+        bm25_hits = self.bm25_index.search(
+            query=targeted_q,
+            top_k=pool_k,
+            document_id=document_id,
+            document_ids=document_ids,
+            user_id=user_id,
+            workspace_id=workspace_id,
+        )
+        # Prefer rows containing exact email matches or strong entity matches when contact info is requested.
+        is_contact = bool(_CONTACT_INTENT_RE.search(query or ""))
+        if is_contact and bm25_hits:
+            raw_entities = [
+                w.lower()
+                for w in re.findall(r"\b[A-Za-z0-9][A-Za-z0-9\-]*\b", query or "")
+                if w.lower() not in _TARGETED_STOPWORDS
+                and w.lower() not in {"email", "mail", "hr", "contact", "recruiter", "recruiting", "talent", "hiring"}
+                and (len(w) >= 3 or w.isupper() or w.lower() in {"ey", "hp", "ge"})
+            ]
+            def _rank_key(c: RetrievedChunk) -> tuple[int, int, float]:
+                low_text = (c.text or "").lower()
+                has_email = 1 if _EMAIL_EXTRACT_RE.search(c.text or "") else 0
+                has_entity = 1 if (not raw_entities or any(e in low_text for e in raw_entities)) else 0
+                return (has_email and has_entity, has_entity, float(c.score))
+            bm25_hits.sort(key=_rank_key, reverse=True)
+        for rank_idx, item in enumerate(bm25_hits[:top_k], start=1):
+            item.original_rank = rank_idx
+            item.final_rank = rank_idx
+        return bm25_hits[:top_k]
 
     def compare_strategies(
         self,

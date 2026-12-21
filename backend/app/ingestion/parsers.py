@@ -156,6 +156,104 @@ class PDFParser(BaseParser):
             return ""
 
     @staticmethod
+    def _extract_pypdf_page_with_tables(page: object) -> str:
+        """Extract text from a pypdf page while keeping tabular rows & header labels intact."""
+        raw_layout = ""
+        try:
+            raw_layout = page.extract_text(extraction_mode="layout") or ""  # type: ignore[attr-defined]
+        except TypeError:
+            raw_layout = ""
+        except Exception:
+            raw_layout = ""
+
+        if not raw_layout.strip():
+            raw_layout = page.extract_text() or ""  # type: ignore[attr-defined]
+
+        if not raw_layout.strip():
+            return ""
+
+        # Reconstruct multi-column lines separated by 2+ spaces or tabs into clean pipe-delimited rows
+        # so company names, roles, and email addresses remain tightly bound on the same row.
+        lines = raw_layout.splitlines()
+        col_split_re = re.compile(r"\s{2,}|\t+")
+        email_re = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+        parsed_lines: List[tuple[bool, List[str], str]] = []
+        for raw_ln in lines:
+            stripped = raw_ln.strip()
+            if not stripped:
+                parsed_lines.append((False, [], ""))
+                continue
+            parts = [re.sub(r"\s+", " ", p).strip() for p in col_split_re.split(stripped) if p.strip()]
+            is_tabular = len(parts) >= 2 and (
+                len(parts) >= 3
+                or bool(email_re.search(stripped))
+                or any(k in stripped.lower() for k in ("company", "email", "contact", "hr", "name", "role", "phone", "s.no", "sr."))
+            )
+            parsed_lines.append((is_tabular, parts, re.sub(r"\s+", " ", stripped)))
+
+        tabular_count = sum(1 for is_t, _, _ in parsed_lines if is_t)
+        if tabular_count < 2:
+            # Return normalized whitespace text while preserving single-line email bindings
+            return "\n".join(ln for _, _, ln in parsed_lines if ln).strip()
+
+        out_blocks: List[str] = []
+        table_buf: List[List[str]] = []
+
+        def _flush_table() -> None:
+            if not table_buf:
+                return
+            max_cols = max(len(r) for r in table_buf)
+            padded = [r + [""] * (max_cols - len(r)) for r in table_buf]
+            # Detect header row if first row has no email address and contains typical header keywords
+            header_row: Optional[List[str]] = None
+            data_start = 0
+            first_joined = " ".join(padded[0]).lower()
+            if (
+                len(padded) >= 2
+                and not email_re.search(first_joined)
+                and any(
+                    kw in first_joined
+                    for kw in ("company", "organization", "organisation", "email", "mail", "contact", "hr", "recruiter", "name", "role", "position", "location", "s.no", "sr")
+                )
+            ):
+                header_row = padded[0]
+                data_start = 1
+
+            md_lines: List[str] = []
+            if header_row:
+                md_lines.append(" | ".join(header_row))
+                md_lines.append(" | ".join(["---"] * max_cols))
+            for row_idx, row in enumerate(padded[data_start:], start=1):
+                if header_row:
+                    # Emit compact row label binding header -> value so retrieval keeps entity+email paired
+                    pairs = [
+                        f"{h}: {v}" if h else v
+                        for h, v in zip(header_row, row)
+                        if v
+                    ]
+                    if pairs:
+                        md_lines.append(f"Row {row_idx} | " + " | ".join(pairs))
+                else:
+                    md_lines.append(f"Row {row_idx} | " + " | ".join(cell for cell in row if cell))
+            if md_lines:
+                out_blocks.append("\n".join(md_lines))
+            table_buf.clear()
+
+        for is_t, parts, plain in parsed_lines:
+            if is_t:
+                table_buf.append(parts)
+            else:
+                if table_buf:
+                    if not plain:
+                        continue
+                    _flush_table()
+                if plain:
+                    out_blocks.append(plain)
+        _flush_table()
+        return "\n\n".join(out_blocks).strip()
+
+    @staticmethod
     def _format_table_markdown(rows: List[List[Optional[str]]]) -> str:
         cleaned_rows: List[List[str]] = []
         for row in rows:
@@ -169,12 +267,106 @@ class PDFParser(BaseParser):
             return ""
         max_cols = max(len(r) for r in cleaned_rows)
         padded = [r + [""] * (max_cols - len(r)) for r in cleaned_rows]
-        lines = [" | ".join(padded[0])]
+        header = padded[0]
+        lines = [" | ".join(header)]
         if len(padded) > 1:
             lines.append(" | ".join(["---"] * max_cols))
-            for r in padded[1:]:
-                lines.append(" | ".join(r))
+            for row_idx, r in enumerate(padded[1:], start=1):
+                pairs = [
+                    f"{h}: {v}" if h else v
+                    for h, v in zip(header, r)
+                    if v
+                ]
+                if pairs:
+                    lines.append(f"Row {row_idx} | " + " | ".join(pairs))
+                else:
+                    lines.append(" | ".join(r))
         return "\n".join(lines)
+
+    @staticmethod
+    def _reconstruct_borderless_fitz_tables(fitz_page: object) -> str:
+        """Group PyMuPDF word coordinates by Y-baseline so borderless tables stay row-aligned."""
+        if not hasattr(fitz_page, "get_text"):
+            return ""
+        try:
+            words = fitz_page.get_text("words") or []  # type: ignore[attr-defined]
+        except Exception:
+            return ""
+        if not words:
+            return ""
+
+        # Group words sharing the same horizontal row baseline (tolerance 3.5pt)
+        rows_by_y: List[tuple[float, List[tuple[float, float, str]]]] = []
+        for w in words:
+            if len(w) < 5:
+                continue
+            x0, y0, x1, text = float(w[0]), float(w[1]), float(w[2]), str(w[4] or "").strip()
+            if not text:
+                continue
+            placed = False
+            for idx, (row_y, row_words) in enumerate(rows_by_y):
+                if abs(y0 - row_y) <= 3.5:
+                    row_words.append((x0, x1, text))
+                    placed = True
+                    break
+            if not placed:
+                rows_by_y.append((y0, [(x0, x1, text)]))
+
+        rows_by_y.sort(key=lambda item: item[0])
+        email_re = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+        parsed_lines: List[tuple[bool, List[str], str]] = []
+        for _, row_words in rows_by_y:
+            row_words.sort(key=lambda item: item[0])
+            cells: List[str] = []
+            cur_words = [row_words[0][2]]
+            prev_x1 = row_words[0][1]
+            for x0, x1, txt in row_words[1:]:
+                gap = x0 - prev_x1
+                if gap >= 12.0:
+                    cells.append(" ".join(cur_words).strip())
+                    cur_words = [txt]
+                else:
+                    cur_words.append(txt)
+                prev_x1 = max(prev_x1, x1)
+            cells.append(" ".join(cur_words).strip())
+            cells = [c for c in cells if c]
+            joined = " ".join(cells)
+            is_tabular = len(cells) >= 2 and (
+                len(cells) >= 3
+                or bool(email_re.search(joined))
+                or any(
+                    k in joined.lower()
+                    for k in ("company", "email", "contact", "hr", "name", "role", "phone", "s.no", "sr.")
+                )
+            )
+            parsed_lines.append((is_tabular, cells, joined))
+
+        if sum(1 for is_t, _, _ in parsed_lines if is_t) < 2:
+            return ""
+
+        out_blocks: List[str] = []
+        table_buf: List[List[str]] = []
+
+        def _flush() -> None:
+            if not table_buf:
+                return
+            md = PDFParser._format_table_markdown(
+                [list(r) for r in table_buf]  # type: ignore[arg-type]
+            )
+            if md:
+                out_blocks.append(md)
+            table_buf.clear()
+
+        for is_t, cells, plain in parsed_lines:
+            if is_t:
+                table_buf.append(cells)
+            else:
+                _flush()
+                if plain:
+                    out_blocks.append(plain)
+        _flush()
+        return "\n\n".join(out_blocks).strip()
 
     @staticmethod
     def _extract_fitz_page_content(fitz_page: object) -> str:
@@ -217,6 +409,10 @@ class PDFParser(BaseParser):
             except Exception:
                 base_text = (fitz_page.get_text("text") or "").strip()  # type: ignore[attr-defined]
         else:
+            # No bordered tables detected: try coordinate-based borderless table reconstruction first.
+            reconstructed = PDFParser._reconstruct_borderless_fitz_tables(fitz_page)
+            if reconstructed:
+                return reconstructed
             base_text = (fitz_page.get_text("text") or "").strip()  # type: ignore[attr-defined]
 
         if table_blocks and base_text:
@@ -289,7 +485,7 @@ class PDFParser(BaseParser):
                     if fitz_doc is not None:
                         extracted = self._extract_fitz_page_content(fitz_doc[idx])
                     elif reader is not None:
-                        extracted = reader.pages[idx].extract_text() or ""
+                        extracted = self._extract_pypdf_page_with_tables(reader.pages[idx])
                 except Exception:
                     page_errors += 1
                     extracted = ""

@@ -410,6 +410,34 @@ class EditMessageRequest(BaseModel):
     content: str = Field(..., min_length=1, max_length=4096)
 
 
+DocumentEditActionType = Literal[
+    "improve_writing",
+    "make_shorter",
+    "make_longer",
+    "change_tone",
+    "fix_grammar",
+    "simplify_language",
+    "make_more_professional",
+    "custom",
+]
+
+
+class DocumentEditRequest(BaseModel):
+    content: str = Field(..., min_length=1, max_length=40000)
+    action: DocumentEditActionType = "improve_writing"
+    instruction: Optional[str] = Field(default=None, max_length=1000)
+    title: Optional[str] = Field(default=None, max_length=255)
+    tone: Optional[str] = Field(default=None, max_length=64)
+    selected_text: Optional[str] = Field(default=None, max_length=8000)
+
+
+class DocumentEditResponse(BaseModel):
+    content: str
+    title: Optional[str] = None
+    action: DocumentEditActionType
+    model: Optional[str] = None
+
+
 class MessageOut(BaseModel):
     id: str
     conversation_id: str

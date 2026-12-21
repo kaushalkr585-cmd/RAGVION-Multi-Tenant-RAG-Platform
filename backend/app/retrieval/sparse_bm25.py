@@ -36,11 +36,28 @@ _MAX_SCOPE_CACHE_ENTRIES = 512
 ScopeKey = Tuple[str, str]
 
 
+_EMAIL_TOKEN_RE = re.compile(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}")
+_DOMAIN_TOKEN_RE = re.compile(r"\b[a-z0-9\-]+\.[a-z]{2,}\b")
+
+
 def tokenize(text: str) -> List[str]:
-    """Tokenize input text into lowercase alphanumeric terms."""
+    """Tokenize text into lowercase words while preserving exact email addresses and domains."""
     if not text:
         return []
-    return re.findall(r"\b\w+\b", text.lower())
+    low = text.lower()
+    tokens = re.findall(r"\b\w+\b", low)
+    # Preserve full emails and domain tokens so exact contact lookups match precisely.
+    for email in _EMAIL_TOKEN_RE.findall(low):
+        tokens.append(email)
+        domain = email.split("@", 1)[1]
+        tokens.append(domain)
+        company_stem = domain.split(".", 1)[0]
+        if len(company_stem) >= 2:
+            tokens.append(company_stem)
+    for dom in _DOMAIN_TOKEN_RE.findall(low):
+        if dom not in tokens:
+            tokens.append(dom)
+    return tokens
 
 
 def _chunk_scope(chunk: TextChunk) -> ScopeKey:
@@ -343,13 +360,22 @@ class BM25Index:
                     if workspace_id and chunk.metadata.get("workspace_id") != workspace_id:
                         continue
                     chunk_tokens = shard.tokenized_corpus[i]
+                    chunk_token_set = set(chunk_tokens)
                     meaningful_matches = [
                         t
                         for t in chunk_tokens
-                        if t in token_set and len(t) >= 3 and t not in _BM25_STOPWORDS
+                        if t in token_set
+                        and t not in _BM25_STOPWORDS
+                        and (len(t) >= 3 or "@" in t or t in {"hr", "ey", "hp", "ge", "ai", "ml"})
                     ]
-                    if score > 0.0 or meaningful_matches:
+                    exact_email_hit = any("@" in t and t in chunk_token_set for t in token_set)
+                    exact_domain_hit = any("." in t and "@" not in t and t in chunk_token_set for t in token_set)
+                    if score > 0.0 or meaningful_matches or exact_email_hit or exact_domain_hit:
                         assigned_score = float(score) if score > 0.0 else 0.06
+                        if exact_email_hit:
+                            assigned_score += 4.0
+                        elif exact_domain_hit:
+                            assigned_score += 1.5
                         scored_candidates.append((assigned_score, chunk))
 
             scored_candidates.sort(key=lambda x: x[0], reverse=True)

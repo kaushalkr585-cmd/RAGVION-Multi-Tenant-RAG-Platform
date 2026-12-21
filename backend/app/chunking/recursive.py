@@ -5,6 +5,7 @@ sentences, words) while enforcing target chunk size and character overlap constr
 Enhanced with structural heading breadcrumb extraction.
 """
 
+import re
 from typing import Dict, List, Optional
 from app.chunking.base import BaseChunker
 from app.schemas.document import Document, TextChunk
@@ -102,6 +103,84 @@ class RecursiveChunker(BaseChunker):
 
         return [c for c in good_splits if c.strip()]
 
+    def _split_preserving_tables(self, text: str) -> List[str]:
+        """Keep Markdown/row-delimited table blocks intact with repeated headers across splits."""
+        if "|" not in text:
+            return self._recursive_split(text, self.separators)
+
+        lines = text.splitlines()
+        segments: List[str] = []
+        prose_buf: List[str] = []
+        table_buf: List[str] = []
+
+        def _is_table_line(ln: str) -> bool:
+            s = ln.strip()
+            return bool(s) and ("|" in s) and (
+                s.count("|") >= 1 and (s.startswith("Row ") or s.startswith("|") or s.count("|") >= 2 or "---" in s)
+            )
+
+        def _flush_prose() -> None:
+            if not prose_buf:
+                return
+            block = "\n".join(prose_buf).strip()
+            prose_buf.clear()
+            if block:
+                segments.extend(self._recursive_split(block, self.separators))
+
+        def _flush_table() -> None:
+            if not table_buf:
+                return
+            rows = [r.strip() for r in table_buf if r.strip()]
+            table_buf.clear()
+            if not rows:
+                return
+            header_lines: List[str] = []
+            data_rows = rows
+            if len(rows) >= 2 and re.match(r"^[\|\s:\-]+$", rows[1]):
+                header_lines = rows[:2]
+                data_rows = rows[2:]
+            header_prefix = "\n".join(header_lines)
+            header_cost = (len(header_prefix) + 1) if header_prefix else 0
+            current_rows: List[str] = []
+            current_len = header_cost
+            for row in data_rows:
+                row_cost = len(row) + 1
+                if current_rows and current_len + row_cost > self.chunk_size:
+                    chunk_body = (
+                        f"{header_prefix}\n" + "\n".join(current_rows)
+                        if header_prefix
+                        else "\n".join(current_rows)
+                    )
+                    segments.append(chunk_body.strip())
+                    current_rows = [row]
+                    current_len = header_cost + row_cost
+                else:
+                    current_rows.append(row)
+                    current_len += row_cost
+            if current_rows:
+                chunk_body = (
+                    f"{header_prefix}\n" + "\n".join(current_rows)
+                    if header_prefix
+                    else "\n".join(current_rows)
+                )
+                segments.append(chunk_body.strip())
+            elif header_prefix:
+                segments.append(header_prefix.strip())
+
+        for ln in lines:
+            if _is_table_line(ln):
+                _flush_prose()
+                table_buf.append(ln)
+            else:
+                if table_buf and not ln.strip():
+                    _flush_table()
+                elif table_buf:
+                    _flush_table()
+                prose_buf.append(ln)
+        _flush_prose()
+        _flush_table()
+        return [s for s in segments if s.strip()]
+
     def chunk_document(
         self,
         document: Document,
@@ -119,7 +198,7 @@ class RecursiveChunker(BaseChunker):
                     continue
                 
                 page_headings = self.extract_headings(p_text) or doc_headings
-                raw_segments = self._recursive_split(p_text, self.separators)
+                raw_segments = self._split_preserving_tables(p_text)
                 
                 char_offset = 0
                 for seg in raw_segments:
@@ -142,7 +221,7 @@ class RecursiveChunker(BaseChunker):
                     global_index += 1
                     char_offset += len(seg)
         else:
-            raw_segments = self._recursive_split(document.text, self.separators)
+            raw_segments = self._split_preserving_tables(document.text)
             char_offset = 0
             for seg in raw_segments:
                 breadcrumb = self.get_breadcrumb_for_offset(doc_headings, char_offset)

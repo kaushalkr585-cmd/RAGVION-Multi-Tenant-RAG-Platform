@@ -1270,6 +1270,32 @@ class RAGWorkflowOrchestrator:
                 sub_queries=comp_sub_queries or None,
             )
 
+        if not assessment.is_supported and hasattr(self.retriever, "search_secondary_targeted"):
+            sec_hits = await anyio.to_thread.run_sync(
+                lambda: self.retriever.search_secondary_targeted(
+                    query=state.get("sanitized_query") or state["query"],
+                    top_k=max(int(state.get("top_k", 4)), 4),
+                    document_id=state.get("document_id"),
+                    document_ids=state.get("document_ids"),
+                    user_id=state.get("user_id", "default"),
+                    workspace_id=state.get("workspace_id"),
+                )
+            )
+            if sec_hits:
+                merged_chunks = merge_verified_and_retrieved_chunks(
+                    sec_hits, chunks, limit=max(len(sec_hits) + len(chunks), 8)
+                )
+                sec_assessment = self.relevance_gate.assess_evidence(
+                    query=state.get("sanitized_query") or state["query"],
+                    chunks=merged_chunks,
+                    score_threshold=state.get("score_threshold"),
+                    sub_queries=comp_sub_queries or None,
+                )
+                if sec_assessment.is_supported:
+                    chunks = merged_chunks
+                    assessment = sec_assessment
+                    trace.append(f"retrieval:secondary_targeted:recovered={len(sec_hits)}")
+
         candidate_filenames = list(
             dict.fromkeys(c.filename for c in chunks if getattr(c, "filename", None))
         )

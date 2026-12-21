@@ -6,8 +6,11 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import rehypeHighlight from "rehype-highlight";
-import { Copy, Check } from "@/components/icons";
-import { normalizeRenderedContent } from "@/lib/markdownResponse";
+import { Copy, Check, FileText } from "@/components/icons";
+import {
+  extractEmailDraft,
+  normalizeRenderedContent,
+} from "@/lib/markdownResponse";
 import { CitationItem, ResponseFormatKind } from "@/lib/types";
 
 const CITATION_PATTERN = /(?:【(?:Source\s+)?(\d+)】|\[(?:Source\s+)?(\d+)\])/g;
@@ -23,6 +26,7 @@ interface MarkdownRendererProps {
   onCitationClick?: (citation: CitationItem) => void;
   activeCitationIndex?: number | null;
   className?: string;
+  onOpenEditor?: (payload: { title?: string; content: string; contentType: "email_draft" | "formal_letter" }) => void;
 }
 
 const ENTITY_MAP: Record<string, string> = {
@@ -492,14 +496,26 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   onCitationClick,
   activeCitationIndex,
   className = "",
+  onOpenEditor,
 }: MarkdownRendererProps) {
+  const [emailCopied, setEmailCopied] = useState(false);
+
+  const normalizedResult = useMemo(
+    () => normalizeRenderedContent(content, responseFormat, isStreaming),
+    [content, responseFormat, isStreaming]
+  );
+
+  const emailDraft = useMemo(() => {
+    if (isStreaming || normalizedResult.format === "json") return null;
+    return extractEmailDraft(normalizedResult.content);
+  }, [normalizedResult, isStreaming]);
+
   const processedText = useMemo(() => {
-    const normalized = normalizeRenderedContent(content, responseFormat, isStreaming);
-    if (normalized.format === "json") {
-      return normalized.content;
+    if (normalizedResult.format === "json") {
+      return normalizedResult.content;
     }
-    return preprocessMarkdown(normalized.content);
-  }, [content, responseFormat, isStreaming]);
+    return preprocessMarkdown(normalizedResult.content);
+  }, [normalizedResult]);
 
   const renderTextWithCitations = useMemo(
     () => createCitationTextRenderer(citations, activeCitationIndex, onCitationClick),
@@ -606,6 +622,108 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
     }),
     [transformChildren]
   );
+
+  if (emailDraft) {
+    const handleCopyEmail = async () => {
+      try {
+        await navigator.clipboard.writeText(emailDraft.fullEmailText);
+        setEmailCopied(true);
+        setTimeout(() => setEmailCopied(false), 1600);
+      } catch {
+        // Clipboard fallback ignored
+      }
+    };
+
+    return (
+      <div className={`ragvion-prose font-sans min-w-0 max-w-full ${className}`}>
+        {emailDraft.intro && (
+          <div className="mb-3 min-w-0 max-w-full">
+            <ReactMarkdown
+              remarkPlugins={REMARK_PLUGINS}
+              rehypePlugins={REHYPE_PLUGINS}
+              components={markdownComponents}
+            >
+              {preprocessMarkdown(emailDraft.intro)}
+            </ReactMarkdown>
+          </div>
+        )}
+
+        <article
+          data-content-type="email_draft"
+          className="my-2 rounded-xl border border-black/[0.09] dark:border-white/[0.1] bg-black/[0.02] dark:bg-white/[0.03] px-4 py-4 sm:px-5 sm:py-5 min-w-0 max-w-full"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3 pb-3 mb-3.5 border-b border-black/[0.07] dark:border-white/[0.08] min-w-0">
+            <div className="min-w-0 flex-1">
+              <span className="block text-[10.5px] font-medium uppercase tracking-[0.06em] text-muted mb-1">
+                {emailDraft.subject ? "Email Draft" : "Draft"}
+              </span>
+              {emailDraft.subject && (
+                <h3 className="m-0 font-sans text-[15px] sm:text-[15.5px] font-semibold leading-snug text-ink [overflow-wrap:anywhere]">
+                  Subject: {emailDraft.subject}
+                </h3>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleCopyEmail}
+                className="ragvion-btn inline-flex items-center gap-1.5 rounded-lg border border-black/[0.09] dark:border-white/[0.1] bg-paper/70 dark:bg-white/[0.04] px-2.5 py-1 text-[11.5px] font-medium text-ink/85 hover:text-ink hover:bg-stone/70 dark:hover:bg-white/[0.09] cursor-pointer"
+                title="Copy email subject and body"
+              >
+                {emailCopied ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                    <span>Copied Email</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy Email</span>
+                  </>
+                )}
+              </button>
+              {onOpenEditor && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenEditor({
+                      title: emailDraft.subject || "Email Draft",
+                      content: emailDraft.fullEmailText,
+                      contentType: emailDraft.subject ? "email_draft" : "formal_letter",
+                    })
+                  }
+                  className="ragvion-btn inline-flex items-center gap-1.5 rounded-lg border border-black/[0.09] dark:border-white/[0.1] bg-paper/70 dark:bg-white/[0.04] px-2.5 py-1 text-[11.5px] font-medium text-ink/85 hover:text-ink hover:bg-stone/70 dark:hover:bg-white/[0.09] cursor-pointer"
+                  title="Open in Editor"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Open Editor</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div
+            data-email-body="true"
+            className="font-sans text-[15px] leading-[1.7] text-ink whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full"
+          >
+            {emailDraft.body}
+          </div>
+        </article>
+
+        {emailDraft.outro && (
+          <div className="mt-3 text-secondary min-w-0 max-w-full">
+            <ReactMarkdown
+              remarkPlugins={REMARK_PLUGINS}
+              rehypePlugins={REHYPE_PLUGINS}
+              components={markdownComponents}
+            >
+              {preprocessMarkdown(emailDraft.outro)}
+            </ReactMarkdown>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className={`ragvion-prose font-sans ${className}`}>

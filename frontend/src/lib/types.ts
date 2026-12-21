@@ -11,6 +11,46 @@ export type ResponseType =
   | "insufficient_evidence";
 export type GroundingStatus = "not_required" | "grounded" | "hybrid" | "insufficient";
 export type ResponseFormatKind = "markdown" | "json";
+
+export type ResponseContentType =
+  | "conversational"
+  | "email_draft"
+  | "formal_letter"
+  | "report"
+  | "code"
+  | "json"
+  | "table"
+  | "list"
+  | "math"
+  | "instructions"
+  | "extracted_data"
+  | "summary";
+
+export type DocumentEditAction =
+  | "improve_writing"
+  | "make_shorter"
+  | "make_longer"
+  | "change_tone"
+  | "fix_grammar"
+  | "simplify_language"
+  | "make_more_professional"
+  | "custom";
+
+export interface DocumentEditRequest {
+  content: string;
+  action: DocumentEditAction;
+  instruction?: string;
+  title?: string;
+  tone?: string;
+  selected_text?: string;
+}
+
+export interface DocumentEditResponse {
+  content: string;
+  title?: string | null;
+  action: DocumentEditAction;
+  model?: string | null;
+}
 export type ResponseMode =
   | "DOCUMENT_GROUNDED"
   | "GENERAL_KNOWLEDGE"

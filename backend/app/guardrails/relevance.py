@@ -43,7 +43,18 @@ STOPWORDS = {
     "definition", "definitions", "concept", "concepts", "purpose",
     "benefit", "benefits", "advantage", "advantages", "disadvantage", "disadvantages",
     "importance", "overview", "reason", "reasons",
+    # Query wrapper/lookup noise (prevents penalizing table rows that omit meta words)
+    "find", "fetch", "lookup", "retrieve", "search", "pull", "get",
+    "uploaded", "upload", "attached", "pdf", "pdfs", "docx", "xlsx", "csv",
+    "file", "files", "document", "documents", "doc", "docs", "address", "addresses",
+    "contact", "contacts", "recruiter", "recruiters", "email", "emails", "mail", "mails",
 }
+
+_CONTACT_QUERY_RE = re.compile(
+    r"\b(email|e-mail|mail|contact|hr|recruiter|recruiting|talent|hiring|reach\s+out|careers?)\b",
+    flags=re.IGNORECASE,
+)
+_EMAIL_IN_TEXT_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 
 OVERVIEW_INTENT_PATTERN = re.compile(
     r"\b("
@@ -346,10 +357,41 @@ class RelevanceGate:
             )
 
         combined_text = " ".join((c.text or "").lower() for c in surviving)
+        total_chars = sum(len((c.text or "").strip()) for c in surviving)
+        density_factor = min(1.0, total_chars / 260.0)
         query_terms = [
             t for t in re.findall(r"\b\w+\b", (query or "").lower())
-            if len(t) >= 3 and t not in STOPWORDS
+            if (len(t) >= 3 or t in {"hr", "ey", "hp", "ge"}) and t not in STOPWORDS
         ]
+        # Contact/email queries targeting a specific entity (e.g. "IBM HR email"):
+        # accept chunks containing the entity AND an actual email address even when
+        # meta words like "address"/"pdf"/"uploaded" are absent from the table row.
+        is_contact_query = bool(_CONTACT_QUERY_RE.search(query or ""))
+        contact_entity_email_match = False
+        contact_entity_terms: List[str] = []
+        if is_contact_query:
+            contact_entity_terms = [
+                t for t in query_terms if t not in {"hr", "hiring", "talent", "careers"}
+            ]
+            if _EMAIL_IN_TEXT_RE.search(combined_text) and (
+                not contact_entity_terms or any(t in combined_text for t in contact_entity_terms)
+            ):
+                contact_entity_email_match = True
+            elif contact_entity_terms and not any(t in combined_text for t in contact_entity_terms):
+                return EvidenceAssessment(
+                    surviving_chunks=[],
+                    evidence_level="insufficient",
+                    is_supported=False,
+                    retrieval_relevance=ret_rel,
+                    semantic_relevance=sem_rel,
+                    evidence_coverage=0.0,
+                    context_completeness=round(0.2 * density_factor, 4),
+                    checked_document_references=checked_refs,
+                    reason=(
+                        f"Retrieved passages do not mention the requested contact entity "
+                        f"({', '.join(contact_entity_terms[:3])})."
+                    ),
+                )
         term_hits = sum(1 for term in query_terms if term in combined_text) if query_terms else 0
         hit_ratio = (term_hits / len(query_terms)) if query_terms else 1.0
         query_nums = re.findall(r"\b\d+(?:[.,]\d+)?\b", query or "")
@@ -359,8 +401,8 @@ class RelevanceGate:
             1.0,
             max(hit_ratio, (0.7 * hit_ratio + 0.3 * sem_rel)) * (0.75 + 0.25 * num_ratio),
         )
-        total_chars = sum(len((c.text or "").strip()) for c in surviving)
-        density_factor = min(1.0, total_chars / 260.0)
+        if contact_entity_email_match:
+            evidence_coverage = max(evidence_coverage, 0.85)
 
         if overview_query:
             completeness = round(min(1.0, 0.55 + 0.45 * density_factor), 4)
@@ -406,7 +448,7 @@ class RelevanceGate:
                     else None,
                 )
 
-        if active_override is None and query_terms:
+        if active_override is None and query_terms and not contact_entity_email_match:
             top = surviving[0]
             effective_dense = (
                 top.dense_score

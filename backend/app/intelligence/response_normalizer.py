@@ -56,6 +56,112 @@ _ENVELOPE_META_KEYS = {
 }
 
 
+_EMAIL_DRAFT_SIGNAL_RE = re.compile(
+    r"(?:^|\n)\s*(?:\*\*)?(?:subject|to|cc|bcc)(?:\*\*)?\s*:",
+    flags=re.IGNORECASE,
+)
+_EMAIL_SALUTATION_RE = re.compile(
+    r"(?:^|\n)\s*(?:dear|hello|hi|good\s+(?:morning|afternoon|evening))\s+[^\n,]{1,60},",
+    flags=re.IGNORECASE,
+)
+_EMAIL_SIGNOFF_RE = re.compile(
+    r"(?:^|\n)\s*(?:best(?:\s+regards)?|warm\s+regards|kind\s+regards|regards|sincerely|thanks|thank\s+you|yours\s+(?:truly|sincerely|faithfully)|cheers),?\s*(?:\n|$)",
+    flags=re.IGNORECASE,
+)
+_PROGRAMMING_FENCE_LANGS = frozenset({
+    "python", "py", "javascript", "js", "typescript", "ts", "tsx", "jsx", "java",
+    "c", "cpp", "cc", "csharp", "cs", "go", "golang", "rust", "rs", "ruby", "rb",
+    "php", "swift", "kotlin", "kt", "scala", "sql", "bash", "sh", "shell", "zsh",
+    "powershell", "ps1", "yaml", "yml", "toml", "ini", "xml", "html", "css", "scss",
+    "dockerfile", "makefile", "graphql", "json", "jsonc", "r", "matlab", "perl", "lua",
+})
+_STRONG_CODE_SYNTAX_RE = re.compile(
+    r"(?:^\s*(?:import|from|def|class|async\s+def|function|const|let|var|export|return|public\s+class|private\s+|SELECT\s+|INSERT\s+INTO|UPDATE\s+|DELETE\s+FROM|CREATE\s+TABLE|#!/bin/|curl\s+-)\b|\{\s*\n[\s\S]*\n\s*\})",
+    flags=re.MULTILINE,
+)
+
+
+def looks_like_email_or_letter_text(text: str) -> bool:
+    """Detect readable email drafts or formal letters so they never render as code blocks."""
+    s = (text or "").strip()
+    if not s or len(s) < 40:
+        return False
+    if _STRONG_CODE_SYNTAX_RE.search(s):
+        return False
+    has_subject = bool(_EMAIL_DRAFT_SIGNAL_RE.search(s))
+    has_salutation = bool(_EMAIL_SALUTATION_RE.search(s))
+    has_signoff = bool(_EMAIL_SIGNOFF_RE.search(s))
+    return (has_subject and (has_salutation or has_signoff)) or (has_salutation and has_signoff)
+
+
+def unwrap_accidental_prose_code_fences(text: str) -> tuple[str, bool]:
+    """Unwrap fenced code blocks that actually contain email drafts or formal letters."""
+    if not text or "```" not in text:
+        return text, False
+    changed = False
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal changed
+        lang = (match.group(1) or "").strip().lower()
+        body = match.group(2) or ""
+        # Never unwrap real programming language code blocks.
+        if lang in _PROGRAMMING_FENCE_LANGS and not lang in {"markdown"}:
+            return match.group(0)
+        if lang in {"", "text", "txt", "plaintext", "plain", "email", "mail", "letter", "markdown", "md"}:
+            if looks_like_email_or_letter_text(body):
+                changed = True
+                cleaned_lines = [ln.lstrip(" ") if ln.startswith("    ") and not ln.lstrip().startswith(("-", "*")) else ln for ln in body.strip().splitlines()]
+                unwrapped = "\n".join(cleaned_lines).strip()
+                unwrapped = re.sub(
+                    r"^(Subject\s*:\s*.+)$",
+                    r"**\1**",
+                    unwrapped,
+                    count=1,
+                    flags=re.MULTILINE | re.IGNORECASE,
+                )
+                return f"\n\n{unwrapped}\n\n"
+        return match.group(0)
+
+    out = re.sub(r"```([a-zA-Z0-9_+-]*)\s*\n([\s\S]*?)```", _replace, text)
+    if changed:
+        out = re.sub(r"\n{3,}", "\n\n", out).strip()
+    return out, changed
+
+
+def classify_content_type(
+    text: str,
+    *,
+    query: str = "",
+    response_format: str = "markdown",
+) -> str:
+    """Classify response content type for structured UI rendering and editor eligibility."""
+    if response_format == "json":
+        return "json"
+    s = (text or "").strip()
+    q_low = (query or "").lower()
+    if not s:
+        return "conversational"
+    if looks_like_email_or_letter_text(s) or (
+        re.search(r"\b(email|outreach\s+mail|cover\s+letter)\b", q_low) and ("subject:" in s.lower() or "dear " in s.lower())
+    ):
+        return "email_draft" if ("subject:" in s.lower() or "email" in q_low) else "formal_letter"
+    if re.search(r"```[a-zA-Z0-9_+-]+\n", s) and re.search(r"\b(code|script|function|class|python|typescript|sql|bash|implement)\b", q_low):
+        return "code"
+    if re.search(r"^\|.+\|\s*\n\|[\s:\-|]+\|", s, flags=re.MULTILINE):
+        return "table"
+    if re.search(r"\$\$[\s\S]+\$\$", s):
+        return "math"
+    if re.search(r"^\s*1\.\s+", s, flags=re.MULTILINE) and re.search(r"^\s*2\.\s+", s, flags=re.MULTILINE):
+        return "instructions"
+    if re.search(r"(^|\n)##?\s+", s) and len(s) >= 600:
+        return "report"
+    if re.search(r"\b(summar(?:y|ize)|overview)\b", q_low) and len(s) >= 180:
+        return "summary"
+    if re.search(r"^\s*[-*]\s+", s, flags=re.MULTILINE) and len(s.splitlines()) >= 3:
+        return "list"
+    return "conversational"
+
+
 def _humanize_key_heading(key: str) -> str:
     cleaned = str(key or "").replace("_", " ").replace("-", " ").strip()
     if not cleaned:
@@ -397,6 +503,16 @@ def normalize_response(
                 citations=citation_list,
                 metadata=meta,
             )
+
+    trimmed, unwrapped_prose = unwrap_accidental_prose_code_fences(trimmed)
+    if unwrapped_prose:
+        meta["normalized"] = True
+        meta["normalization_reason"] = "unwrapped_prose_code_fence"
+    meta["content_type"] = classify_content_type(
+        trimmed,
+        query=query or spec.raw_query,
+        response_format="markdown",
+    )
 
     return AssistantResponse(
         content=trimmed,

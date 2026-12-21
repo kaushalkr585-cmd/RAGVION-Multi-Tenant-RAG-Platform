@@ -27,6 +27,11 @@ import { PromptCapsule } from "./PromptCapsule";
 import { knowledgeModeTraceLabel } from "@/lib/knowledgeMode";
 import { formatInspectorPageLabel } from "@/lib/provenance";
 import { DocumentPreviewModal } from "./DocumentPreviewModal";
+import {
+  DocumentEditorPanel,
+  type EditorDraftState,
+  loadEditorDraft,
+} from "./DocumentEditorPanel";
 import { UserMessage } from "./UserMessage";
 import { AssistantMessage } from "./AssistantMessage";
 import { SelectionContextPreview } from "./SelectionContextPreview";
@@ -159,6 +164,7 @@ export function UnifiedAskView({
   const [selectedCitation, setSelectedCitation] = useState<CitationItem | null>(null);
   const [inspectedMessageId, setInspectedMessageId] = useState<string | null>(null);
   const [previewDoc, setPreviewDoc] = useState<ManagedDocument | null>(null);
+  const [activeEditorDraft, setActiveEditorDraft] = useState<EditorDraftState | null>(null);
   const [showJumpToPresent, setShowJumpToPresent] = useState(false);
 
   // Three independent lifecycle states: greetingInitialized, conversationInitialized (prop), greetingAnimationCompleted
@@ -551,6 +557,31 @@ export function UnifiedAskView({
       handleUserSubmit(action.prompt);
     },
     [activeSession.id, documents, handleUserSubmit, onOpenDocuments]
+  );
+
+  const handleOpenDocumentEditor = useCallback(
+    (payload: {
+      messageId: string;
+      title: string;
+      content: string;
+      contentType: import("@/lib/types").ResponseContentType;
+    }) => {
+      setInspectorOpen(false);
+      const saved = loadEditorDraft(payload.messageId);
+      if (saved) {
+        setActiveEditorDraft(saved);
+        return;
+      }
+      setActiveEditorDraft({
+        messageId: payload.messageId,
+        title: payload.title,
+        content: payload.content,
+        originalContent: payload.content,
+        contentType: payload.contentType,
+        updatedAt: Date.now(),
+      });
+    },
+    []
   );
 
   const handleRegenerateClick = useCallback(
@@ -1021,6 +1052,7 @@ export function UnifiedAskView({
                         onOpenSources={() => handleOpenSourcesPanel(msg.id)}
                         onOpenTrace={() => handleOpenTracePanel(msg.id)}
                         onFollowUpClick={handleFollowUpClick}
+                        onOpenEditor={handleOpenDocumentEditor}
                         followUpsOverride={filteredFollowUps}
                         showFollowUps={isLatestMessage && !isCurrentStreaming}
                         activeCitationIndex={
@@ -1123,10 +1155,20 @@ export function UnifiedAskView({
       </div>
 
       {/* DESKTOP COLLAPSIBLE RIGHT SOURCE INSPECTOR & TRACE PANEL */}
-      {inspectorOpen && (
+      {inspectorOpen && !activeEditorDraft && (
         <aside className="ragvion-panel-enter hidden lg:flex w-[330px] shrink-0 min-h-0 min-w-0 border-l border-[var(--border-subtle)] bg-sidebar/70 p-5 flex-col overflow-x-hidden overflow-y-auto">
           {inspectorContent}
         </aside>
+      )}
+
+      {/* OPEN EDITOR WORKSPACE (Desktop docked panel / Mobile full-screen view) */}
+      {activeEditorDraft && (
+        <DocumentEditorPanel
+          draft={activeEditorDraft}
+          isGuest={isGuest}
+          onChangeDraft={(next) => setActiveEditorDraft(next)}
+          onClose={() => setActiveEditorDraft(null)}
+        />
       )}
 
       {/* MOBILE BOTTOM SHEET FOR SOURCE INSPECTOR & TRACE */}

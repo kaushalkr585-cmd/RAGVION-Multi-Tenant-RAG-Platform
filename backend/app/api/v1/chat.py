@@ -135,6 +135,8 @@ from app.schemas.chat import (
     ConversationOut,
     ConversationStateUpdateRequest,
     ConversationUpdateRequest,
+    DocumentEditRequest,
+    DocumentEditResponse,
     EditMessageRequest,
     KnowledgeModeType,
     MessageOut,
@@ -3086,6 +3088,36 @@ async def chat_stream(
                 trace.append(
                     f"relevance_gate:{'supported' if is_supported else 'unsupported'}:{evidence_assessment.evidence_level}"
                 )
+                if not is_supported and hasattr(workflow.retriever, "search_secondary_targeted"):
+                    sec_hits = await anyio.to_thread.run_sync(
+                        lambda: workflow.retriever.search_secondary_targeted(
+                            query=sanitized_query,
+                            top_k=max(int(request.top_k or 4), 4),
+                            document_id=effective_document_id,
+                            document_ids=effective_document_ids,
+                            user_id=active_user_id,
+                            workspace_id=conv_ws_id,
+                        )
+                    )
+                    if sec_hits:
+                        merged_sec = merge_verified_and_retrieved_chunks(
+                            sec_hits, retrieved_chunks, limit=max(len(sec_hits) + len(retrieved_chunks), 8)
+                        )
+                        sec_assessment = workflow.relevance_gate.assess_evidence(
+                            query=sanitized_query,
+                            chunks=merged_sec,
+                            score_threshold=effective_threshold,
+                            sub_queries=comp_sub_queries or None,
+                        )
+                        if sec_assessment.is_supported:
+                            retrieved_chunks = merged_sec
+                            checked_chunks = list(merged_sec)
+                            evidence_assessment = sec_assessment
+                            surviving = sec_assessment.surviving_chunks
+                            is_supported = True
+                            reason = sec_assessment.reason
+                            trace.append(f"retrieval:secondary_targeted:recovered={len(sec_hits)}")
+
                 if not is_supported:
                     if (
                         policy.general_ai_fallback_allowed
@@ -3815,3 +3847,94 @@ async def check_input_guardrails(
     input_guard: InputGuardrail = Depends(get_input_guardrail),
 ) -> InputValidationResult:
     return input_guard.validate(query)
+
+
+_DOCUMENT_EDIT_INSTRUCTIONS: Dict[str, str] = {
+    "improve_writing": "Improve clarity, flow, and phrasing while keeping the exact meaning, facts, names, emails, and formatting.",
+    "make_shorter": "Make this document more concise and direct while keeping all essential facts, names, emails, and intent.",
+    "make_longer": "Expand this document thoughtfully with clearer supporting detail while never inventing false personal facts or credentials.",
+    "change_tone": "Adjust the tone as requested while preserving every factual detail and clear paragraph structure.",
+    "fix_grammar": "Fix grammar, spelling, punctuation, and sentence mechanics without altering facts, meaning, or structure.",
+    "simplify_language": "Rewrite in simpler, clearer plain language while preserving accuracy and key information.",
+    "make_more_professional": "Refine this into a polished, respectful, executive-ready professional tone without inventing facts.",
+    "custom": "Follow the user's custom editing instruction carefully while preserving accuracy and never inventing personal facts.",
+}
+
+
+@router.post(
+    "/edit-document",
+    summary="Edit a generated document or email draft in-place using AI without creating a new conversation",
+)
+async def edit_document_with_ai(
+    request: DocumentEditRequest,
+    current_user: User = Depends(get_current_user),
+    input_guard: InputGuardrail = Depends(get_input_guardrail),
+    llm: GroqLLMClient = Depends(get_llm_client),
+) -> DocumentEditResponse:
+    """Apply a targeted AI edit directly to an editor buffer (never alters conversation history)."""
+    instruction = (request.instruction or "").strip()
+    if instruction:
+        check = input_guard.validate(instruction)
+        if not check.is_safe:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Editing instruction was blocked by safety guardrails.",
+            )
+
+    if not llm.is_live or llm._client is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI editing requires a live LLM provider configuration.",
+        )
+
+    base_directive = _DOCUMENT_EDIT_INSTRUCTIONS.get(
+        request.action, _DOCUMENT_EDIT_INSTRUCTIONS["improve_writing"]
+    )
+    tone_note = f"Target tone: {request.tone.strip()}." if request.tone else ""
+    custom_note = f"Custom instruction: {instruction}" if instruction else ""
+    selection_note = (
+        f"\nApply the edit focusing primarily on this excerpt, returning the complete updated document:\n<excerpt>\n{request.selected_text.strip()}\n</excerpt>\n"
+        if request.selected_text and request.selected_text.strip()
+        else ""
+    )
+
+    prompt = (
+        "You are an expert editor working inside Ragvion's document editor.\n"
+        f"Editing task: {base_directive}\n"
+        f"{tone_note}\n"
+        f"{custom_note}\n"
+        "STRICT RULES:\n"
+        "- Return ONLY the updated document text (no preamble, no commentary, no markdown code fences around the document).\n"
+        "- For email drafts, preserve `**Subject:** ...` on its own line followed by a blank line and normal paragraphs.\n"
+        "- Never invent names, email addresses, degrees, projects, or metrics that were not present in the document or instruction.\n"
+        f"{selection_note}\n"
+        "<document>\n"
+        f"{request.content.strip()}\n"
+        "</document>\n\n"
+        "Updated Document:"
+    )
+
+    edited = (
+        await llm.generate_prompt(
+            prompt=prompt,
+            temperature=0.3,
+            max_tokens=3072,
+            timeout=30.0,
+        )
+    ).strip()
+
+    from app.intelligence.response_normalizer import unwrap_accidental_prose_code_fences
+
+    edited, _ = unwrap_accidental_prose_code_fences(edited)
+    if not edited:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI editor returned an empty document.",
+        )
+
+    return DocumentEditResponse(
+        content=edited,
+        title=request.title,
+        action=request.action,
+        model=getattr(llm, "model", None),
+    )

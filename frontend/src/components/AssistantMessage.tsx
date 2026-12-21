@@ -11,8 +11,13 @@ import {
   FileText,
   Activity,
 } from "@/components/icons";
-import { ChatMessage, CitationItem, GenerationConfig } from "@/lib/types";
+import { ChatMessage, CitationItem, GenerationConfig, ResponseContentType } from "@/lib/types";
 import { formatMessageTimestamp } from "@/lib/formatMessageTimestamp";
+import {
+  classifyResponseContent,
+  deriveEditorTitle,
+  isEditorEligible,
+} from "@/lib/markdownResponse";
 import {
   FALLBACK_EXPLANATION_TEXT,
   getResponseTypeBadgeInfo,
@@ -38,6 +43,12 @@ interface AssistantMessageProps {
   onOpenSources?: () => void;
   onOpenTrace?: () => void;
   onFollowUpClick?: (prompt: string) => void;
+  onOpenEditor?: (payload: {
+    messageId: string;
+    title: string;
+    content: string;
+    contentType: ResponseContentType;
+  }) => void;
   followUpsOverride?: string[];
   showFollowUps?: boolean;
   activeCitationIndex?: number | null;
@@ -57,6 +68,7 @@ export const AssistantMessage = React.memo(
     onOpenSources,
     onOpenTrace,
     onFollowUpClick,
+    onOpenEditor,
     followUpsOverride,
     showFollowUps = true,
     activeCitationIndex,
@@ -74,6 +86,11 @@ export const AssistantMessage = React.memo(
   const meta = message.responseMeta;
   const citations = meta?.citations || [];
   const followUps = showFollowUps ? (followUpsOverride ?? meta?.suggested_follow_ups ?? []) : [];
+  const contentType = classifyResponseContent(message.content, meta?.response_format);
+  const canOpenInEditor =
+    !isStreaming &&
+    Boolean(onOpenEditor) &&
+    isEditorEligible(message.content, contentType);
   const traceId = meta?.trace_id;
   const provenance = meta?.provenance || meta?.guardrails?.provenance || null;
 
@@ -256,6 +273,17 @@ export const AssistantMessage = React.memo(
                 citations={citations}
                 onCitationClick={onCitationClick}
                 activeCitationIndex={activeCitationIndex}
+                onOpenEditor={
+                  onOpenEditor
+                    ? (payload) =>
+                        onOpenEditor({
+                          messageId: message.id,
+                          title: payload.title || deriveEditorTitle(message.content, payload.contentType),
+                          content: payload.content,
+                          contentType: payload.contentType,
+                        })
+                    : undefined
+                }
               />
             </div>
           ) : null}
@@ -374,7 +402,7 @@ export const AssistantMessage = React.memo(
                 key={fIdx}
                 type="button"
                 onClick={() => onFollowUpClick?.(prompt)}
-                className="ragvion-btn text-[12px] px-3 py-1 rounded-full border border-black/[0.08] dark:border-white/[0.09] bg-paper/60 hover:bg-paper text-muted hover:text-ink cursor-pointer inline-flex items-center shadow-2xs hover:border-black/20 dark:hover:border-white/20 select-none"
+                className="ragvion-btn text-[12px] px-3 py-1 rounded-full border border-black/[0.11] dark:border-white/[0.13] bg-paper/75 dark:bg-white/[0.04] hover:bg-stone/70 dark:hover:bg-white/[0.09] text-ink/80 hover:text-ink cursor-pointer inline-flex items-center shadow-2xs hover:border-black/25 dark:hover:border-white/25 select-none"
               >
                 <span>{prompt}</span>
               </button>
@@ -393,6 +421,27 @@ export const AssistantMessage = React.memo(
               {formatMessageTimestamp(message.createdAt)}
             </time>
             <div className="ml-auto flex shrink-0 items-center gap-0.5 text-muted">
+              {/* Open Editor button for substantial editable documents (emails already show inline button) */}
+              {canOpenInEditor && contentType !== "email_draft" && contentType !== "formal_letter" && onOpenEditor && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenEditor({
+                      messageId: message.id,
+                      title: deriveEditorTitle(message.content, contentType),
+                      content: message.content,
+                      contentType,
+                    })
+                  }
+                  aria-label="Open Editor"
+                  title="Open in document editor"
+                  className="ragvion-btn inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[11.5px] font-medium text-muted hover:bg-black/[0.05] hover:text-ink dark:hover:bg-white/[0.08] cursor-pointer"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Open Editor</span>
+                </button>
+              )}
+
               {/* Copy button */}
               <button
                 type="button"

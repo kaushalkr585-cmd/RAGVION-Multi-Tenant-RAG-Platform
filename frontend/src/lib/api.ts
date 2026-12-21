@@ -7,6 +7,8 @@ import {
   ChatHistoryItem,
   ChatResponse,
   ChunkingStrategy,
+  DocumentEditRequest,
+  DocumentEditResponse,
   DocumentPreviewResponse,
   DocumentSuggestionsResponse,
   DriveTestReport,
@@ -2358,5 +2360,26 @@ export async function fetchGuestDocumentSuggestions(
   return parseJsonOrThrow<DocumentSuggestionsResponse>(
     res,
     "Failed to generate guest document suggestions."
+  );
+}
+
+export async function editDocumentWithAI(
+  params: DocumentEditRequest,
+  options?: { signal?: AbortSignal }
+): Promise<DocumentEditResponse> {
+  const res = await apiFetch(
+    "/chat/edit-document",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: options?.signal,
+      body: JSON.stringify(params),
+    },
+    true,
+    35000
+  );
+  return parseJsonOrThrow<DocumentEditResponse>(
+    res,
+    "Failed to edit document with AI."
   );
 }

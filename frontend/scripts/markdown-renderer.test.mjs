@@ -9,7 +9,16 @@ const compiled = ts.transpileModule(src, {
 }).outputText;
 const mod = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
 
-const { normalizeRenderedContent, stabilizeStreamingMarkdown } = mod;
+const {
+  classifyResponseContent,
+  deriveEditorTitle,
+  extractEmailDraft,
+  isEditorEligible,
+  looksLikeEmailOrLetter,
+  normalizeRenderedContent,
+  stabilizeStreamingMarkdown,
+  unwrapAccidentalProseCodeFences,
+} = mod;
 
 test("normal Markdown passes through untouched once complete", () => {
   const md = "### Pydantic Overview\n\nUse `model_dump()`.\n\n```python\nfrom pydantic import BaseModel\n```";
@@ -58,4 +67,70 @@ test("malformed JSON does not crash renderer and streaming stabilizer closes unc
   const unclosedFence = "Here is an example:\n```python\nprint('hello')";
   const stabilized = stabilizeStreamingMarkdown(unclosedFence, true, "markdown");
   assert.match(stabilized, /\n```$/);
+});
+
+test("email drafts unwrap out of accidental code fences and separate intro/subject/body/outro", () => {
+  const fenced = [
+    "Here is a draft email:",
+    "",
+    "```text",
+    "Subject: Application for Entry-Level AI Engineer Position",
+    "",
+    "Dear Hiring Manager,",
+    "",
+    "I hope you are doing well. I recently graduated with a B.Tech in Computer Science.",
+    "",
+    "Warm regards,",
+    "Kaushal Kumar",
+    "```",
+    "",
+    "---",
+    "Let me know if you want to adjust the tone.",
+  ].join("\n");
+
+  const unwrapped = unwrapAccidentalProseCodeFences(fenced);
+  assert.ok(!unwrapped.includes("```"), "Email code fence should be unwrapped");
+
+  const draft = extractEmailDraft(fenced);
+  assert.ok(draft !== null);
+  assert.equal(draft.subject, "Application for Entry-Level AI Engineer Position");
+  assert.equal(draft.intro, "Here is a draft email:");
+  assert.match(draft.body, /Dear Hiring Manager,/);
+  assert.match(draft.body, /Warm regards,\nKaushal Kumar/);
+  assert.match(draft.outro, /adjust the tone/);
+  assert.equal(classifyResponseContent(fenced, "markdown"), "email_draft");
+  assert.equal(isEditorEligible(fenced, "email_draft"), true);
+  assert.equal(deriveEditorTitle(fenced, "email_draft"), "Application for Entry-Level AI Engineer Position");
+});
+
+test("normal text with email addresses and actual Python code are classified accurately", () => {
+  const lookup = "I found the IBM HR email: swati.sharma11@ibm.com (Page 1, Row 3). Visit https://ibm.com/careers.";
+  assert.equal(looksLikeEmailOrLetter(lookup), false);
+  assert.equal(classifyResponseContent(lookup, "markdown"), "conversational");
+  assert.equal(isEditorEligible(lookup, "conversational"), false);
+
+  const code = "```python\ndef check_email(addr: str) -> bool:\n    return '@' in addr\n```";
+  assert.equal(looksLikeEmailOrLetter(code), false);
+  assert.equal(unwrapAccidentalProseCodeFences(code), code);
+  assert.equal(classifyResponseContent(code, "markdown"), "code");
+  assert.equal(isEditorEligible(code, "code"), false);
+
+  const indentedEmail = [
+    "    Subject: Hello IBM Recruiting",
+    "    ",
+    "    Dear Hiring Team,",
+    "    ",
+    "    I am excited to apply for AI Engineer roles.",
+    "    ",
+    "    Best regards,",
+    "    Kaushal",
+  ].join("\n");
+  assert.ok(!unwrapAccidentalProseCodeFences(indentedEmail).startsWith("    Subject:"));
+});
+
+test("ragvion-prose CSS enforces safe text wrapping without breaking code blocks", async () => {
+  const css = await readFile(new URL("../src/app/globals.css", import.meta.url), "utf8");
+  assert.match(css, /\.ragvion-prose\s*\{[^}]*overflow-wrap:\s*anywhere/s);
+  assert.match(css, /\.ragvion-prose\s*\{[^}]*min-width:\s*0/s);
+  assert.match(css, /\.ragvion-prose\s+pre\s+code\s*\{/);
 });

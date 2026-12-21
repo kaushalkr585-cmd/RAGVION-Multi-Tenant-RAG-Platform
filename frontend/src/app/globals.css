@@ -784,6 +784,9 @@ html.dark .prompt-capsule:focus-within {
   line-height: 1.68;
   font-size: 15px;
   letter-spacing: -0.004em;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
@@ -796,6 +799,15 @@ html.dark .prompt-capsule:focus-within {
 .ragvion-prose p {
   margin-top: 0;
   margin-bottom: 1.05em;
+  overflow-wrap: anywhere;
+}
+
+.ragvion-prose a {
+  overflow-wrap: anywhere;
+}
+
+.ragvion-prose li {
+  overflow-wrap: anywhere;
 }
 
 .ragvion-prose p:last-child {
