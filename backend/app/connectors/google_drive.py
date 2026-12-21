@@ -32,7 +32,6 @@ DRIVE_OAUTH_SCOPES = [
     "email",
     "profile",
     "https://www.googleapis.com/auth/drive.readonly",
-    "https://www.googleapis.com/auth/drive.file",
 ]
 
 MIME_TYPE_MAP = {

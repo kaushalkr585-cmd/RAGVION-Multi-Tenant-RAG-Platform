@@ -19,6 +19,7 @@ export default function PrivacyPolicyPage() {
       <LegalSection title="Google Drive access">
         <p>If you connect Google Drive, Ragvion requests permission to view and download files in the connected Google account. This permission can cover all files in that Drive. Ragvion uses it to let you browse and select files for import or synchronization. For files you import, Ragvion downloads or exports their contents, then stores the imported copy and derived text, chunks, and embeddings in your Ragvion workspace so you can search and ask questions about them. Ragvion does not change or delete files in your Google Drive.</p>
         <p>Ragvion stores Google OAuth access and refresh tokens in encrypted form in its application database and uses them to provide the Drive connection and sync features you request. You can disconnect Google Drive in Ragvion settings; this revokes access where possible and removes the stored tokens. Disconnecting does not delete document copies already imported into Ragvion. Delete those documents separately from your workspace.</p>
+        <p>Ragvion&apos;s use and transfer to any other app of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noreferrer">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
       </LegalSection>
 
       <LegalSection title="How information is used">

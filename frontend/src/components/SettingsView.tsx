@@ -74,7 +74,7 @@ export function SettingsView({
   const {
     accentColor,
     hasManualPreference,
-    applySystemTheme,
+    useSystemTheme,
     setAccentColor,
     resetAccentColor,
   } = useTheme();
@@ -406,7 +406,7 @@ export function SettingsView({
 
                   <button
                     type="button"
-                    onClick={() => applySystemTheme()}
+                    onClick={() => useSystemTheme()}
                     className={`p-3.5 rounded-xl border text-left transition cursor-pointer flex items-center justify-between gap-2 ${
                       !hasManualPreference
                         ? "border-[var(--accent-border)] bg-[var(--accent-subtle)]"
