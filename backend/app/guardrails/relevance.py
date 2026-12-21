@@ -48,6 +48,10 @@ STOPWORDS = {
     "uploaded", "upload", "attached", "pdf", "pdfs", "docx", "xlsx", "csv",
     "file", "files", "document", "documents", "doc", "docs", "address", "addresses",
     "contact", "contacts", "recruiter", "recruiters", "email", "emails", "mail", "mails",
+    "every", "each", "entry", "entries", "record", "records", "row", "rows",
+    "company", "companies", "page", "pages", "first", "second", "third", "fourth",
+    "fifth", "last", "complete", "full", "entire", "whole", "duplicate", "duplicates",
+    "repeated", "names", "name", "items", "item",
 }
 
 _CONTACT_QUERY_RE = re.compile(
@@ -68,6 +72,7 @@ OVERVIEW_INTENT_PATTERN = re.compile(
     r"page\s+numbers?|"
     r"document\s+(?:title|metadata|topics?|sections?|overview|structure)|"
     r"(?:extract|list|return|identify|get)\s+(?:all\s+|the\s+)?(?:document\s+)?(?:title|metadata|main\s+topics?|key\s+topics?|topics?|headings?|sections?|key\s+(?:points|findings|concepts))|"
+    r"(?:list|show|extract|give|return|enumerate)\s+(?:me\s+)?(?:all|every|each)\s+(?:the\s+)?(?:companies|company|emails?|hr\s+emails?|contacts?|entries|records|rows|duplicates?)|"
     r"what\s+(?:is|are)\s+(?:this|the|it)\s+(?:document|pdf|file|paper|article|report)?\s*(?:mainly\s+)?about|"
     r"what\s+(?:does|is)\s+(?:this|the)\s+(?:document|pdf|file|paper|article|report)\s+(?:cover|discuss|contain|say\s+about\s+its\s+main\s+(?:subject|topic|topics))"
     r")\b",

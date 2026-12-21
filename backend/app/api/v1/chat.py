@@ -2436,6 +2436,8 @@ async def chat_stream(
             retrieval_error_msg = ""
             retrieved_chunks = []
             stale_note: Optional[str] = None
+            exhaustive_mode_active = False
+            exhaustive_context_note: Optional[str] = None
 
             with workflow.observability.span(
                 trace_id,
@@ -2446,7 +2448,29 @@ async def chat_stream(
             ) as retrieval_span:
                 try:
                     retrieval_executed = True
-                    if sub_queries:
+                    from app.retrieval.exhaustive import retrieve_exhaustive_chunks
+
+                    ex_chunks, ex_spec, ex_note = await anyio.to_thread.run_sync(
+                        lambda: retrieve_exhaustive_chunks(
+                            workflow.retriever.bm25_index,
+                            query=sanitized_query,
+                            user_id=active_user_id,
+                            workspace_id=conv_ws_id,
+                            document_id=effective_document_id,
+                            document_ids=effective_document_ids,
+                        )
+                    )
+                    if ex_spec.is_exhaustive and ex_chunks:
+                        retrieved_chunks = ex_chunks
+                        exhaustive_mode_active = True
+                        exhaustive_context_note = ex_note
+                        dense_search_executed = False
+                        bm25_executed = True
+                        reranking_executed = False
+                        trace.append(
+                            f"retrieval:exhaustive:chunks={len(ex_chunks)}:pages={ex_spec.target_pages or 'all'}"
+                        )
+                    elif sub_queries:
                         dense_search_executed = effective_strategy in (
                             "dense",
                             "hybrid",
@@ -3270,12 +3294,21 @@ async def chat_stream(
                         stream_kwargs["hybrid_mode"] = True
                     if allow_hybrid_fallback and "allow_hybrid_fallback" in sig_params:
                         stream_kwargs["allow_hybrid_fallback"] = True
-                    if fmt_directive and "format_directive" in sig_params:
-                        stream_kwargs["format_directive"] = fmt_directive
+                    eff_fmt_directive = (
+                        f"{fmt_directive}\n\n{exhaustive_context_note}"
+                        if (fmt_directive and exhaustive_context_note)
+                        else (exhaustive_context_note or fmt_directive)
+                    )
+                    if eff_fmt_directive and "format_directive" in sig_params:
+                        stream_kwargs["format_directive"] = eff_fmt_directive
                     if "temperature" in sig_params:
                         stream_kwargs["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
                     if "max_tokens" in sig_params:
-                        stream_kwargs["max_tokens"] = intent_spec.recommended_max_tokens
+                        stream_kwargs["max_tokens"] = (
+                            max(intent_spec.recommended_max_tokens, 4096)
+                            if exhaustive_mode_active
+                            else intent_spec.recommended_max_tokens
+                        )
                     rag_stream_guard = UnexpectedJsonStreamGuard(enabled=True)
                     rag_streamed_any = False
                     async for token in _iter_with_idle_timeout(

@@ -430,6 +430,34 @@ export function deriveEditorTitle(
 }
 
 /**
+ * Strips raw internal status enum prefixes such as `INSUFFICIENT_EVIDENCE:` from
+ * user-facing assistant prose while leaving programming code blocks untouched.
+ */
+export function sanitizeInternalStatusTokens(raw: string): string {
+  if (!raw || !/INSUFFICIENT_EVIDENCE/i.test(raw)) return raw;
+  const FRIENDLY_FALLBACK =
+    "I couldn't retrieve all the requested entries confidently. I may need to inspect more of the document to provide a complete list.";
+  const parts = raw.split(/(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]+`)/g);
+  return parts
+    .map((part, idx) => {
+      if (idx % 2 === 1) return part;
+      let cleaned = part.replace(
+        /^\s*(?:\*\*)?INSUFFICIENT_EVIDENCE(?:\*\*)?\s*[:\-—]?\s*/gim,
+        ""
+      );
+      cleaned = cleaned.replace(
+        /\bINSUFFICIENT_EVIDENCE\s*[:\-—]?\s*/g,
+        ""
+      );
+      const trimmed = cleaned.trim();
+      if (!trimmed && part.trim()) return FRIENDLY_FALLBACK;
+      return trimmed ? cleaned.replace(/^\s+/, "") : cleaned;
+    })
+    .join("")
+    .trim();
+}
+
+/**
  * Normalize completed or streaming response text according to the explicit ResponseFormat contract:
  * - Explicit JSON -> rendered cleanly in syntax-highlighted JSON block once complete (never JSON.parse mid-stream)
  * - Normal Markdown -> prevents raw internal envelopes or topic-keyed JSON dicts from rendering verbatim
@@ -471,7 +499,7 @@ export function normalizeRenderedContent(
   if (isStreaming) {
     const stabilized = stabilizeStreamingMarkdown(safeRaw, true, "markdown");
     return {
-      content: unwrapAccidentalProseCodeFences(stabilized),
+      content: sanitizeInternalStatusTokens(unwrapAccidentalProseCodeFences(stabilized)),
       format: "markdown",
     };
   }
@@ -479,13 +507,13 @@ export function normalizeRenderedContent(
   const unwrapped = tryUnwrapUnexpectedJsonToMarkdown(safeRaw);
   if (unwrapped) {
     return {
-      content: unwrapAccidentalProseCodeFences(unwrapped),
+      content: sanitizeInternalStatusTokens(unwrapAccidentalProseCodeFences(unwrapped)),
       format: "markdown",
     };
   }
 
   return {
-    content: unwrapAccidentalProseCodeFences(safeRaw),
+    content: sanitizeInternalStatusTokens(unwrapAccidentalProseCodeFences(safeRaw)),
     format: "markdown",
   };
 }

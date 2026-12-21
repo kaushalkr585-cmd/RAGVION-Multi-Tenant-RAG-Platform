@@ -16,6 +16,7 @@ const {
   isEditorEligible,
   looksLikeEmailOrLetter,
   normalizeRenderedContent,
+  sanitizeInternalStatusTokens,
   stabilizeStreamingMarkdown,
   unwrapAccidentalProseCodeFences,
 } = mod;
@@ -133,4 +134,18 @@ test("ragvion-prose CSS enforces safe text wrapping without breaking code blocks
   assert.match(css, /\.ragvion-prose\s*\{[^}]*overflow-wrap:\s*anywhere/s);
   assert.match(css, /\.ragvion-prose\s*\{[^}]*min-width:\s*0/s);
   assert.match(css, /\.ragvion-prose\s+pre\s+code\s*\{/);
+});
+
+test("sanitizeInternalStatusTokens hides raw INSUFFICIENT_EVIDENCE from user prose while preserving code blocks", () => {
+  const raw = "INSUFFICIENT_EVIDENCE: The checked documents did not cover this topic.";
+  assert.equal(
+    sanitizeInternalStatusTokens(raw),
+    "The checked documents did not cover this topic."
+  );
+  const norm = normalizeRenderedContent("INSUFFICIENT_EVIDENCE", "markdown", false);
+  assert.ok(!norm.content.includes("INSUFFICIENT_EVIDENCE"));
+  assert.match(norm.content, /couldn't retrieve all the requested entries/i);
+
+  const codeBlock = "```python\nstatus = 'INSUFFICIENT_EVIDENCE'\n```";
+  assert.equal(sanitizeInternalStatusTokens(codeBlock), codeBlock);
 });

@@ -1090,6 +1090,31 @@ class RAGWorkflowOrchestrator:
         async def _do_search() -> List[RetrievedChunk]:
             nonlocal dense_exec, bm25_exec, rerank_exec
             orig_q = state.get("sanitized_query") or state["query"]
+            # Exhaustive / multi-record / page-scoped queries bypass top_k truncation safely
+            # by reading all tenant-scoped matching chunks in true document/page/row order.
+            from app.retrieval.exhaustive import retrieve_exhaustive_chunks
+
+            ex_chunks, ex_spec, ex_note = await anyio.to_thread.run_sync(
+                lambda: retrieve_exhaustive_chunks(
+                    self.retriever.bm25_index,
+                    query=orig_q,
+                    user_id=user_id,
+                    workspace_id=ws_id,
+                    document_id=doc_id,
+                    document_ids=doc_ids,
+                )
+            )
+            if ex_spec.is_exhaustive and ex_chunks:
+                dense_exec = False
+                bm25_exec = True
+                rerank_exec = False
+                trace.append(
+                    f"retrieval:exhaustive:chunks={len(ex_chunks)}:pages={ex_spec.target_pages or 'all'}"
+                )
+                if ex_note:
+                    trace.append("exhaustive_completeness_note:attached")
+                return ex_chunks
+
             if (mode in ("decompose", "multi_query") or len(sub_queries) >= 2) and sub_queries:
                 return await self.multi_retriever.execute_multi_search(
                     queries=sub_queries,

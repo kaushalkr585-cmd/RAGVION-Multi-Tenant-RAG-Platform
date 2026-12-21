@@ -351,11 +351,53 @@ class PDFParser(BaseParser):
         def _flush() -> None:
             if not table_buf:
                 return
-            md = PDFParser._format_table_markdown(
-                [list(r) for r in table_buf]  # type: ignore[arg-type]
+            max_cols = max(len(r) for r in table_buf)
+            padded = [r + [""] * (max_cols - len(r)) for r in table_buf]
+            first_joined = " ".join(padded[0]).lower()
+            has_header = (
+                len(padded) >= 2
+                and not email_re.search(first_joined)
+                and any(
+                    kw in first_joined
+                    for kw in ("company", "organization", "organisation", "email", "mail", "contact", "hr", "recruiter", "name", "role", "position", "location", "s.no", "sr")
+                )
             )
-            if md:
-                out_blocks.append(md)
+            if has_header:
+                header = padded[0]
+                md_lines = [" | ".join(header), " | ".join(["---"] * max_cols)]
+                for fallback_idx, row in enumerate(padded[1:], start=1):
+                    # Preserve actual leading serial number (e.g. 1..30) when present.
+                    first_cell = row[0].strip()
+                    if first_cell.isdigit():
+                        row_label = f"Row {int(first_cell)}"
+                        pairs = [
+                            f"{h}: {v}" if h else v
+                            for h, v in zip(header[1:], row[1:])
+                            if v
+                        ]
+                    else:
+                        row_label = f"Row {fallback_idx}"
+                        pairs = [
+                            f"{h}: {v}" if h else v
+                            for h, v in zip(header, row)
+                            if v
+                        ]
+                    md_lines.append(f"{row_label} | " + " | ".join(pairs) if pairs else " | ".join(row))
+                out_blocks.append("\n".join(md_lines))
+            else:
+                # Continuation page with no repeated header: preserve exact serial row number!
+                md_lines = []
+                for fallback_idx, row in enumerate(padded, start=1):
+                    non_empty = [c for c in row if c]
+                    if not non_empty:
+                        continue
+                    if non_empty[0].isdigit() and len(non_empty) >= 2:
+                        row_num = int(non_empty[0])
+                        md_lines.append(f"Row {row_num} | " + " | ".join(non_empty[1:]))
+                    else:
+                        md_lines.append(f"Row {fallback_idx} | " + " | ".join(non_empty))
+                if md_lines:
+                    out_blocks.append("\n".join(md_lines))
             table_buf.clear()
 
         for is_t, cells, plain in parsed_lines:
