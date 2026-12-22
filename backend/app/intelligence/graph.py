@@ -1203,6 +1203,28 @@ class RAGWorkflowOrchestrator:
         else:
             retrieved_chunks = await _do_search()
 
+        # Section-aware semantic evidence organization for structured profile/resume queries
+        # (non-exhaustive path, strictly tenant-scoped via BM25Index.get_chunks_for_user).
+        if "retrieval:exhaustive:" not in " ".join(trace):
+            from app.intelligence.evidence_organizer import expand_section_evidence
+
+            sec_chunks, sec_plan, sec_applied = await anyio.to_thread.run_sync(
+                lambda: expand_section_evidence(
+                    self.retriever.bm25_index,
+                    query=state.get("sanitized_query") or state["query"],
+                    retrieved_chunks=retrieved_chunks,
+                    user_id=user_id,
+                    workspace_id=ws_id,
+                    document_id=doc_id,
+                    document_ids=doc_ids,
+                )
+            )
+            if sec_applied and sec_chunks:
+                retrieved_chunks = sec_chunks
+                trace.append(
+                    f"evidence:section_organized:{sec_plan.intent}:chunks={len(sec_chunks)}"
+                )
+
         hist_sources = list(state.get("historical_sources") or [])
         if state.get("is_previous_answer_elaboration") and hist_sources:
             retrieved_chunks = merge_verified_and_retrieved_chunks(
@@ -1510,6 +1532,15 @@ class RAGWorkflowOrchestrator:
             llm_client=generation_llm,
         )
         fmt_directive = build_format_directive(intent_spec, knowledge_mode=knowledge_mode)
+        if any(getattr(c, "section", None) for c in chunks):
+            from app.intelligence.evidence_organizer import (
+                build_semantic_evidence_brief,
+                classify_document_intent,
+            )
+
+            sec_brief = build_semantic_evidence_brief(chunks, classify_document_intent(query))
+            if sec_brief:
+                fmt_directive = f"{fmt_directive}\n\n{sec_brief}" if fmt_directive else sec_brief
         gen_kwargs: Dict[str, Any] = {
             "query": generation_query,
             "context_chunks": chunks,

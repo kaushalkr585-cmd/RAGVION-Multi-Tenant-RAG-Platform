@@ -2438,6 +2438,7 @@ async def chat_stream(
             stale_note: Optional[str] = None
             exhaustive_mode_active = False
             exhaustive_context_note: Optional[str] = None
+            section_evidence_note: Optional[str] = None
 
             with workflow.observability.span(
                 trace_id,
@@ -2543,6 +2544,33 @@ async def chat_stream(
                                 "rerank_latency_ms": ret_resp.metrics.rerank_latency_ms,
                             }
                         )
+                    # For structured profile/section queries (projects, internships, tech stack,
+                    # achievements, project comparison, application email), organize full tenant-scoped
+                    # section chunks so bullets stay grouped with their owning headings and projects
+                    # are never mixed with internships.
+                    if not exhaustive_mode_active and retrieved_chunks is not None:
+                        from app.intelligence.evidence_organizer import (
+                            build_semantic_evidence_brief,
+                            expand_section_evidence,
+                        )
+
+                        sec_chunks, sec_plan, sec_applied = await anyio.to_thread.run_sync(
+                            lambda: expand_section_evidence(
+                                workflow.retriever.bm25_index,
+                                query=sanitized_query,
+                                retrieved_chunks=retrieved_chunks,
+                                user_id=active_user_id,
+                                workspace_id=conv_ws_id,
+                                document_id=effective_document_id,
+                                document_ids=effective_document_ids,
+                            )
+                        )
+                        if sec_applied and sec_chunks:
+                            retrieved_chunks = sec_chunks
+                            section_evidence_note = build_semantic_evidence_brief(sec_chunks, sec_plan)
+                            trace.append(
+                                f"evidence:section_organized:{sec_plan.intent}:chunks={len(sec_chunks)}"
+                            )
                     retrieval_span.output_data = {
                         "returned_count": len(retrieved_chunks)
                     }
@@ -3294,11 +3322,8 @@ async def chat_stream(
                         stream_kwargs["hybrid_mode"] = True
                     if allow_hybrid_fallback and "allow_hybrid_fallback" in sig_params:
                         stream_kwargs["allow_hybrid_fallback"] = True
-                    eff_fmt_directive = (
-                        f"{fmt_directive}\n\n{exhaustive_context_note}"
-                        if (fmt_directive and exhaustive_context_note)
-                        else (exhaustive_context_note or fmt_directive)
-                    )
+                    _extra_notes = [n for n in (exhaustive_context_note, section_evidence_note) if n]
+                    eff_fmt_directive = "\n\n".join([d for d in (fmt_directive, *_extra_notes) if d])
                     if eff_fmt_directive and "format_directive" in sig_params:
                         stream_kwargs["format_directive"] = eff_fmt_directive
                     if "temperature" in sig_params:

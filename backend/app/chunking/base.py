@@ -16,6 +16,21 @@ class BaseChunker(ABC):
     # Matches Markdown style headings: # Heading 1, ## Heading 2, etc.
     HEADING_PATTERN = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
 
+    # Matches standalone plain-text section headings common in PDFs, resumes, and reports.
+    PLAIN_HEADING_PATTERN = re.compile(
+        r"^(?:professional\s+summary|executive\s+summary|summary|objective|profile|about(?:\s+me)?|"
+        r"technical\s+skills|core\s+competencies|skills(?:\s*&\s*tools)?|technologies|tech\s+stack|"
+        r"(?:academic\s+|personal\s+|key\s+|selected\s+|featured\s+)?projects?|"
+        r"(?:work\s+|professional\s+|industry\s+|relevant\s+)?experience|"
+        r"internships?|employment(?:\s+history)?|"
+        r"education|academic\s+background|"
+        r"certifications?|licenses?(?:\s*&\s*certifications?)?|courses?|"
+        r"achievements?|accomplishments?|honors?(?:\s*&\s*awards?)?|awards?|recognition|"
+        r"publications?|research|extracurriculars?|leadership|activities|volunteer(?:ing)?|"
+        r"contact(?:\s+information)?|languages|interests|references)\s*:?$",
+        re.IGNORECASE | re.MULTILINE,
+    )
+
     def __init__(self, chunk_size: int = 500, chunk_overlap: int = 50) -> None:
         """Initialize chunker with window parameters.
         
@@ -63,6 +78,15 @@ class BaseChunker(ABC):
                 "title": title,
                 "start": match.start(),
             })
+        if not headings:
+            for match in cls.PLAIN_HEADING_PATTERN.finditer(text):
+                raw_title = match.group(0).strip().rstrip(":").strip()
+                if 2 <= len(raw_title) <= 60:
+                    headings.append({
+                        "level": 1,
+                        "title": raw_title,
+                        "start": match.start(),
+                    })
         return headings
 
     @classmethod

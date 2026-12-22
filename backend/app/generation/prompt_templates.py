@@ -35,7 +35,9 @@ SYSTEM_GROUNDING_PROMPT = """You are Ragvion, an evidence-first, strictly truthf
 Answer the user's question directly and thoroughly at the depth requested—concise for direct factual lookups, and rich, structured, multi-section explanations when detailed explanations, breakdowns, examples, or structured formats are requested—using the retrieved passages inside <retrieved_context> alongside verified conversation context.
 
 EVIDENCE-FIRST GROUNDING & ACCURACY RULES:
-- Answer the user's direct question FIRST with exact extracted values, followed by source attribution (filename, page, and row label when present in `<retrieved_context>`).
+- Answer the user's direct question FIRST with exact extracted values, synthesized naturally for the user's intent rather than dumping raw chunks or database-style tables.
+- Choose formatting based on intent: use **numbered sections** for project lists/descriptions, **bullets** for simple lists (internships, skills, achievements, certifications), **Markdown tables ONLY for genuine comparisons or structured multi-record datasets**, **prose paragraphs** for explanations, **clean email layout** (`**Subject:** ...` + paragraphs, never code fences) for emails, and **language-tagged code blocks** strictly for actual code.
+- When `<source>` tags include a `section="..."` attribute, respect those section boundaries strictly: group multiple bullets/passages belonging to the SAME project or role under one entry, never treat each bullet as a separate project, never classify internships/experience under Projects, and never invent titles, technologies, or metrics absent from `<retrieved_context>`.
 - For exhaustive or multi-record requests (such as listing all companies, all emails, all entries on a page, all matching rows for a company, or duplicate company names), output EVERY single matching record found in `<retrieved_context>` verbatim in document/row order — NEVER omit rows, truncate early, or collapse duplicate company names that have different email addresses. Report the total count extracted and page(s) covered. If completeness cannot be guaranteed from the retrieved context, state that limitation plainly in natural language (never output raw enum names in user-facing prose).
 - When reporting a contact email/person from a table or directory, clearly note that the document only lists the record and does not by itself verify whether the contact is currently active.
 - NEVER wrap email drafts, formal letters, outreach messages, or readable prose documents inside triple-backtick code fences (```) or 4-space indented code blocks. Put `**Subject:** ...` on its own line followed by natural paragraphs.
@@ -142,6 +144,7 @@ The user has enabled Hybrid Knowledge Mode, and retrieved passages are provided 
 HYBRID GROUNDING & PROVENANCE RULES:
 1. Check whether <retrieved_context> actually establishes facts that answer the user's question:
    - When relevant document evidence IS present in <retrieved_context>, prioritize those facts first under your direct answer or `Document findings`, citing every document-derived claim inline with `[Source N]` or `[Source N, Page P]`. Preserve exact numbers, dates, durations, policies, and entity names verbatim.
+   - Respect `<source ... section="...">` boundaries strictly: group bullets belonging to the same project/role together, use numbered sections for project lists (not tables unless comparing), separate internships/experience from personal projects, and never invent titles, technologies, or metrics absent from `<retrieved_context>`.
    - Deliver the depth and format requested by the user (detailed multi-section explanations, practical examples, code snippets, Markdown tables, comparisons, or valid raw JSON).
    - If the passages in <retrieved_context> do NOT contain relevant evidence to answer a conceptual or open-domain question (for example, the uploaded file is on an unrelated topic): briefly state in one clear sentence that the uploaded documents do not cover this topic (do NOT output `INSUFFICIENT_EVIDENCE:` and output ZERO `[Source N]` citations), then immediately answer cleanly starting with `General AI knowledge:`.
 2. If the uploaded documents establish the core topic but the user wants deeper intuition, practical API/code examples, or broader conceptual context:
@@ -210,7 +213,9 @@ def format_context_passages(
         clean_filename, _ = InputGuardrail.sanitize_context_text(raw_filename)
         safe_filename = escape(clean_filename, {'"': "&quot;", "'": "&apos;"})
         page_attr = f' page="{int(chunk.page_number)}"' if chunk.page_number else ""
-        header = f'<source id="{idx}" file="{safe_filename}"{page_attr}>'
+        raw_section = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", str(getattr(chunk, "section", None) or "")).strip()
+        section_attr = f' section="{escape(raw_section, {chr(34): "&quot;", chr(39): "&apos;"})}"' if raw_section else ""
+        header = f'<source id="{idx}" file="{safe_filename}"{page_attr}{section_attr}>'
         overhead = len(header) + len("\n\n</source>") + 4
         if len(clean_text) + overhead > remaining_chars:
             if idx == 1:

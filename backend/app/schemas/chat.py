@@ -63,6 +63,10 @@ class RetrievedChunk(BaseModel):
         default="dense",
         description="Method that produced or finalized the score: 'dense', 'bm25', 'rrf', or 'cross_encoder'",
     )
+    section: Optional[str] = Field(
+        default=None,
+        description="Detected semantic document section/breadcrumb label (e.g. 'Projects', 'Experience', 'Education')",
+    )
     original_rank: Optional[int] = Field(
         default=None,
         description="1-based candidate rank prior to reranking",

@@ -578,8 +578,10 @@ def build_format_directive(spec: ResponseIntentSpec, knowledge_mode: str = "hybr
         directives.append("CONCISENESS: Answer directly and concisely first, keeping focus strictly on core facts.")
     else:
         directives.append(
-            "QUESTION ANSWERING STYLE: Put the direct answer first, expand concisely with clear explanation, "
-            "include a concrete example when it clarifies the idea, and note important caveats."
+            "QUESTION ANSWERING STYLE: Put the direct answer first, synthesize evidence cleanly into natural prose, "
+            "numbered sections (for project/entity lists), or bullets (for simple lists). "
+            "Do NOT default to a Markdown table unless the user asks for a comparison or structured dataset. "
+            "Include concrete details and exact caveats where relevant."
         )
 
     if spec.wants_simple and spec.intent_category != "teaching":
