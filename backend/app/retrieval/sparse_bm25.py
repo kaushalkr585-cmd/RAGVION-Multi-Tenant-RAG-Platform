@@ -24,10 +24,13 @@ logger = get_logger(__name__)
 
 _BM25_STOPWORDS = frozenset(
     {
-        "the", "and", "for", "with", "from", "that", "this", "these", "those",
-        "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
-        "are", "was", "were", "have", "has", "had", "does", "did", "can", "could",
-        "will", "would", "should", "about", "into", "their", "its", "our", "your",
+        "a", "an", "the", "and", "or", "for", "with", "from", "that", "this",
+        "these", "those", "what", "when", "where", "which", "who", "whom",
+        "whose", "why", "how", "are", "was", "were", "have", "has", "had",
+        "does", "did", "can", "could", "will", "would", "should", "about",
+        "into", "their", "its", "our", "your", "in", "on", "at", "to", "of",
+        "by", "as", "is", "be", "my", "me", "up", "if", "it", "no", "so",
+        "do", "we", "us", "he", "am", "been", "being", "mentioned",
     }
 )
 
@@ -345,13 +348,18 @@ class BM25Index:
             tokenized_query = tokenize(query)
             if not tokenized_query:
                 return []
-            token_set = set(tokenized_query)
+            scoring_tokens = [
+                t for t in tokenized_query
+                if t not in _BM25_STOPWORDS
+                and (len(t) >= 3 or "@" in t or "." in t or t in {"hr", "ey", "hp", "ge", "ai", "ml"})
+            ] or tokenized_query
+            token_set = set(scoring_tokens)
 
             scored_candidates: List[tuple[float, TextChunk]] = []
             for shard in shards:
                 if not shard.bm25 or not shard.chunks:
                     continue
-                raw_scores = shard.bm25.get_scores(tokenized_query)
+                raw_scores = shard.bm25.get_scores(scoring_tokens)
                 for i, (score, chunk) in enumerate(zip(raw_scores, shard.chunks)):
                     if allowed_doc_ids is not None and chunk.document_id not in allowed_doc_ids:
                         continue
@@ -370,7 +378,7 @@ class BM25Index:
                     ]
                     exact_email_hit = any("@" in t and t in chunk_token_set for t in token_set)
                     exact_domain_hit = any("." in t and "@" not in t and t in chunk_token_set for t in token_set)
-                    if score > 0.0 or meaningful_matches or exact_email_hit or exact_domain_hit:
+                    if meaningful_matches or exact_email_hit or exact_domain_hit:
                         assigned_score = float(score) if score > 0.0 else 0.06
                         if exact_email_hit:
                             assigned_score += 4.0

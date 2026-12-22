@@ -364,15 +364,22 @@ class PDFParser(BaseParser):
             )
             if has_header:
                 header = padded[0]
+                non_empty_header = [h for h in header if h.strip()]
                 md_lines = [" | ".join(header), " | ".join(["---"] * max_cols)]
                 for fallback_idx, row in enumerate(padded[1:], start=1):
                     # Preserve actual leading serial number (e.g. 1..30) when present.
                     first_cell = row[0].strip()
                     if first_cell.isdigit():
                         row_label = f"Row {int(first_cell)}"
+                        # Align header labels accurately when the leading serial column had no header text.
+                        target_headers = (
+                            non_empty_header
+                            if len(non_empty_header) == len([v for v in row[1:] if v.strip()])
+                            else header[1:]
+                        )
                         pairs = [
                             f"{h}: {v}" if h else v
-                            for h, v in zip(header[1:], row[1:])
+                            for h, v in zip(target_headers, [v for v in row[1:] if v.strip()] if target_headers is non_empty_header else row[1:])
                             if v
                         ]
                     else:
@@ -417,9 +424,20 @@ class PDFParser(BaseParser):
         table_bboxes: List[tuple[float, float, float, float]] = []
         if hasattr(fitz_page, "find_tables"):
             try:
+                email_re = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
                 finder = fitz_page.find_tables()  # type: ignore[attr-defined]
                 for tbl in getattr(finder, "tables", []) or []:
                     extracted_rows = tbl.extract() or []
+                    # Guard against PyMuPDF collapsing multiple borderless rows into one giant cell.
+                    merged_rows_detected = any(
+                        len(email_re.findall(str(cell or ""))) >= 3
+                        for row in extracted_rows
+                        for cell in (row or [])
+                    )
+                    if merged_rows_detected:
+                        table_blocks.clear()
+                        table_bboxes.clear()
+                        break
                     md_table = PDFParser._format_table_markdown(extracted_rows)
                     if md_table:
                         table_blocks.append(md_table)

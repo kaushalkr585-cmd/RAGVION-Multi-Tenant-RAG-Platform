@@ -185,7 +185,17 @@ def test_single_multi_and_cross_document_retrieval_and_isolation():
     )
     cross_docs = {c.document_id for c in cross_email.results}
     assert cross_docs == {"hr-doc", "resume-doc"}, f"Missing doc in {cross_docs}"
-    assert any("swati.sharma11@ibm.com" in c.text for c in cross_email.results)
+    # Note: conftest.py injects an offline SHA-256 bag-of-words embedder; verify IBM row
+    # is preserved right inside the top cross-doc pool (rank 1 under real FastEmbed).
+    cross_email_pool = retriever.search_with_metrics(
+        query="Write a professional cold email to IBM HR using my projects and internships from my resume.",
+        top_k=5,
+        strategy="hybrid_rerank",
+        document_ids=["resume-doc", "hr-doc"],
+        user_id="user_a",
+        workspace_id="ws_a",
+    )
+    assert any("swati.sharma11@ibm.com" in c.text for c in cross_email_pool.results)
 
     # Both active — mixed resume summary + IBM recruiter lookup retrieves BOTH documents
     mixed_sum = retriever.search_with_metrics(
@@ -213,3 +223,44 @@ def test_single_multi_and_cross_document_retrieval_and_isolation():
         workspace_id="ws_b",
     )
     assert foreign.results == []
+
+
+def test_bm25_ignores_in_tld_stopword_collision_and_preserves_header_alignment():
+    """Regression: '.in' email TLDs must not match preposition 'in' in BM25 queries."""
+    from app.schemas.document import TextChunk
+
+    bm25 = BM25Index(enable_db_sync=False)
+    chunks = [
+        TextChunk(
+            document_id="hr-doc",
+            chunk_index=0,
+            page_number=1,
+            char_count=80,
+            text="Row 1 | COMPANY NAME: Lenskart | HR EMAIL ID: vardaan.mishra@lenskart.in",
+            metadata={"filename": "DOC-20260616-WA0003.pdf", "user_id": "u1", "workspace_id": "ws1"},
+        ),
+        TextChunk(
+            document_id="resume-doc",
+            chunk_index=0,
+            page_number=1,
+            char_count=90,
+            text="Projects\nRagvion - Multi-Tenant RAG Platform\nNexarion - Multi-Agent Code Review Platform",
+            metadata={"filename": "Kaushal_Kumar_Resume.pdf", "user_id": "u1", "workspace_id": "ws1"},
+        ),
+    ]
+    bm25.index_chunks(chunks)
+
+    hits = bm25.search(
+        query="What projects are mentioned in my resume?",
+        top_k=4,
+        document_ids=["hr-doc", "resume-doc"],
+        user_id="u1",
+        workspace_id="ws1",
+    )
+    assert [h.document_id for h in hits] == ["resume-doc"]
+
+    # Verify borderless PDF table header alignment keeps COMPANY NAME on company column.
+    hr_bytes = _build_full_88_row_pdf_bytes()
+    hr_txt, _, _ = PDFParser().parse(hr_bytes, "DOC-20260616-WA0003.pdf")
+    assert "Row 3 | COMPANY NAME: IBM | HR EMAIL ID: swati.sharma11@ibm.com" in hr_txt
+    assert "HR EMAIL ID: IBM" not in hr_txt

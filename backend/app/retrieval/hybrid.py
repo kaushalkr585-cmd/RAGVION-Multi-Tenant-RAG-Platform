@@ -122,6 +122,7 @@ _DIVERSITY_STOPWORDS = frozenset({
     "generate", "make", "using", "about", "into", "please", "uploaded", "upload",
     "attached", "pdf", "doc", "docs", "docx", "file", "files", "document", "documents",
     "address", "professional", "cold", "outreach", "highlighting", "based", "from",
+    "mentioned", "listed", "present", "available", "names", "name", "extract",
 })
 
 
@@ -159,38 +160,72 @@ def select_diverse_across_documents(
     query_terms = _query_content_terms(query)
     top_score = max(float(c.score or 0.0) for c in ranked_chunks) or 1.0
 
-    def _chunk_terms(c: RetrievedChunk) -> set[str]:
+    def _chunk_filename_terms(c: RetrievedChunk) -> set[str]:
+        fname_words = set(re.findall(r"[a-z0-9]+", (c.filename or "").lower()))
+        return {t for t in query_terms if t in fname_words}
+
+    def _chunk_body_terms(c: RetrievedChunk) -> set[str]:
         low = (c.text or "").lower()
+        return {t for t in query_terms if t in low}
+
+    def _chunk_terms(c: RetrievedChunk) -> set[str]:
         # Include filename word tokens generically so queries referencing a document
         # by filename/type (e.g. "resume", "policy", "invoice") credit that document.
-        fname_words = set(re.findall(r"[a-z0-9]+", (c.filename or "").lower()))
-        return {t for t in query_terms if t in low or t in fname_words}
+        return _chunk_body_terms(c) | _chunk_filename_terms(c)
 
-    top_rerank = max((float(c.rerank_score) for c in ranked_chunks if c.rerank_score is not None), default=0.0)
+    # If the query explicitly names a strict subset of active documents by filename token
+    # (e.g., "... in my resume?"), deprioritize chunks from non-targeted documents that
+    # have zero body-term matches so they cannot crowd out additional chunks from the
+    # targeted document (cross-document queries where the other doc actually matches a
+    # query term like "ibm" or "email" remain completely unaffected).
+    targeted_docs = {
+        c.document_id for c in ranked_chunks if c.document_id and _chunk_filename_terms(c)
+    }
+    ordered_pool = ranked_chunks
+    if query_terms and targeted_docs and len(targeted_docs) < len(distinct_docs):
+        primary_chunks = [
+            c for c in ranked_chunks
+            if c.document_id in targeted_docs or bool(_chunk_body_terms(c))
+        ]
+        secondary_chunks = [
+            c for c in ranked_chunks
+            if c.document_id not in targeted_docs and not _chunk_body_terms(c)
+        ]
+        if primary_chunks and secondary_chunks:
+            ordered_pool = primary_chunks + secondary_chunks
 
-    def _passes_diversity_floor(c: RetrievedChunk) -> bool:
+    top_rerank = max((float(c.rerank_score) for c in ordered_pool if c.rerank_score is not None), default=0.0)
+
+    def _passes_diversity_floor(c: RetrievedChunk, has_uncovered_filename_match: bool = False) -> bool:
+        if has_uncovered_filename_match:
+            if c.dense_score is not None and float(c.dense_score) >= 0.50:
+                return True
+            if c.dense_score is None and float(c.score or 0.0) >= top_score * 0.25:
+                return True
         if c.rerank_score is not None:
             # Accept if strong cross-encoder match OR competitive relative to top rerank + strong dense match.
             rel_rerank_ok = top_rerank > 0.0 and float(c.rerank_score) >= top_rerank * 0.40
             dense_ok = c.dense_score is not None and float(c.dense_score) >= 0.48
-            return (float(c.rerank_score) >= 0.30 or (rel_rerank_ok and dense_ok)) and float(c.score or 0.0) >= top_score * 0.40
+            return (float(c.rerank_score) >= 0.30 or (rel_rerank_ok and dense_ok)) and float(c.score or 0.0) >= top_score * 0.28
         if c.dense_score is not None:
             return float(c.dense_score) >= 0.45 and float(c.score or 0.0) >= top_score * 0.45
         return float(c.score or 0.0) >= top_score * 0.50
 
-    selected: List[RetrievedChunk] = [ranked_chunks[0]]
-    selected_ids: set[str] = {ranked_chunks[0].chunk_id}
-    covered_docs: set[str] = {ranked_chunks[0].document_id}
-    covered_terms: set[str] = _chunk_terms(ranked_chunks[0])
+    selected: List[RetrievedChunk] = [ordered_pool[0]]
+    selected_ids: set[str] = {ordered_pool[0].chunk_id}
+    covered_docs: set[str] = {ordered_pool[0].document_id}
+    covered_terms: set[str] = _chunk_terms(ordered_pool[0])
 
     # Reserve at most 1 slot per additional relevant document that adds uncovered query evidence.
     if query_terms:
-        for candidate in ranked_chunks[1:]:
+        for candidate in ordered_pool[1:]:
             if len(selected) >= top_k:
                 break
             if candidate.document_id in covered_docs or candidate.chunk_id in selected_ids:
                 continue
-            if not _passes_diversity_floor(candidate):
+            cand_fname_terms = _chunk_filename_terms(candidate)
+            has_uncovered_fname = bool(cand_fname_terms - covered_terms)
+            if not _passes_diversity_floor(candidate, has_uncovered_filename_match=has_uncovered_fname):
                 continue
             cand_terms = _chunk_terms(candidate)
             if cand_terms - covered_terms:
@@ -199,8 +234,8 @@ def select_diverse_across_documents(
                 covered_docs.add(candidate.document_id)
                 covered_terms.update(cand_terms)
 
-    # Fill remaining slots strictly in global ranked order.
-    for candidate in ranked_chunks:
+    # Fill remaining slots strictly in prioritized ranked order.
+    for candidate in ordered_pool:
         if len(selected) >= top_k:
             break
         if candidate.chunk_id not in selected_ids:
@@ -314,17 +349,15 @@ class HybridRetriever:
             )
             tail_adjustment = -0.08 if (orig_rank > top_k and cal_ce < 0.75) else 0.0
 
-            final_score = max(
+            raw_final = max(
                 0.0,
-                min(
-                    1.0,
-                    0.50 * ce_norm
-                    + 0.50 * rrf_norm
-                    + consensus_bonus
-                    + anchor_bonus
-                    + tail_adjustment,
-                ),
+                0.50 * ce_norm
+                + 0.50 * rrf_norm
+                + consensus_bonus
+                + anchor_bonus
+                + tail_adjustment,
             )
+            final_score = min(1.0, raw_final)
             rerank_method = (
                 "heuristic_overlap"
                 if bool(getattr(self.reranker, "_fallback_mode", False))
@@ -339,7 +372,7 @@ class HybridRetriever:
                     "rerank_score": round(ce_norm, 4),
                 }
             )
-            blended_items.append((round(final_score, 4), -orig_rank, chunk.chunk_id, updated))
+            blended_items.append((round(raw_final, 6), -orig_rank, chunk.chunk_id, updated))
 
         blended_items.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
         deduped_pool = _deduplicate_chunks([item[3] for item in blended_items])
