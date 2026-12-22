@@ -8,7 +8,7 @@ import asyncio
 from typing import List, Optional
 from app.core.logging import get_logger
 from app.retrieval.fusion import reciprocal_rank_fusion
-from app.retrieval.hybrid import HybridRetriever
+from app.retrieval.hybrid import HybridRetriever, select_diverse_across_documents
 from app.schemas.chat import RetrievedChunk
 from app.schemas.retrieval import RetrievalStrategy
 
@@ -109,9 +109,12 @@ class MultiQueryRetriever:
             )
         else:
             fused.sort(key=lambda c: (c.score, -(c.original_rank or 9999), c.chunk_id), reverse=True)
-            final_results = fused[:top_k]
-            for final_idx, item in enumerate(final_results, start=1):
-                item.final_rank = final_idx
+            final_results = select_diverse_across_documents(
+                query=original_query or " ".join(queries),
+                ranked_chunks=fused,
+                top_k=top_k,
+                document_ids=document_ids,
+            )
 
         logger.info(
             f"Multi-query fusion completed across {len(queries)} queries (strategy={strategy}): "

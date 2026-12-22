@@ -371,12 +371,21 @@ class RelevanceGate:
         # Contact/email queries targeting a specific entity (e.g. "IBM HR email"):
         # accept chunks containing the entity AND an actual email address even when
         # meta words like "address"/"pdf"/"uploaded" are absent from the table row.
-        is_contact_query = bool(_CONTACT_QUERY_RE.search(query or ""))
+        is_draft_request = bool(
+            re.search(r"\b(write|draft|compose|generate|create)\s+(?:a\s+|an\s+|me\s+a\s+|me\s+an\s+)?(?:\w+\s+){0,2}(?:email|letter|message|note|cover\s+letter)\b", query or "", flags=re.IGNORECASE)
+        )
+        is_contact_query = bool(_CONTACT_QUERY_RE.search(query or "")) and not overview_query and not is_draft_request
         contact_entity_email_match = False
         contact_entity_terms: List[str] = []
+        _NON_ENTITY_QUERY_WORDS = {
+            "hr", "hiring", "talent", "careers", "resume", "cv", "profile",
+            "summarize", "summary", "project", "projects", "internship", "internships",
+            "experience", "education", "skills", "cold", "outreach", "draft",
+            "professional", "highlighting", "using", "write", "send", "create",
+        }
         if is_contact_query:
             contact_entity_terms = [
-                t for t in query_terms if t not in {"hr", "hiring", "talent", "careers"}
+                t for t in query_terms if t not in _NON_ENTITY_QUERY_WORDS
             ]
             if _EMAIL_IN_TEXT_RE.search(combined_text) and (
                 not contact_entity_terms or any(t in combined_text for t in contact_entity_terms)

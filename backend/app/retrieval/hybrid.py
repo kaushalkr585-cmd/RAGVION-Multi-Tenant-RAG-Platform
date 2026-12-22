@@ -113,6 +113,106 @@ def _deduplicate_chunks(chunks: List[RetrievedChunk]) -> List[RetrievedChunk]:
     return unique
 
 
+_DIVERSITY_STOPWORDS = frozenset({
+    "a", "an", "the", "and", "or", "for", "with", "from", "that", "this", "these",
+    "those", "to", "in", "on", "of", "at", "by", "as", "is", "are", "was", "were",
+    "be", "been", "being", "my", "your", "our", "their", "its", "me", "us", "you",
+    "what", "where", "when", "which", "who", "how", "why", "can", "could", "would",
+    "should", "will", "find", "give", "show", "tell", "write", "draft", "create",
+    "generate", "make", "using", "about", "into", "please", "uploaded", "upload",
+    "attached", "pdf", "doc", "docs", "docx", "file", "files", "document", "documents",
+    "address", "professional", "cold", "outreach", "highlighting", "based", "from",
+})
+
+
+def _query_content_terms(query: str) -> set[str]:
+    return {
+        t for t in re.findall(r"\b[a-z0-9]+\b", (query or "").lower())
+        if t not in _DIVERSITY_STOPWORDS and (len(t) >= 3 or t in {"hr", "ey", "hp", "ge", "ai", "ml"})
+    }
+
+
+def select_diverse_across_documents(
+    *,
+    query: str,
+    ranked_chunks: List[RetrievedChunk],
+    top_k: int,
+    document_ids: Optional[List[str]] = None,
+) -> List[RetrievedChunk]:
+    """Ensure multi-document queries do not let one repetitive PDF starve other relevant docs.
+
+    Uses relevance-gated marginal query-term coverage: an unrepresented document earns a
+    reserved slot only when its top candidate clears a quality bar AND covers at least one
+    query content term not already covered by higher-ranked selected chunks.
+    """
+    if not ranked_chunks or top_k <= 0:
+        return []
+    distinct_docs = list(dict.fromkeys(c.document_id for c in ranked_chunks if c.document_id))
+    multi_doc_active = len(distinct_docs) >= 2 or (document_ids is not None and len(document_ids) >= 2)
+    if not multi_doc_active or top_k < 2:
+        selected_single = ranked_chunks[:top_k]
+        return [
+            item.model_copy(update={"final_rank": final_rank})
+            for final_rank, item in enumerate(selected_single, start=1)
+        ]
+
+    query_terms = _query_content_terms(query)
+    top_score = max(float(c.score or 0.0) for c in ranked_chunks) or 1.0
+
+    def _chunk_terms(c: RetrievedChunk) -> set[str]:
+        low = (c.text or "").lower()
+        # Include filename word tokens generically so queries referencing a document
+        # by filename/type (e.g. "resume", "policy", "invoice") credit that document.
+        fname_words = set(re.findall(r"[a-z0-9]+", (c.filename or "").lower()))
+        return {t for t in query_terms if t in low or t in fname_words}
+
+    top_rerank = max((float(c.rerank_score) for c in ranked_chunks if c.rerank_score is not None), default=0.0)
+
+    def _passes_diversity_floor(c: RetrievedChunk) -> bool:
+        if c.rerank_score is not None:
+            # Accept if strong cross-encoder match OR competitive relative to top rerank + strong dense match.
+            rel_rerank_ok = top_rerank > 0.0 and float(c.rerank_score) >= top_rerank * 0.40
+            dense_ok = c.dense_score is not None and float(c.dense_score) >= 0.48
+            return (float(c.rerank_score) >= 0.30 or (rel_rerank_ok and dense_ok)) and float(c.score or 0.0) >= top_score * 0.40
+        if c.dense_score is not None:
+            return float(c.dense_score) >= 0.45 and float(c.score or 0.0) >= top_score * 0.45
+        return float(c.score or 0.0) >= top_score * 0.50
+
+    selected: List[RetrievedChunk] = [ranked_chunks[0]]
+    selected_ids: set[str] = {ranked_chunks[0].chunk_id}
+    covered_docs: set[str] = {ranked_chunks[0].document_id}
+    covered_terms: set[str] = _chunk_terms(ranked_chunks[0])
+
+    # Reserve at most 1 slot per additional relevant document that adds uncovered query evidence.
+    if query_terms:
+        for candidate in ranked_chunks[1:]:
+            if len(selected) >= top_k:
+                break
+            if candidate.document_id in covered_docs or candidate.chunk_id in selected_ids:
+                continue
+            if not _passes_diversity_floor(candidate):
+                continue
+            cand_terms = _chunk_terms(candidate)
+            if cand_terms - covered_terms:
+                selected.append(candidate)
+                selected_ids.add(candidate.chunk_id)
+                covered_docs.add(candidate.document_id)
+                covered_terms.update(cand_terms)
+
+    # Fill remaining slots strictly in global ranked order.
+    for candidate in ranked_chunks:
+        if len(selected) >= top_k:
+            break
+        if candidate.chunk_id not in selected_ids:
+            selected.append(candidate)
+            selected_ids.add(candidate.chunk_id)
+
+    return [
+        item.model_copy(update={"final_rank": final_rank})
+        for final_rank, item in enumerate(selected, start=1)
+    ]
+
+
 class HybridRetriever:
     """Enterprise multi-stage retrieval orchestrator."""
 
@@ -242,10 +342,12 @@ class HybridRetriever:
             blended_items.append((round(final_score, 4), -orig_rank, chunk.chunk_id, updated))
 
         blended_items.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-        deduped = _deduplicate_chunks([item[3] for item in blended_items])[:top_k]
-        for final_rank, item in enumerate(deduped, start=1):
-            item.final_rank = final_rank
-        return deduped
+        deduped_pool = _deduplicate_chunks([item[3] for item in blended_items])
+        return select_diverse_across_documents(
+            query=query,
+            ranked_chunks=deduped_pool,
+            top_k=top_k,
+        )
 
     def search(
         self,
@@ -442,6 +544,42 @@ class HybridRetriever:
                     status_message=b_err,
                 )
 
+            # Stage 2b: When 2-5 documents are explicitly selected, supplement the global pool
+            # with per-document candidates so a large/repetitive PDF cannot crowd smaller docs out.
+            if document_ids and 2 <= len(document_ids) <= 5:
+                per_doc_k = max(top_k, 4)
+                existing_dense_ids = {c.chunk_id for c in dense_candidates}
+                existing_bm25_ids = {c.chunk_id for c in bm25_candidates}
+                for sub_doc_id in dict.fromkeys(d for d in document_ids if d):
+                    if not any(c.document_id == sub_doc_id for c in dense_candidates):
+                        extra_dense = self.vector_store.search(
+                            query_vector=query_vector,
+                            top_k=per_doc_k,
+                            document_id=sub_doc_id,
+                            document_ids=None,
+                            user_id=user_id,
+                            workspace_id=workspace_id,
+                        )
+                        for ec in extra_dense:
+                            if ec.chunk_id not in existing_dense_ids:
+                                dense_candidates.append(ec)
+                                existing_dense_ids.add(ec.chunk_id)
+                    if not any(c.document_id == sub_doc_id for c in bm25_candidates):
+                        extra_bm25 = self.bm25_index.search(
+                            query=query,
+                            top_k=per_doc_k,
+                            document_id=sub_doc_id,
+                            document_ids=None,
+                            user_id=user_id,
+                            workspace_id=workspace_id,
+                        )
+                        for ec in extra_bm25:
+                            if ec.chunk_id not in existing_bm25_ids:
+                                bm25_candidates.append(ec)
+                                existing_bm25_ids.add(ec.chunk_id)
+                dense_candidates.sort(key=lambda c: float(c.score or 0.0), reverse=True)
+                bm25_candidates.sort(key=lambda c: float(c.score or 0.0), reverse=True)
+
             # Stage 3: Reciprocal Rank Fusion (preserving underlying Qdrant cosine score)
             dense_score_by_id = {c.chunk_id: c.score for c in dense_candidates}
             dense_rank_by_id = {c.chunk_id: i for i, c in enumerate(dense_candidates, start=1)}
@@ -462,6 +600,20 @@ class HybridRetriever:
                 # Stage 4: Calibrated Cross-Encoder Reranking blended with RRF Consensus
                 t2 = time.perf_counter()
                 rerank_pool = fused_candidates[:candidate_pool_size]
+                if document_ids and 2 <= len(document_ids) <= 5:
+                    # Guarantee every active document with fused hits has representation in rerank_pool.
+                    pool_ids = {c.chunk_id for c in rerank_pool}
+                    per_doc_keep = max(top_k, 3)
+                    for sub_doc_id in dict.fromkeys(d for d in document_ids if d):
+                        doc_in_pool = sum(1 for c in rerank_pool if c.document_id == sub_doc_id)
+                        if doc_in_pool < per_doc_keep:
+                            for fc in fused_candidates:
+                                if fc.document_id == sub_doc_id and fc.chunk_id not in pool_ids:
+                                    rerank_pool.append(fc)
+                                    pool_ids.add(fc.chunk_id)
+                                    doc_in_pool += 1
+                                    if doc_in_pool >= per_doc_keep:
+                                        break
                 with measured_stage("Cross-Encoder Reranking", {"candidate_count": len(rerank_pool), "top_k": top_k}):
                     results = self._calibrated_hybrid_rerank(
                         query=query,
@@ -473,9 +625,12 @@ class HybridRetriever:
                 rerank_latency_ms = (time.perf_counter() - t2) * 1000.0
                 reranking_executed = True
             else:
-                results = fused_candidates[:top_k]
-                for final_idx, r in enumerate(results, start=1):
-                    r.final_rank = final_idx
+                results = select_diverse_across_documents(
+                    query=query,
+                    ranked_chunks=fused_candidates,
+                    top_k=top_k,
+                    document_ids=document_ids,
+                )
 
         else:
             raise ValueError(f"Unsupported retrieval strategy: '{strategy}'")
