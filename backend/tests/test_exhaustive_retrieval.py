@@ -263,7 +263,6 @@ def test_all_duplicate_company_names_detected():
         "joulestowatts",
         "ntt data",
         "job world",
-        "wipro",
         "synechron",
         "lenskart",
         "epam",
@@ -271,6 +270,7 @@ def test_all_duplicate_company_names_detected():
         "tek systems",
     ]:
         assert expected in dup_keys, f"Missing duplicate company: {expected} (found {sorted(dup_keys)})"
+    assert len(dup_keys) == 11, f"Unexpected duplicate count: {sorted(dup_keys)}"
     assert note and "duplicate" in note.lower()
 
 
