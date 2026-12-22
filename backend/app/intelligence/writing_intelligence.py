@@ -91,6 +91,9 @@ _WORD_LIMIT_RE = re.compile(r"\b(?:under|max(?:imum)?|around|about|within)\s+(\d
 _AI_CLICHE_PATTERNS = (
     re.compile(r"\bi hope this email finds you well\b", re.I),
     re.compile(r"\bi am thrilled to (?:express|apply|share)\b", re.I),
+    re.compile(r"\bi am writing to express my interest\b", re.I),
+    re.compile(r"\bthese experiences have equipped me\b", re.I),
+    re.compile(r"\bi would welcome the opportunity\b", re.I),
     re.compile(r"\bdelve into\b", re.I),
     re.compile(r"\bleverag(?:e|ing) my synergy\b", re.I),
     re.compile(r"\btestament to my\b", re.I),
@@ -122,6 +125,17 @@ class WritingPlan:
     should_omit_inline_citations: bool = True
 
 
+@dataclass
+class ExternalGroundingVerification:
+    """Genuine deterministic grounding check for citation-free external writing artifacts."""
+
+    status: Literal["grounded", "partial", "insufficient"]
+    grounding_score: float
+    verified_citations: List[Any] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    matched_fact_count: int = 0
+    unverified_claims: List[str] = field(default_factory=list)
+    inferred_recipient_name: Optional[str] = None
 @dataclass
 class WritingQualityReport:
     """Automated evaluation report for generated external writing artifacts."""
@@ -161,6 +175,7 @@ def _extract_recipient_category(query: str, prior_text: str = "") -> RecipientCa
 def _extract_target_role(query: str) -> str:
     patterns = (
         r"\bfor\s+(?:an?\s+|the\s+)?((?:entry[- ]?level|junior|senior|intern|associate|graduate)?\s*[A-Za-z][A-Za-z0-9/\-+#\s]{1,36}?)\s+(?:position|role|job|opening|internship|opportunity)\b",
+        r"\b(?:a|an|the)\s+((?:entry[- ]?level|junior|senior|intern|associate|graduate)?\s*[A-Za-z][A-Za-z0-9/\-+#\s]{1,30}?(?:engineer|developer|analyst|scientist|researcher|architect|manager))\s+(?:application|email|outreach|position|role|job|opening)\b",
         r"\b(?:applying\s+for|as\s+an?)\s+([A-Za-z][A-Za-z0-9/\-+#\s]{1,34}?)(?:\s+at\b|[.,!?]|$)",
     )
     for pat in patterns:
@@ -235,9 +250,11 @@ def _select_role_relevant_entries(
                 2 for kw in role_kws if re.search(rf"\b{re.escape(kw)}\b", window)
             )
             if "intern" in ln.lower() and any(k in role_kws for k in ("data", "sql", "analytics", "opencv", "cnn", "vision")):
+                score += 4
+            if "projects" in sec and any(k in role_kws for k in ("ai", "llm", "rag", "backend", "fastapi", "python")):
                 score += 3
-            if "projects" in sec and "ai" in role_kws:
-                score += 2
+            if "projects" in sec and "data" in role_kws and "ai" not in role_kws:
+                score -= 1
             # Give a slight nudge if the user explicitly asked to focus on this title.
             first_word = ln.split()[0].lower()
             if len(first_word) >= 3 and re.search(rf"\bfocus\s+(?:more\s+)?on\s+{re.escape(first_word)}\b", query.lower()):
@@ -438,7 +455,14 @@ def build_writing_plan_directive(plan: WritingPlan) -> str:
     if plan.extracted_recipient_email:
         lines.append(f"- Verified recipient email: {plan.extracted_recipient_email} (place cleanly on `To: {plan.extracted_recipient_email}` — no Markdown link syntax).")
     if plan.selected_item_labels:
-        lines.append(f"- Prioritize these most relevant resume entries (skip unrelated ones): {', '.join(plan.selected_item_labels)}.")
+        top_labels = ", ".join(plan.selected_item_labels)
+        if any(k in (plan.target_role or "").lower() for k in ("ai", "ml", "machine learning", "llm", "backend", "software")) and len(plan.selected_item_labels) >= 2:
+            lines.append(
+                f"- MUST highlight the top relevant entries cleanly without omitting either strong project: {top_labels}. "
+                "Give each selected project 1–2 concise achievement-focused sentences (do NOT dump every library or internal step)."
+            )
+        else:
+            lines.append(f"- Prioritize these most relevant resume entries (skip unrelated ones): {top_labels}.")
     for note in plan.selected_evidence_notes:
         lines.append(f"- Content selection: {note}")
     if plan.is_follow_up_refinement and plan.prior_artifact_excerpt:
@@ -458,11 +482,20 @@ def build_writing_plan_directive(plan: WritingPlan) -> str:
         lines.append(f"- Missing info (do NOT invent): {', '.join(plan.missing_information)}.")
 
     lines.extend([
+        "- ANTI-FABRICATION RULES (CRITICAL):",
+        "  - NEVER infer a person's full name from an email address (e.g., if only `first.last@company.com` appears in the source, write `Dear Hiring Team,`, NOT `Dear First Last,`).",
+        "  - NEVER invent a specific open job posting/vacancy if no job description was provided; frame interest around relevant opportunities honestly.",
+        "  - Verify internship dates, job titles, degrees, and metrics verbatim against `<retrieved_context>`. Omit unsupported details instead of guessing.",
         "- STRICT EXTERNAL EMAIL FORMATTING:",
         "  - Start with plain `To: <email>` (only if verified) and `Subject: <clean subject>` on separate lines — NO `**` around `Subject:` or `To:`, NO `Subject: ** ...`, and NO `[email](mailto:email)` links.",
-        "  - Follow with a blank line, natural salutation (e.g. `Dear Hiring Team,` or `Hi <Name>,`), concise well-spaced paragraphs, and a clean sign-off using only verified sender contact details.",
+        "  - Follow with a blank line, natural salutation (e.g. `Dear Hiring Team,`), concise well-spaced paragraphs, and a multi-line signature with EACH field on its own line:\n"
+        "    Best regards,\n"
+        "    <Full Name>\n"
+        "    <Location if verified>\n"
+        "    Phone: <Phone if verified>\n"
+        "    Email: <Email if verified>",
         "  - Do NOT wrap the email in code fences (```).",
-        "  - Do NOT include AI clichés like 'I hope this email finds you well' or 'I am thrilled to express'.",
+        "  - AVOID repetitive AI clichés: never use 'I hope this email finds you well', 'I am thrilled to express', 'I am writing to express my interest', 'These experiences have equipped me', or 'I would welcome the opportunity'. Write directly and naturally.",
     ])
     if plan.should_omit_inline_citations:
         lines.append(
@@ -471,11 +504,72 @@ def build_writing_plan_directive(plan: WritingPlan) -> str:
     return "\n".join(lines)
 
 
+def _find_inferred_recipient_name(text: str, source_text: str) -> Optional[str]:
+    """Detect `Dear First Last,` inferred purely from an email local-part when absent from sources."""
+    if not text or not source_text:
+        return None
+    sal_m = re.search(r"(?:^|\n)\s*(?:Dear|Hi|Hello)\s+([A-Z][a-z]+)\s+([A-Z][a-z]+)\s*,", text)
+    if not sal_m:
+        return None
+    first, last = sal_m.group(1), sal_m.group(2)
+    full_name = f"{first} {last}"
+    # Ignore generic team greetings.
+    if full_name.lower() in {"hiring team", "recruiting team", "talent team", "hr team", "engineering team", "hiring manager"}:
+        return None
+    if re.search(re.escape(full_name), source_text, flags=re.IGNORECASE):
+        return None
+    # Check if an email in the text/source contains both name parts (e.g. first.last11@company.com).
+    all_emails = _EMAIL_ADDRESS_RE.findall(f"{text}\n{source_text}")
+    for em in all_emails:
+        local = em.split("@", 1)[0].lower()
+        if first.lower() in local and last.lower() in local:
+            return full_name
+    return None
+
+
+def _split_collapsed_signature(text: str) -> str:
+    """Break collapsed single-line signatures (e.g. `Sincerely, Name +91-... a@b.com`) onto separate lines."""
+    if not text:
+        return text
+    out_lines: List[str] = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        sig_m = re.match(
+            r"^(Best\s+regards|Warm\s+regards|Kind\s+regards|Regards|Sincerely|Thanks|Thank\s+you),\s+(.+)$",
+            s,
+            flags=re.IGNORECASE,
+        )
+        if sig_m and (_EMAIL_ADDRESS_RE.search(sig_m.group(2)) or re.search(r"\+?\d[\d\-\s]{7,}\d", sig_m.group(2))):
+            closing = sig_m.group(1)
+            rest = sig_m.group(2).strip()
+            email_m = _EMAIL_ADDRESS_RE.search(rest)
+            email_val = email_m.group(0) if email_m else ""
+            if email_m:
+                rest = (rest[: email_m.start()] + rest[email_m.end() :]).strip()
+            rest = re.sub(r"\b(?:Email|Phone|Tel|Mobile)\s*:\s*", "", rest, flags=re.IGNORECASE).strip()
+            phone_m = re.search(r"\+?\d[\d\-]{8,}\d", rest)
+            phone_val = phone_m.group(0) if phone_m else ""
+            if phone_m:
+                rest = (rest[: phone_m.start()] + rest[phone_m.end() :]).strip()
+            name_val = re.sub(r"\s{2,}", " ", rest).strip(" ,|-")
+            out_lines.append(f"{closing},")
+            if name_val:
+                out_lines.append(name_val)
+            if phone_val:
+                out_lines.append(f"Phone: {phone_val}")
+            if email_val:
+                out_lines.append(f"Email: {email_val}")
+        else:
+            out_lines.append(ln)
+    return "\n".join(out_lines)
+
+
 def clean_external_writing_artifact(
     text: str,
     *,
     strip_citations: bool = True,
     recipient_email: Optional[str] = None,
+    source_text: str = "",
 ) -> str:
     """Clean send-ready email/letter formatting without altering internal provenance metadata."""
     raw = (text or "").strip()
@@ -519,7 +613,21 @@ def clean_external_writing_artifact(
         out = re.sub(r"[ \t]+([.,;:!?])", r"\1", out)
         out = re.sub(r"[ \t]{2,}", " ", out)
 
-    # 5. Ensure verified recipient header is clean if model emitted email without `To:`.
+    # 5. Replace inferred recipient full name (guessed from email local-part) with `Dear Hiring Team,`.
+    if source_text:
+        inferred = _find_inferred_recipient_name(out, source_text)
+        if inferred:
+            out = re.sub(
+                rf"((?:^|\n)\s*)(?:Dear|Hi|Hello)\s+{re.escape(inferred)}\s*,",
+                r"\1Dear Hiring Team,",
+                out,
+                count=1,
+            )
+
+    # 6. Split collapsed single-line signatures onto individual lines.
+    out = _split_collapsed_signature(out)
+
+    # 7. Ensure verified recipient header is clean if model emitted email without `To:`.
     if recipient_email and not re.search(r"^To:\s*", out, flags=re.MULTILINE | re.IGNORECASE):
         if re.search(r"^Subject:\s*", out, flags=re.MULTILINE | re.IGNORECASE):
             out = re.sub(
@@ -531,6 +639,134 @@ def clean_external_writing_artifact(
             )
 
     return re.sub(r"\n{3,}", "\n\n", out).strip()
+
+
+def verify_external_writing_grounding(
+    text: str,
+    chunks: Sequence[RetrievedChunk],
+    plan: Optional[WritingPlan] = None,
+) -> ExternalGroundingVerification:
+    """Verify a citation-free external email genuinely against retrieved document chunks.
+
+    Never marks output grounded merely because an LLM wrote it: checks verified emails,
+    phones, numeric metrics, project/role anchors, inferred recipient names, and
+    unsupported years-of-experience claims, returning real internal `CitationItem` objects.
+    """
+    from app.schemas.guardrails import CitationItem
+
+    raw = (text or "").strip()
+    if not raw or not chunks:
+        return ExternalGroundingVerification(
+            status="insufficient",
+            grounding_score=0.0,
+            warnings=["No retrieved source documents were available to verify the generated email."],
+        )
+
+    source_text = "\n".join(c.text or "" for c in chunks)
+    source_low = source_text.lower()
+    email_part = re.split(r"\n-{3,}\s*\n", raw, maxsplit=1)[0].strip()
+    email_low = email_part.lower()
+
+    warnings: List[str] = []
+    unverified: List[str] = []
+    matched_facts = 0
+
+    # 1. Verify email addresses appearing in the draft exist in source chunks.
+    draft_emails = list(dict.fromkeys(e.lower() for e in _EMAIL_ADDRESS_RE.findall(email_part)))
+    for em in draft_emails:
+        if em in source_low:
+            matched_facts += 1
+        else:
+            unverified.append(f"email:{em}")
+            warnings.append(f"Email address '{em}' was not found in retrieved documents.")
+
+    # 2. Verify numeric/percentage metrics against source chunks.
+    for num_m in re.finditer(r"\b(\d+(?:\.\d+)?%|\d{1,3}(?:,\d{3})+|\d+\.\d+/10)\b", email_part):
+        token = num_m.group(1)
+        if token.lower() in source_low or token.replace(",", "").lower() in source_low.replace(",", ""):
+            matched_facts += 1
+        else:
+            unverified.append(f"metric:{token}")
+            warnings.append(f"Metric '{token}' was not found verbatim in retrieved documents.")
+
+    # 3. Verify substantive content terms & project/org anchors against chunks.
+    anchor_tokens = {
+        t for t in re.findall(r"\b[A-Za-z][A-Za-z0-9+#.\-]{3,}\b", email_part)
+        if t.lower() not in {
+            "dear", "hiring", "team", "subject", "application", "position", "role",
+            "best", "regards", "sincerely", "thank", "thanks", "considering",
+            "please", "find", "attached", "resume", "email", "phone", "writing",
+            "experience", "experiences", "projects", "project", "skills", "strong",
+            "discuss", "contribute", "relevant", "entry", "level", "from", "with",
+            "that", "this", "have", "been", "building", "built", "also", "about",
+        }
+    }
+    matched_anchors = [t for t in anchor_tokens if t.lower() in source_low]
+    matched_facts += min(len(matched_anchors), 8)
+
+    # 4. Detect inferred recipient full name (guessed from email local-part).
+    inferred_name = _find_inferred_recipient_name(email_part, source_text)
+    if inferred_name:
+        unverified.append(f"inferred_name:{inferred_name}")
+        warnings.append(
+            f"Recipient name '{inferred_name}' does not appear verbatim in source documents."
+        )
+
+    # 5. Detect unsupported years-of-experience claims inside email body.
+    for ym in _EXPERIENCE_YEARS_CLAIM_RE.finditer(email_part):
+        raw_num = ym.group(2).lower().rstrip("+")
+        years_val = int(raw_num) if raw_num.isdigit() else _WORD_NUM_MAP.get(raw_num, 0)
+        year_pat = rf"\b(?:{years_val}|{re.escape(raw_num)})\+?\s+years?\b"
+        if years_val >= 1 and not re.search(year_pat, source_low, re.I):
+            unverified.append(f"unsupported_years:{ym.group(1)}")
+            warnings.append(f"Unsupported experience claim detected: '{ym.group(1)}'.")
+
+    # 6. Build real internal CitationItems for chunks that actually contributed facts.
+    verified_citations: List[CitationItem] = []
+    cit_idx = 1
+    for ch in chunks:
+        ch_low = (ch.text or "").lower()
+        email_hit = any(em in ch_low for em in draft_emails)
+        anchor_hits = sum(1 for t in matched_anchors if t.lower() in ch_low)
+        if email_hit or anchor_hits >= 2:
+            snippet = re.sub(r"\s+", " ", (ch.text or "").strip())[:240]
+            verified_citations.append(
+                CitationItem(
+                    citation_index=cit_idx,
+                    chunk_id=ch.chunk_id,
+                    document_id=ch.document_id,
+                    filename=ch.filename,
+                    page_number=ch.page_number or 1,
+                    quote_snippet=snippet,
+                    score=float(ch.score or 0.85),
+                )
+            )
+            cit_idx += 1
+
+    # 7. Honest 3-tier status decision.
+    has_severe_unverified = any(
+        u.startswith(("unsupported_years:", "metric:")) for u in unverified
+    )
+    if matched_facts < 3 or not verified_citations:
+        status: Literal["grounded", "partial", "insufficient"] = "insufficient"
+        score = round(min(0.45, matched_facts * 0.12), 3)
+    elif unverified or has_severe_unverified:
+        status = "partial"
+        penalty = min(0.45, len(unverified) * 0.15)
+        score = round(max(0.50, 0.92 - penalty), 3)
+    else:
+        status = "grounded"
+        score = round(min(1.0, 0.78 + min(0.22, matched_facts * 0.025)), 3)
+
+    return ExternalGroundingVerification(
+        status=status,
+        grounding_score=score,
+        verified_citations=verified_citations,
+        warnings=warnings,
+        matched_fact_count=matched_facts,
+        unverified_claims=unverified,
+        inferred_recipient_name=inferred_name,
+    )
 
 
 def evaluate_writing_quality(
@@ -614,6 +850,7 @@ __all__ = [
     "ArtifactType",
     "RecipientCategory",
     "TechnicalDepth",
+    "ExternalGroundingVerification",
     "WritingPlan",
     "WritingQualityReport",
     "build_writing_plan",
@@ -621,4 +858,5 @@ __all__ = [
     "clean_external_writing_artifact",
     "evaluate_writing_quality",
     "is_external_writing_request",
+    "verify_external_writing_grounding",
 ]

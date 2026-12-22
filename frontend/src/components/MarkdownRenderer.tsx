@@ -747,7 +747,24 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
                 ),
               }}
             >
-              {preprocessMarkdown(emailDraft.body)}
+              {preprocessMarkdown(
+                emailDraft.body
+                  .split("\n")
+                  .map((ln, idx, arr) => {
+                    const next = arr[idx + 1];
+                    const isBlank = !ln.trim();
+                    const nextBlank = !next || !next.trim();
+                    const isList = /^\s*(?:[-*+]|\d+\.)\s+/.test(ln);
+                    const nextList = next ? /^\s*(?:[-*+]|\d+\.)\s+/.test(next) : false;
+                    // Preserve explicit single newlines (especially multi-line email signatures)
+                    // using Markdown hard line breaks (`  \n`).
+                    if (!isBlank && !nextBlank && !isList && !nextList && !ln.trimEnd().endsWith("  ")) {
+                      return `${ln}  `;
+                    }
+                    return ln;
+                  })
+                  .join("\n")
+              )}
             </ReactMarkdown>
           </div>
         </article>

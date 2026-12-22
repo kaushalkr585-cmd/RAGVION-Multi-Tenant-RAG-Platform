@@ -522,9 +522,11 @@ def normalize_response(
         )
 
         allow_inline_cites = bool(_EXPLICIT_CITATION_REQUEST_RE.search(query or spec.raw_query or ""))
+        source_text = "\n".join(getattr(s, "text", "") or "" for s in source_list)
         cleaned_ext = clean_external_writing_artifact(
             trimmed,
             strip_citations=not allow_inline_cites,
+            source_text=source_text,
         )
         if cleaned_ext and cleaned_ext != trimmed:
             trimmed = cleaned_ext

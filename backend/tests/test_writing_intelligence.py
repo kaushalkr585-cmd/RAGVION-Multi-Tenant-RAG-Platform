@@ -10,7 +10,9 @@ from app.intelligence.writing_intelligence import (
     build_writing_plan_directive,
     clean_external_writing_artifact,
     evaluate_writing_quality,
+    verify_external_writing_grounding,
 )
+from app.intelligence.provenance import resolve_response_classification, resolve_source_types
 from app.schemas.chat import CitationItem, RetrievedChunk
 
 RESUME_CHUNKS = [
@@ -275,3 +277,78 @@ def test_recipient_variants_founder_professor_referral():
     )
     assert ref_plan.recipient_category == "referral_contact"
     assert (ref_plan.target_min_words, ref_plan.target_max_words) == (80, 130)
+
+
+def test_grounded_email_status_inferred_name_signature_and_cliches():
+    source_text = "\n".join(c.text for c in RESUME_CHUNKS)
+    raw_llm_email = (
+        "To: swati.sharma11@ibm.com\n"
+        "Subject: Application for Entry-Level AI Engineer Position\n\n"
+        "Dear Swati Sharma,\n\n"
+        "I am writing to express my interest in the entry-level AI Engineer role at IBM. "
+        "I built Ragvion – Multi-Tenant RAG Platform (improving recall from 81.7% to 95.0%) "
+        "and Nexarion – Multi-Agent Code Review Platform (19 findings in 150 seconds). "
+        "I also completed a Data Analyst Intern role at RINL.\n\n"
+        "These experiences have equipped me well. I would welcome the opportunity to discuss further.\n\n"
+        "Sincerely, Kaushal Kumar +91-6203077667 kaushalkr.585@gmail.com"
+    )
+    plan = build_writing_plan(
+        "Write an application email for an entry-level AI Engineer position at IBM using my resume.",
+        RESUME_CHUNKS,
+    )
+    # 1. Anti-fabrication & signature cleaner repairs inferred name AND collapsed signature!
+    cleaned = clean_external_writing_artifact(
+        raw_llm_email,
+        strip_citations=True,
+        recipient_email=plan.extracted_recipient_email,
+        source_text=source_text,
+    )
+    assert "Dear Swati Sharma," not in cleaned
+    assert "Dear Hiring Team," in cleaned
+    assert "Sincerely,\nKaushal Kumar\nPhone: +91-6203077667\nEmail: kaushalkr.585@gmail.com" in cleaned
+
+    # 2. Genuine grounding verifier marks cleaned, fact-backed email as DOCUMENT_GROUNDED!
+    verif = verify_external_writing_grounding(cleaned, RESUME_CHUNKS, plan)
+    assert verif.status == "grounded", f"Expected grounded, got: {verif}"
+    assert len(verif.verified_citations) >= 2
+    source_types = resolve_source_types(
+        conversation_mode="rag",
+        answer=cleaned,
+        verified_document_citations=verif.verified_citations,
+        conversation_context_used=False,
+    )
+    resp_type, ground_status, resp_mode = resolve_response_classification(
+        conversation_mode="rag",
+        unsupported_question=False,
+        source_types=source_types,
+        verified_document_citations=verif.verified_citations,
+        answer=cleaned,
+        evidence_available=True,
+    )
+    assert resp_mode == "DOCUMENT_GROUNDED"
+    assert ground_status == "grounded"
+    assert resp_type == "document_grounded"
+
+    # 3. Raw uncleaned draft with inferred name is honestly downgraded to PARTIAL (never falsely grounded!).
+    uncleaned_verif = verify_external_writing_grounding(raw_llm_email, RESUME_CHUNKS, plan)
+    assert uncleaned_verif.status == "partial"
+    assert uncleaned_verif.inferred_recipient_name == "Swati Sharma"
+
+    # 4. Completely ungrounded email is honestly marked INSUFFICIENT.
+    fake_email = "To: nobody@fake.example\nSubject: Hi\n\nDear Team,\n\nI led quantum Mars rovers.\n\nBest,\nX"
+    fake_verif = verify_external_writing_grounding(fake_email, RESUME_CHUNKS, plan)
+    assert fake_verif.status == "insufficient"
+
+    # 5. Clichés are caught by automated QA.
+    report = evaluate_writing_quality(cleaned, plan, source_text=source_text)
+    assert len(report.cliches_found) >= 3
+
+
+def test_backend_engineer_prioritizes_both_projects():
+    plan = build_writing_plan(
+        "Write a Backend Engineer application email using my resume.", RESUME_CHUNKS
+    )
+    joined = " | ".join(plan.selected_item_labels)
+    assert "Ragvion" in joined and "Nexarion" in joined
+    directive = build_writing_plan_directive(plan)
+    assert "MUST highlight" in directive

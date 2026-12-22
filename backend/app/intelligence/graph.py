@@ -1685,6 +1685,37 @@ class RAGWorkflowOrchestrator:
                 answer, output_val.suppressed_citation_indices, max_chunks=len(chunks)
             )
 
+        from app.intelligence.writing_intelligence import (
+            build_writing_plan,
+            clean_external_writing_artifact,
+            verify_external_writing_grounding,
+        )
+
+        wp = build_writing_plan(query, chunks, state.get("history", []))
+        if wp.artifact_type != "none" and wp.should_omit_inline_citations and chunks:
+            _src_text = "\n".join(c.text or "" for c in chunks)
+            answer = clean_external_writing_artifact(
+                answer,
+                strip_citations=True,
+                recipient_email=wp.extracted_recipient_email,
+                source_text=_src_text,
+            )
+            ext_verif = verify_external_writing_grounding(answer, chunks, wp)
+            if ext_verif.verified_citations:
+                citations = ext_verif.verified_citations
+            if ext_verif.status in ("grounded", "partial"):
+                output_val.is_grounded = True
+                output_val.hallucination_risk = "low" if ext_verif.status == "grounded" else "medium"
+                output_val.grounding_score = ext_verif.grounding_score
+                if ext_verif.warnings:
+                    output_val.warnings = list(dict.fromkeys([*output_val.warnings, *ext_verif.warnings]))
+            else:
+                output_val.is_grounded = False
+                output_val.grounding_score = ext_verif.grounding_score
+            trace.append(
+                f"external_writing_grounding:{ext_verif.status}:score={ext_verif.grounding_score}:facts={ext_verif.matched_fact_count}"
+            )
+
         trace.append(f"output_guard:risk={output_val.hallucination_risk}")
 
         has_gen_marker = has_general_knowledge_marker(answer)

@@ -3270,6 +3270,7 @@ async def chat_stream(
                     components=comp_sub_queries,
                     stale_note=stale_note,
                 )
+                writing_plan = None
                 if intent_spec.strict_json_only:
                     gen_kw: Dict[str, Any] = {
                         "query": generation_prompt_query,
@@ -3457,6 +3458,45 @@ async def chat_stream(
                         complete_answer,
                         output_val.suppressed_citation_indices,
                         max_chunks=len(retrieved_chunks),
+                    )
+                # External emails intentionally omit inline `[Source N]` tags, so verify
+                # claims/emails/metrics/names genuinely against retrieved chunks instead of
+                # falsely labeling grounded emails as `Insufficient Evidence`.
+                ext_writing_status: Optional[str] = None
+                if writing_plan is not None and writing_plan.artifact_type != "none" and writing_plan.should_omit_inline_citations:
+                    from app.intelligence.writing_intelligence import (
+                        clean_external_writing_artifact,
+                        verify_external_writing_grounding,
+                    )
+
+                    _src_text = "\n".join(c.text or "" for c in retrieved_chunks)
+                    complete_answer = clean_external_writing_artifact(
+                        complete_answer,
+                        strip_citations=True,
+                        recipient_email=writing_plan.extracted_recipient_email,
+                        source_text=_src_text,
+                    )
+                    ext_verif = verify_external_writing_grounding(
+                        complete_answer, retrieved_chunks, writing_plan
+                    )
+                    ext_writing_status = ext_verif.status
+                    if ext_verif.verified_citations:
+                        citations = ext_verif.verified_citations
+                    if ext_verif.status == "grounded":
+                        output_val.is_grounded = True
+                        output_val.hallucination_risk = "low"
+                        output_val.grounding_score = ext_verif.grounding_score
+                    elif ext_verif.status == "partial":
+                        output_val.is_grounded = True
+                        output_val.hallucination_risk = "medium"
+                        output_val.grounding_score = ext_verif.grounding_score
+                        output_val.warnings = list(dict.fromkeys([*output_val.warnings, *ext_verif.warnings]))
+                    else:
+                        output_val.is_grounded = False
+                        output_val.grounding_score = ext_verif.grounding_score
+                        output_val.warnings = list(dict.fromkeys([*output_val.warnings, *ext_verif.warnings]))
+                    trace.append(
+                        f"external_writing_grounding:{ext_verif.status}:score={ext_verif.grounding_score}:facts={ext_verif.matched_fact_count}"
                     )
                 validation_span.output_data = {
                     "is_grounded": output_val.is_grounded,
