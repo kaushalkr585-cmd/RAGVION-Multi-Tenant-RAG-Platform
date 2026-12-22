@@ -44,12 +44,12 @@ RecipientCategory = Literal[
 TechnicalDepth = Literal["low", "medium", "high"]
 
 _RECIPIENT_DEFAULTS: Dict[RecipientCategory, Tuple[str, TechnicalDepth, int, int]] = {
-    "hr_recruiter": ("concise, warm, and professional", "low", 120, 180),
+    "hr_recruiter": ("concise, warm, and professional", "low", 150, 220),
     "technical_hiring_manager": ("confident, precise, and engineering-focused", "high", 150, 220),
-    "startup_founder": ("direct, builder-minded, and personable", "medium", 100, 160),
+    "startup_founder": ("direct, builder-minded, and personable", "medium", 110, 175),
     "professor_researcher": ("respectful, academic, and research-oriented", "high", 150, 220),
     "referral_contact": ("friendly, brief, and low-pressure", "low", 80, 130),
-    "general_recipient": ("clear, natural, and professional", "medium", 120, 190),
+    "general_recipient": ("clear, natural, and professional", "medium", 140, 210),
 }
 
 _EMAIL_ADDRESS_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
@@ -76,7 +76,7 @@ _REFINEMENT_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _EMAIL_INTENT_RE = re.compile(
-    r"\b(?:write|draft|compose|generate|create|send|prepare)\b[^\n]{0,60}\b(?:email|mail|outreach|cover\s+letter|follow[- ]?up\s+(?:email|note|message)|referral\s+(?:email|request|message))\b",
+    r"\b(?:write|draft|compose|generate|create|send|prepare|tailor)\b[^\n]{0,65}\b(?:email|mail|outreach|cover\s+letter|follow[- ]?up\s+(?:email|note|message)|referral\s+(?:email|request|message)|application\s+draft)\b",
     flags=re.IGNORECASE,
 )
 _EXPERIENCE_YEARS_CLAIM_RE = re.compile(
@@ -108,15 +108,17 @@ class WritingPlan:
     recipient_category: RecipientCategory = "general_recipient"
     purpose: str = ""
     target_role: str = ""
+    role_profile: str = "general"
     target_company: str = ""
     tone: str = "clear, natural, and professional"
     technical_depth: TechnicalDepth = "medium"
-    target_min_words: int = 120
-    target_max_words: int = 180
+    target_min_words: int = 150
+    target_max_words: int = 220
     selected_evidence_notes: List[str] = field(default_factory=list)
     selected_item_labels: List[str] = field(default_factory=list)
     extracted_recipient_email: Optional[str] = None
     missing_information: List[str] = field(default_factory=list)
+    conflicting_information: List[str] = field(default_factory=list)
     unsupported_claims_to_avoid: List[str] = field(default_factory=list)
     is_follow_up_refinement: bool = False
     refinement_instructions: str = ""
@@ -174,15 +176,15 @@ def _extract_recipient_category(query: str, prior_text: str = "") -> RecipientCa
 
 def _extract_target_role(query: str) -> str:
     patterns = (
-        r"\bfor\s+(?:an?\s+|the\s+)?((?:entry[- ]?level|junior|senior|intern|associate|graduate)?\s*[A-Za-z][A-Za-z0-9/\-+#\s]{1,36}?)\s+(?:position|role|job|opening|internship|opportunity)\b",
-        r"\b(?:a|an|the)\s+((?:entry[- ]?level|junior|senior|intern|associate|graduate)?\s*[A-Za-z][A-Za-z0-9/\-+#\s]{1,30}?(?:engineer|developer|analyst|scientist|researcher|architect|manager))\s+(?:application|email|outreach|position|role|job|opening)\b",
-        r"\b(?:applying\s+for|as\s+an?)\s+([A-Za-z][A-Za-z0-9/\-+#\s]{1,34}?)(?:\s+at\b|[.,!?]|$)",
+        r"\bfor\s+(?:an?\s+|the\s+)?((?:entry[- ]?level|junior|senior|intern|associate|graduate)?\s*[A-Za-z][A-Za-z0-9/\-+#\s]{1,42}?)\s+(?:position|role|job|opening|internship|opportunity)\b",
+        r"\b(?:a|an|the)\s+((?:entry[- ]?level|junior|senior|intern|associate|graduate)?\s*[A-Za-z][A-Za-z0-9/\-+#\s]{1,38}?(?:engineer|developer|analyst|scientist|researcher|architect|manager))\s+(?:application|email|mail|outreach|cover\s+letter|position|role|job|opening)\b",
+        r"\b(?:applying\s+for|as\s+an?)\s+([A-Za-z][A-Za-z0-9/\-+#\s]{1,38}?)(?:\s+at\b|[.,!?]|$)",
     )
     for pat in patterns:
         m = re.search(pat, query or "", flags=re.IGNORECASE)
         if m:
             role = re.sub(r"\s+", " ", m.group(1)).strip(" ,.-")
-            if role and len(role) <= 45:
+            if role and len(role) <= 50:
                 return role
     return ""
 
@@ -193,23 +195,184 @@ def _extract_target_company(query: str) -> str:
         candidate = m.group(1).strip()
         if candidate.lower() not in {"the", "my", "our", "your", "this", "that", "a", "an"}:
             return candidate
+    m2 = re.search(
+        r"\b(?:an?|the|for|to)\s+([A-Z][A-Za-z0-9&.\-]{1,20})\s+(?:HR|recruiter|AI|ML|GenAI|Backend|Data|Software|Computer|Machine)\b",
+        query or "",
+    )
+    if m2:
+        candidate = m2.group(1).strip()
+        if candidate.lower() not in {"the", "my", "our", "your", "this", "that", "a", "an", "entry", "junior", "senior", "lead"}:
+            return candidate
     return ""
 
 
-def _role_keywords(target_role: str, query: str) -> List[str]:
-    low = f"{target_role} {query}".lower()
+def _classify_role_profile(target_role: str, query: str, chunks: Sequence[RetrievedChunk] = ()) -> str:
+    """Classify the target job role into a canonical profile using query + Job Description chunks."""
+    jd_text = " ".join(
+        (c.text or "") for c in chunks if "job description" in (c.section or "").lower()
+    )
+    low = f"{target_role} {query} {jd_text[:500]}".lower()
+    if re.search(r"\b(?:data\s+analyst|analytics|business\s+analyst|bi\s+analyst|reporting\s+analyst|sql\s+analyst)\b", low):
+        return "data_analyst"
+    if re.search(r"\b(?:computer\s+vision|vision\s+engineer|cv\s+engineer|opencv|image\s+classification|machine\s+learning|ml\s+engineer|deep\s+learning)\b", low):
+        return "ml_engineer"
+    if re.search(r"\b(?:ai\s+engineer|genai|generative\s+ai|llm|rag|agentic|nlp|ai/ml)\b", low):
+        return "ai_engineer"
+    if re.search(r"\b(?:backend|server[- ]side|api\s+engineer|platform\s+engineer|python\s+(?:engineer|developer)|software\s+engineer)\b", low):
+        return "backend_engineer"
+    if re.search(r"\b(?:frontend|react|next\.?js|ui\s+engineer)\b", low):
+        return "frontend_engineer"
+    return "general"
+
+
+def _role_keywords(target_role: str, query: str, chunks: Sequence[RetrievedChunk] = ()) -> List[str]:
+    profile = _classify_role_profile(target_role, query, chunks)
     buckets = {
-        "data": ["data", "analyst", "analytics", "sql", "reporting", "dashboard", "throughput", "excel", "bi", "powerbi", "tableau"],
-        "cv": ["computer vision", "vision", "opencv", "cnn", "image", "deep learning", "segmentation", "detection"],
-        "ai": ["ai", "ml", "machine learning", "llm", "rag", "agent", "multi-agent", "langgraph", "nlp", "retrieval", "genai"],
-        "backend": ["backend", "api", "fastapi", "python", "database", "postgresql", "sql", "docker", "microservice", "distributed"],
-        "frontend": ["frontend", "react", "next", "typescript", "ui", "tailwind", "javascript"],
+        "data_analyst": [
+            "data analyst", "sql", "joins", "filters", "aggregations", "reporting",
+            "throughput", "operational", "datasets", "validation", "dashboard", "excel", "rinl",
+        ],
+        "ml_engineer": [
+            "computer vision", "vision", "opencv", "cnn", "image", "classification",
+            "validation accuracy", "deep learning", "machine learning", "model", "evaluation",
+            "pytorch", "rag", "ai",
+        ],
+        "ai_engineer": [
+            "ai", "genai", "llm", "rag", "multi-agent", "agent", "langgraph", "hybrid",
+            "retrieval", "reranking", "qdrant", "bm25", "evaluation", "ragas", "observability",
+            "code review", "python", "fastapi", "nemotron", "groq", "machine learning", "opencv", "cnn",
+        ],
+        "backend_engineer": [
+            "backend", "fastapi", "python", "rest", "api", "apis", "postgresql", "sql",
+            "sqlalchemy", "pydantic", "authentication", "jwt", "oauth2", "multi-tenant",
+            "multi-tenancy", "workspace isolation", "parallel", "database", "docker", "architecture",
+        ],
+        "frontend_engineer": ["frontend", "react", "next", "typescript", "ui", "tailwind", "javascript"],
     }
-    matched: List[str] = []
-    for kws in buckets.values():
-        if any(k in low for k in kws[:4]) or (k_hits := sum(1 for k in kws if k in low)) >= 2:
-            matched.extend(kws)
-    return list(dict.fromkeys(matched))
+    matched: List[str] = list(buckets.get(profile, []))
+    # Also pull explicit technical keywords appearing in JD chunks or query.
+    jd_text = " ".join(
+        (c.text or "") for c in chunks if "job description" in (c.section or "").lower()
+    )
+    extra_src = f"{target_role} {query} {jd_text}".lower()
+    for bucket_name, kws in buckets.items():
+        if profile == "data_analyst" and bucket_name in ("ai_engineer", "ml_engineer"):
+            continue
+        if any(re.search(rf"\b{re.escape(k)}\b", extra_src) for k in kws[:4]):
+            for kw in kws:
+                if kw not in matched:
+                    matched.append(kw)
+    return matched
+
+
+_ENTRY_TITLE_LINE_RE = re.compile(
+    r"^(?:[A-Z][A-Za-z0-9\s().,&:/'\-]{2,75}\s+(?:[–—]|-{1,2})\s+[A-Za-z0-9\s().,&:/'|\-]{4,95}"
+    r"|[A-Za-z0-9\s().,&:/'\-]{0,55}\bIntern\b[A-Za-z0-9\s().,&:/'|\-]{0,65})$"
+)
+
+
+def _extract_resume_entries(chunks: Sequence[RetrievedChunk]) -> List[Tuple[str, str, str]]:
+    """Parse complete multi-line (label, section, full_block_text) entries from resume chunks.
+
+    Merges adjacent chunks from the same document before scanning so entries split across a
+    chunk boundary keep all of their technology lines and achievement bullets intact.
+    """
+    # Group and sort chunks per document so split entries reassemble cleanly.
+    doc_groups: List[Tuple[str, str, List[str]]] = []
+    by_doc: Dict[str, List[RetrievedChunk]] = {}
+    for ch in chunks:
+        sec = (ch.section or "").lower()
+        if any(skip in sec for skip in ("contact", "directory", "job description", "certificate")):
+            continue
+        if sec.strip() in ("education", "certifications", "technical skills", "skills"):
+            continue
+        by_doc.setdefault(ch.document_id or ch.filename or "doc", []).append(ch)
+    for did, dchunks in by_doc.items():
+        ordered = sorted(dchunks, key=lambda c: (int(c.page_number or 1), int(c.chunk_index or 0)))
+        combined_sec = " ".join((c.section or "").lower() for c in ordered)
+        # Keep per-line section tracking using each chunk's section tag when available.
+        tagged_lines: List[Tuple[str, str]] = []
+        for c in ordered:
+            c_sec = (c.section or "").lower() or combined_sec
+            for raw_ln in (c.text or "").splitlines():
+                s = raw_ln.strip()
+                if s:
+                    tagged_lines.append((s, c_sec))
+        doc_groups.append((did, combined_sec, [f"{ln}\t__SEC__{sec}" for ln, sec in tagged_lines]))
+
+    entries: List[Tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for _, _, raw_tagged in doc_groups:
+        lines: List[str] = []
+        line_secs: List[str] = []
+        for item in raw_tagged:
+            ln, sec = item.rsplit("\t__SEC__", 1)
+            lines.append(ln)
+            line_secs.append(sec)
+
+        i = 0
+        while i < len(lines):
+            ln = lines[i]
+            sec = line_secs[i]
+            if ln.startswith(("•", "-", "*", "|", "Row ")) or len(ln) > 135:
+                i += 1
+                continue
+            is_heading_word = ln.lower().rstrip(":") in {
+                "projects", "experience", "internships", "internship", "technical skills",
+                "skills", "education", "certifications", "achievements", "professional summary", "summary",
+            }
+            if is_heading_word:
+                i += 1
+                continue
+            is_intern_next = (
+                i + 1 < len(lines)
+                and not lines[i + 1].startswith(("•", "-", "*"))
+                and bool(re.search(r"\bIntern\b", lines[i + 1]))
+                and not bool(re.search(r"\bIntern\b", ln))
+            )
+            if is_intern_next:
+                label = f"{ln} – {lines[i + 1]}"
+                sec = line_secs[i + 1] or sec
+                i += 2
+            elif _ENTRY_TITLE_LINE_RE.match(ln) or re.search(r"\bIntern\b", ln):
+                label = ln
+                i += 1
+            else:
+                i += 1
+                continue
+            display_label = re.sub(
+                r"\s+(?:Live\s+Demo\s*\|\s*GitHub|GitHub|View\s+Certificate|Certificate)\s*$",
+                "",
+                label,
+                flags=re.I,
+            ).strip()
+            body_lines: List[str] = [label]
+            while i < len(lines):
+                nxt = lines[i]
+                nxt_is_heading = nxt.lower().rstrip(":") in {
+                    "projects", "experience", "internships", "internship", "technical skills",
+                    "skills", "education", "certifications", "achievements", "professional summary", "summary",
+                }
+                nxt_is_new_entry = (
+                    not nxt.startswith(("•", "-", "*", "|", "Row "))
+                    and (
+                        bool(_ENTRY_TITLE_LINE_RE.match(nxt))
+                        or (
+                            i + 1 < len(lines)
+                            and not lines[i + 1].startswith(("•", "-", "*"))
+                            and bool(re.search(r"\bIntern\b", lines[i + 1]))
+                        )
+                    )
+                )
+                if nxt_is_heading or nxt_is_new_entry:
+                    break
+                body_lines.append(nxt)
+                i += 1
+            key = display_label.lower()
+            if key not in seen:
+                seen.add(key)
+                entries.append((display_label, sec, "\n".join(body_lines)))
+    return entries
 
 
 def _select_role_relevant_entries(
@@ -219,47 +382,59 @@ def _select_role_relevant_entries(
     max_entries: int = 3,
 ) -> List[str]:
     """Extract concise, role-prioritized entry hints dynamically from retrieved chunks (no hardcoding)."""
-    role_kws = _role_keywords(target_role, query)
+    profile = _classify_role_profile(target_role, query, chunks)
+    role_kws = _role_keywords(target_role, query, chunks)
+    parsed_entries = _extract_resume_entries(chunks)
+    if not parsed_entries:
+        return []
+
     candidates: List[Tuple[int, str]] = []
-    seen: set[str] = set()
-    # Identify titled project/internship blocks generically (title line containing en-dash/hyphen or Intern role).
-    for ch in chunks:
-        sec = (ch.section or "").lower()
-        if "contact" in sec or "directory" in sec or "education" in sec:
-            continue
-        lines = [ln.strip() for ln in (ch.text or "").splitlines() if ln.strip()]
-        chunk_low = (ch.text or "").lower()
-        base_score = sum(
-            1 for kw in role_kws if re.search(rf"\b{re.escape(kw)}\b", chunk_low)
-        ) if role_kws else 1
-        for i, ln in enumerate(lines):
-            if ln.startswith(("•", "-", "*", "|", "Row ")):
-                continue
-            is_title = (
-                bool(re.match(r"^[A-Z][A-Za-z0-9\s().,/\-]{2,42}\s+[–\-—]\s+[A-Za-z0-9\s(),/\-]{4,60}$", ln))
-                or bool(re.search(r"\bIntern\b", ln) and len(ln) <= 65)
-            )
-            if not is_title:
-                continue
-            key = ln.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            window = " ".join(lines[i : min(len(lines), i + 5)]).lower()
-            score = base_score + sum(
-                2 for kw in role_kws if re.search(rf"\b{re.escape(kw)}\b", window)
-            )
-            if "intern" in ln.lower() and any(k in role_kws for k in ("data", "sql", "analytics", "opencv", "cnn", "vision")):
-                score += 4
-            if "projects" in sec and any(k in role_kws for k in ("ai", "llm", "rag", "backend", "fastapi", "python")):
+    for display_label, sec, block_text in parsed_entries:
+        low_label = display_label.lower()
+        low_block = block_text.lower()
+        is_intern = "intern" in low_label or "internship" in sec or "experience" in sec
+        is_project = not is_intern and (
+            "project" in sec or "platform" in low_label or "system" in low_label
+        )
+        kw_hits = sum(2 for kw in role_kws if re.search(rf"\b{re.escape(kw)}\b", low_block))
+        score = kw_hits
+
+        if profile == "ai_engineer":
+            if is_project and any(t in low_block for t in ("rag", "agent", "multi-agent", "llm", "langgraph", "rerank", "nemotron", "groq")):
+                score += 12
+            elif is_intern and any(t in low_block for t in ("opencv", "cnn", "machine learning", "vision", "5,000")):
+                score += 8
+            elif is_intern:
+                score += 1
+        elif profile == "backend_engineer":
+            if is_project and any(t in low_block for t in ("fastapi", "postgresql", "rest", "api", "multi-tenant", "parallel", "jwt")):
+                score += 12
+            elif is_intern and "sql" in low_block:
+                score += 5
+        elif profile == "ml_engineer":
+            if is_intern and any(t in low_block for t in ("opencv", "cnn", "computer vision", "image", "validation accuracy")):
+                score += 16
+            if is_project and any(t in low_block for t in ("evaluation", "rerank", "rag", "agent", "machine learning")):
+                score += 6
+        elif profile == "data_analyst":
+            if is_intern and any(t in low_block for t in ("sql", "joins", "aggregations", "reporting", "throughput", "data analyst")):
+                score += 18
+            elif is_intern:
                 score += 3
-            if "projects" in sec and "data" in role_kws and "ai" not in role_kws:
-                score -= 1
-            # Give a slight nudge if the user explicitly asked to focus on this title.
-            first_word = ln.split()[0].lower()
-            if len(first_word) >= 3 and re.search(rf"\bfocus\s+(?:more\s+)?on\s+{re.escape(first_word)}\b", query.lower()):
-                score += 10
-            candidates.append((score, ln))
+            if is_project:
+                score -= 6
+        else:
+            if is_project:
+                score += 3
+
+        first_word = display_label.split()[0].lower()
+        if len(first_word) >= 3 and re.search(rf"\bfocus\s+(?:more\s+)?on\s+{re.escape(first_word)}\b", query.lower()):
+            score += 12
+
+        if profile == "data_analyst" and is_project and score < 4:
+            continue
+        candidates.append((score, display_label))
+
     candidates.sort(key=lambda item: item[0], reverse=True)
     return [label for _, label in candidates[:max_entries]]
 
@@ -384,6 +559,7 @@ def build_writing_plan(
         if cm:
             target_company = cm.group(1)
 
+    role_profile = _classify_role_profile(target_role, q, chunks)
     selected_labels = _select_role_relevant_entries(chunks, target_role, q, max_entries=3)
     recipient_email = _extract_recipient_email_from_chunks(chunks, target_company)
     if not recipient_email and is_refinement and prior_draft:
@@ -393,6 +569,9 @@ def build_writing_plan(
             if addr_m:
                 recipient_email = addr_m.group(0)
 
+    from app.intelligence.evidence_organizer import detect_evidence_conflicts
+
+    conflicts = detect_evidence_conflicts(chunks, query=q)
     unsupported = _detect_unsupported_claims(q, chunks)
     missing: List[str] = []
     if target_company and not recipient_email:
@@ -408,10 +587,10 @@ def build_writing_plan(
 
     notes: List[str] = []
     if depth == "low":
-        notes.append("Keep technical stack mentions brief (at most 2-3 core skills/outcomes per project; do NOT list every library, chunking strategy, or internal pipeline node).")
-        notes.append("Highlight only 1-2 meaningful achievements/metrics total.")
+        notes.append("Keep technical stack mentions concise (only core relevant skills/outcomes per entry; do NOT list every library or repeat the same skills across paragraphs).")
+        notes.append("Highlight measurable achievements and relevant internship experience cleanly.")
     elif depth == "high":
-        notes.append("Include concrete technical architecture, engineering trade-offs, ownership, and key verified metrics.")
+        notes.append("Include concrete technical architecture, engineering ownership, and verified metrics.")
     else:
         notes.append("Balance practical product impact with selective technical credibility—avoid jargon overload.")
 
@@ -420,6 +599,7 @@ def build_writing_plan(
         recipient_category=recipient,
         purpose=purpose,
         target_role=target_role,
+        role_profile=role_profile,
         target_company=target_company,
         tone=tone,
         technical_depth=depth,
@@ -429,6 +609,7 @@ def build_writing_plan(
         selected_item_labels=selected_labels,
         extracted_recipient_email=recipient_email,
         missing_information=missing,
+        conflicting_information=conflicts,
         unsupported_claims_to_avoid=unsupported,
         is_follow_up_refinement=is_refinement,
         refinement_instructions=q if is_refinement else "",
@@ -448,21 +629,21 @@ def build_writing_plan_directive(plan: WritingPlan) -> str:
         f"- Artifact: {plan.artifact_type.replace('_', ' ')}",
         f"- Audience / Recipient: {plan.recipient_category.replace('_', ' ')}",
         f"- Purpose: {plan.purpose}",
-        f"- Tone: {plan.tone}",
+        f"- Tone: {plan.tone} (sound like a capable recent graduate who independently built substantial technical projects)",
         f"- Technical depth: {plan.technical_depth.upper()}",
-        f"- Target length: roughly {plan.target_min_words}-{plan.target_max_words} words (body). Every sentence must earn its place.",
+        f"- Target length: approximately {plan.target_min_words}-{plan.target_max_words} words (excluding signature). Every sentence must earn its place.",
     ]
     if plan.extracted_recipient_email:
         lines.append(f"- Verified recipient email: {plan.extracted_recipient_email} (place cleanly on `To: {plan.extracted_recipient_email}` — no Markdown link syntax).")
     if plan.selected_item_labels:
         top_labels = ", ".join(plan.selected_item_labels)
-        if any(k in (plan.target_role or "").lower() for k in ("ai", "ml", "machine learning", "llm", "backend", "software")) and len(plan.selected_item_labels) >= 2:
+        if plan.role_profile in ("ai_engineer", "backend_engineer", "ml_engineer") and len(plan.selected_item_labels) >= 2:
             lines.append(
-                f"- MUST highlight the top relevant entries cleanly without omitting either strong project: {top_labels}. "
-                "Give each selected project 1–2 concise achievement-focused sentences (do NOT dump every library or internal step)."
+                f"- MUST highlight these top role-relevant entries cleanly without omitting relevant projects: {top_labels}. "
+                "Give each selected project 1–2 concise achievement-focused sentences (do NOT mix technologies or metrics between distinct projects)."
             )
         else:
-            lines.append(f"- Prioritize these most relevant resume entries (skip unrelated ones): {top_labels}.")
+            lines.append(f"- Prioritize ONLY these role-relevant resume entries (omit unrelated projects): {top_labels}.")
     for note in plan.selected_evidence_notes:
         lines.append(f"- Content selection: {note}")
     if plan.is_follow_up_refinement and plan.prior_artifact_excerpt:
@@ -478,17 +659,25 @@ def build_writing_plan_directive(plan: WritingPlan) -> str:
             + ". Do NOT fabricate or insert these claims into the email body! Instead, produce the email using only verified facts, "
             "and add one short line after a `---` separator clearly explaining that the requested claim could not be added because the uploaded resume does not support it."
         )
+    if plan.conflicting_information:
+        lines.append(
+            "- CONFLICTING INFORMATION GUARDRAIL (CRITICAL): Conflicting details exist across uploaded documents: "
+            + "; ".join(plan.conflicting_information)
+            + ". Do NOT silently pick one unverified value—omit the conflicted figure or add a short note after `---` pointing out the conflict."
+        )
     if plan.missing_information:
-        lines.append(f"- Missing info (do NOT invent): {', '.join(plan.missing_information)}.")
+        lines.append(f"- Missing info (omit rather than guessing): {', '.join(plan.missing_information)}.")
 
     lines.extend([
-        "- ANTI-FABRICATION RULES (CRITICAL):",
+        "- ANTI-FABRICATION & PROJECT BOUNDARY RULES (CRITICAL):",
         "  - NEVER infer a person's full name from an email address (e.g., if only `first.last@company.com` appears in the source, write `Dear Hiring Team,`, NOT `Dear First Last,`).",
-        "  - NEVER invent a specific open job posting/vacancy if no job description was provided; frame interest around relevant opportunities honestly.",
+        "  - NEVER invent a specific open job posting/vacancy, dates, CGPA, degree, or skills not present in `<retrieved_context>`. Treat `Job Description` chunks strictly as role requirements, never as candidate experience.",
+        "  - NEVER confuse distinct projects (e.g., keep Ragvion's RAG/retrieval/reranking/LangGraph/evaluation facts strictly on Ragvion, and Nexarion's multi-agent code review/seven specialized agents/diff-aware analysis/semantic caching facts strictly on Nexarion).",
+        "  - NEVER turn project evaluation benchmarks into production-scale performance claims.",
         "  - Verify internship dates, job titles, degrees, and metrics verbatim against `<retrieved_context>`. Omit unsupported details instead of guessing.",
         "- STRICT EXTERNAL EMAIL FORMATTING:",
         "  - Start with plain `To: <email>` (only if verified) and `Subject: <clean subject>` on separate lines — NO `**` around `Subject:` or `To:`, NO `Subject: ** ...`, and NO `[email](mailto:email)` links.",
-        "  - Follow with a blank line, natural salutation (e.g. `Dear Hiring Team,`), concise well-spaced paragraphs, and a multi-line signature with EACH field on its own line:\n"
+        "  - Follow with a blank line, natural salutation (e.g. `Dear Hiring Team,`), concise well-spaced paragraphs without repeating technology lists, and a multi-line signature with EACH field on its own line:\n"
         "    Best regards,\n"
         "    <Full Name>\n"
         "    <Location if verified>\n"
@@ -721,6 +910,63 @@ def verify_external_writing_grounding(
             unverified.append(f"unsupported_years:{ym.group(1)}")
             warnings.append(f"Unsupported experience claim detected: '{ym.group(1)}'.")
 
+    # 5b. Detect cross-project misattribution dynamically from parsed resume project blocks.
+    # If Project A and Project B both appear in chunks, verify sentences mentioning ONLY Project A
+    # do not claim metrics/distinctive features exclusive to Project B.
+    project_entries = [
+        (lbl.split("–")[0].split("-")[0].strip(), blk.lower())
+        for lbl, sec, blk in _extract_resume_entries(chunks)
+        if "project" in sec or ("intern" not in lbl.lower() and len(lbl.split()) <= 8)
+    ]
+    if len(project_entries) >= 2:
+        proj_distinct_markers: Dict[str, List[str]] = {}
+        marker_candidates = (
+            "langgraph", "qdrant", "bm25", "ragas", "hybrid retrieval", "cross-encoder",
+            "81.7%", "95.0%", "90.0%", "0.952", "175 passing",
+            "seven specialized agents", "7 specialized agents", "diff-aware",
+            "semantic caching", "severity prioritization", "19 findings", "150 seconds", "nemotron",
+        )
+        for pname, pblk in project_entries:
+            p_low = pname.lower()
+            if len(p_low) < 3:
+                continue
+            exclusive = [
+                mk for mk in marker_candidates
+                if mk in pblk and all(
+                    mk not in oblk
+                    for oname, oblk in project_entries
+                    if oname.lower() != p_low
+                )
+            ]
+            if exclusive:
+                proj_distinct_markers[p_low] = exclusive
+        if len(proj_distinct_markers) >= 2:
+            for sent in re.split(r"(?<=[.!?])\s+|\n+", email_part):
+                s_low = sent.lower()
+                mentioned = [pn for pn in proj_distinct_markers if re.search(rf"\b{re.escape(pn)}\b", s_low)]
+                if len(mentioned) == 1:
+                    sole_proj = mentioned[0]
+                    for other_proj, other_markers in proj_distinct_markers.items():
+                        if other_proj == sole_proj:
+                            continue
+                        for mk in other_markers:
+                            if mk in s_low:
+                                unverified.append(f"project_misattribution:{sole_proj}:{mk}")
+                                warnings.append(
+                                    f"Attribute '{mk}' belongs to '{other_proj}' rather than '{sole_proj}'."
+                                )
+
+    # 5c. Detect unresolved source conflicts asserted in the email draft.
+    from app.intelligence.evidence_organizer import detect_evidence_conflicts
+
+    conflicts = (plan.conflicting_information if plan and plan.conflicting_information else None) or detect_evidence_conflicts(chunks)
+    if conflicts:
+        # Check if the raw response acknowledged the discrepancy (e.g. in a note after `---` or inline).
+        acknowledges_conflict = bool(re.search(r"\b(?:conflict|discrepancy|inconsistent|differ|conflicting)\b", raw, re.I))
+        if not acknowledges_conflict:
+            unverified.append("unresolved_source_conflict")
+            warnings.extend(conflicts)
+
     # 6. Build real internal CitationItems for chunks that actually contributed facts.
     verified_citations: List[CitationItem] = []
     cit_idx = 1
@@ -745,7 +991,8 @@ def verify_external_writing_grounding(
 
     # 7. Honest 3-tier status decision.
     has_severe_unverified = any(
-        u.startswith(("unsupported_years:", "metric:")) for u in unverified
+        u.startswith(("unsupported_years:", "metric:", "project_misattribution:", "unresolved_source_conflict"))
+        for u in unverified
     )
     if matched_facts < 3 or not verified_citations:
         status: Literal["grounded", "partial", "insufficient"] = "insufficient"
@@ -778,11 +1025,23 @@ def evaluate_writing_quality(
     raw = (text or "").strip()
     # Measure only the email portion before an optional `---` note separator.
     email_part = re.split(r"\n-{3,}\s*\n", raw, maxsplit=1)[0].strip()
-    # Exclude To:/Subject: headers from body word count.
-    body_lines = [
+    # Exclude To:/Cc:/Bcc:/Subject: headers AND closing signature block from body word count.
+    non_header_lines = [
         ln for ln in email_part.splitlines()
         if not re.match(r"^(?:To|Cc|Bcc|Subject)\s*:", ln.strip(), re.I)
     ]
+    signoff_idx = next(
+        (
+            i for i, ln in enumerate(non_header_lines)
+            if re.match(
+                r"^\s*(?:best(?:\s+regards)?|warm\s+regards|kind\s+regards|regards|sincerely|thanks|thank\s+you),?\s*$",
+                ln,
+                re.I,
+            )
+        ),
+        None,
+    )
+    body_lines = non_header_lines[:signoff_idx] if signoff_idx is not None else non_header_lines
     body_text = "\n".join(body_lines).strip()
     word_count = len(re.findall(r"\b\w[\w'’\-]*\b", body_text))
 

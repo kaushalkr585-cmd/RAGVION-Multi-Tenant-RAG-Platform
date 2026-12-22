@@ -23,6 +23,11 @@ const SOURCE_BADGE_META: Record<ResponseMode, SourceBadgeInfo> = {
     badgeClass:
       "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
   },
+  PARTIALLY_GROUNDED: {
+    label: "Partially Grounded",
+    badgeClass:
+      "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  },
   GENERAL_KNOWLEDGE: {
     label: "General AI Knowledge",
     badgeClass:
@@ -50,6 +55,11 @@ const RESPONSE_TYPE_BADGE_META: Record<ResponseType, SourceBadgeInfo> = {
     label: "Document Grounded",
     badgeClass:
       "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  },
+  partially_grounded: {
+    label: "Partially Grounded",
+    badgeClass:
+      "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300",
   },
   hybrid_grounded: {
     label: "Hybrid Grounded",
@@ -79,6 +89,7 @@ const DIRECT_GENERAL_REASONS = new Set([
 const VALID_RESPONSE_TYPES = new Set<ResponseType>([
   "general_conversation",
   "document_grounded",
+  "partially_grounded",
   "hybrid_grounded",
   "general_ai",
   "insufficient_evidence",
@@ -128,6 +139,21 @@ export function resolveResponseType(
       return "hybrid_grounded";
     }
     return provenance?.general_knowledge_used ? "general_ai" : null;
+  }
+
+  if (legacyAnswerSource === "PARTIALLY_GROUNDED") {
+    const hasDocSupport =
+      hasVerifiedCitations ||
+      sourceTypes.includes("document") ||
+      Boolean(
+        provenance?.evidence_available &&
+          (provenance.retrieved_document_references || []).length > 0 &&
+          meta.retrieval_performed !== false
+      );
+    if (hasDocSupport) {
+      return "partially_grounded";
+    }
+    return "insufficient_evidence";
   }
 
   if (legacyAnswerSource === "DOCUMENT_GROUNDED" || sourceTypes.includes("document")) {

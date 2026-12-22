@@ -372,7 +372,11 @@ class RelevanceGate:
         # accept chunks containing the entity AND an actual email address even when
         # meta words like "address"/"pdf"/"uploaded" are absent from the table row.
         is_draft_request = bool(
-            re.search(r"\b(write|draft|compose|generate|create)\s+(?:a\s+|an\s+|me\s+a\s+|me\s+an\s+)?(?:\w+\s+){0,2}(?:email|letter|message|note|cover\s+letter)\b", query or "", flags=re.IGNORECASE)
+            re.search(
+                r"\b(?:write|draft|compose|generate|create|prepare|send|tailor)\b[^\n]{0,55}\b(?:email|mail|letter|message|note|outreach|cover\s+letter|application\s+draft)\b",
+                query or "",
+                flags=re.IGNORECASE,
+            )
         )
         is_contact_query = bool(_CONTACT_QUERY_RE.search(query or "")) and not overview_query and not is_draft_request
         contact_entity_email_match = False
@@ -383,6 +387,21 @@ class RelevanceGate:
             "experience", "education", "skills", "cold", "outreach", "draft",
             "professional", "highlighting", "using", "write", "send", "create",
         }
+        _DRAFT_WRAPPER_STOPWORDS = {
+            "application", "apply", "applying", "entry", "level", "position", "role",
+            "job", "opening", "opportunity", "resume", "cv", "profile", "portfolio",
+            "candidate", "graduate", "cover", "letter", "outreach", "cold", "tailored",
+            "highlighting", "mentioning", "emphasizing", "relevant", "draft", "mail",
+            "email", "message", "note", "professional", "concise", "natural", "short",
+            "shorter", "longer", "make", "previous", "above", "last", "adjust",
+            "refine", "rewrite", "hiring", "team", "manager", "recruiter", "hr",
+            "junior", "senior", "associate", "intern", "developer", "engineer",
+            "analyst", "scientist", "researcher", "explain", "explaining",
+        }
+        if is_draft_request:
+            draft_terms = [t for t in query_terms if t not in _DRAFT_WRAPPER_STOPWORDS]
+            if draft_terms:
+                query_terms = draft_terms
         if is_contact_query:
             contact_entity_terms = [
                 t for t in query_terms if t not in _NON_ENTITY_QUERY_WORDS
@@ -479,25 +498,27 @@ class RelevanceGate:
                 and effective_dense < 0.42
                 and (not query_nums or num_ratio == 0.0)
             )
-            if (term_hits == 0 and weak_dense) or very_weak_coverage or specific_missing:
-                logger.info(
-                    f"Unsupported-question check triggered: hits={term_hits}/{len(query_terms)}, dense={effective_dense:.4f} for '{query[:60]}'"
-                )
-                return EvidenceAssessment(
-                    surviving_chunks=[],
-                    evidence_level="insufficient",
-                    is_supported=False,
-                    retrieval_relevance=ret_rel,
-                    semantic_relevance=sem_rel,
-                    evidence_coverage=round(hit_ratio, 4),
-                    context_completeness=round(0.3 * density_factor, 4),
-                    checked_document_references=checked_refs,
-                    reason="Retrieved passages do not contain evidence addressing the queried topic.",
-                )
+            if not (is_draft_request and (any(getattr(c, "section", None) for c in surviving) or term_hits >= 1)):
+                if (term_hits == 0 and weak_dense) or very_weak_coverage or specific_missing:
+                    logger.info(
+                        f"Unsupported-question check triggered: hits={term_hits}/{len(query_terms)}, dense={effective_dense:.4f} for '{query[:60]}'"
+                    )
+                    return EvidenceAssessment(
+                        surviving_chunks=[],
+                        evidence_level="insufficient",
+                        is_supported=False,
+                        retrieval_relevance=ret_rel,
+                        semantic_relevance=sem_rel,
+                        evidence_coverage=round(hit_ratio, 4),
+                        context_completeness=round(0.3 * density_factor, 4),
+                        checked_document_references=checked_refs,
+                        reason="Retrieved passages do not contain evidence addressing the queried topic.",
+                    )
 
         completeness = round(min(1.0, 0.45 * hit_ratio + 0.35 * density_factor + 0.2 * max(ret_rel, sem_rel)), 4)
         is_partial = (
-            len(query_terms) >= 3
+            not is_draft_request
+            and len(query_terms) >= 3
             and hit_ratio < 0.42
             and completeness < 0.55
         )

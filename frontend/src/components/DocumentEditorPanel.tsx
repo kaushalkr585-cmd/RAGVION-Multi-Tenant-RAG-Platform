@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check, Copy, RefreshCw, X } from "@/components/icons";
 import { editDocumentWithAI } from "@/lib/api";
+import { extractEmailDraft } from "@/lib/markdownResponse";
 import type { DocumentEditAction, ResponseContentType } from "@/lib/types";
 
 export interface EditorDraftState {
@@ -201,7 +202,22 @@ export function DocumentEditorPanel({
         selected_text: selectedText,
       });
       if (res.content && res.content.trim()) {
-        commitContent(res.content.trim());
+        const trimmed = res.content.trim();
+        if (isEmailDraft) {
+          const parsed = extractEmailDraft(trimmed);
+          if (parsed) {
+            if (parsed.to) setRecipient(parsed.to);
+            if (parsed.subject) {
+              setSubject(parsed.subject);
+              setTitle(parsed.subject);
+            }
+            commitContent(parsed.body);
+          } else {
+            commitContent(trimmed);
+          }
+        } else {
+          commitContent(trimmed);
+        }
         if (action === "custom") setCustomInstruction("");
       }
     } catch (err) {

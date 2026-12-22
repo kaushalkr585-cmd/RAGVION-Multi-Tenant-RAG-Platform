@@ -149,3 +149,27 @@ test("sanitizeInternalStatusTokens hides raw INSUFFICIENT_EVIDENCE from user pro
   const codeBlock = "```python\nstatus = 'INSUFFICIENT_EVIDENCE'\n```";
   assert.equal(sanitizeInternalStatusTokens(codeBlock), codeBlock);
 });
+
+test("email draft extraction preserves To, Subject, spaced paragraphs, and multi-line signature", () => {
+  const email = [
+    "To: swati.sharma11@ibm.com",
+    "Subject: Application for Entry-Level AI Engineer Position",
+    "",
+    "Dear Hiring Team,",
+    "",
+    "I am applying for the AI Engineer role at IBM. I built Ragvion and Nexarion.",
+    "",
+    "Best regards,",
+    "Kaushal Kumar",
+    "Ranchi, Jharkhand",
+    "Phone: +91-6203077667",
+    "Email: kaushalkr.585@gmail.com",
+  ].join("\n");
+
+  const parsed = extractEmailDraft(email);
+  assert.ok(parsed !== null);
+  assert.equal(parsed.to, "swati.sharma11@ibm.com");
+  assert.equal(parsed.subject, "Application for Entry-Level AI Engineer Position");
+  assert.match(parsed.body, /Best regards,\nKaushal Kumar\nRanchi, Jharkhand\nPhone: \+91-6203077667\nEmail: kaushalkr\.585@gmail\.com/);
+  assert.match(parsed.fullEmailText, /^To: swati\.sharma11@ibm\.com\nSubject: Application for Entry-Level AI Engineer Position\n\n/);
+});

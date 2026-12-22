@@ -82,11 +82,14 @@ def resolve_response_classification(
     retrieval_performed: Optional[bool] = None,
     is_casual_conversation: bool = False,
     strict_json_grounded: bool = False,
+    partially_grounded: bool = False,
 ) -> Tuple[ResponseType, GroundingStatusType, ResponseModeType]:
-    """Derive 5-tier response_type, grounding_status, and 4-tier ResponseModeType from execution evidence.
+    """Derive response_type, grounding_status, and ResponseModeType from execution evidence.
 
     Guarantees an answer without verified document citations (or verified JSON grounding against
-    retrieved chunks) is NEVER misclassified as document_grounded.
+    retrieved chunks) is NEVER misclassified as document_grounded, and answers with unsupported
+    claims or unresolved source conflicts are classified as partially_grounded rather than
+    document_grounded.
     """
     trace = list(execution_trace)
     src = set(source_types)
@@ -120,6 +123,8 @@ def resolve_response_classification(
 
     if has_doc_evidence and has_general:
         return ("hybrid_grounded", "hybrid", "HYBRID")
+    if has_doc_evidence and partially_grounded:
+        return ("partially_grounded", "partial", "PARTIALLY_GROUNDED")
     if has_doc_evidence:
         return ("document_grounded", "grounded", "DOCUMENT_GROUNDED")
     if has_general:
@@ -140,8 +145,9 @@ def resolve_response_mode(
     execution_trace: Iterable[str] = (),
     strict_json_grounded: bool = False,
     is_casual_conversation: bool = False,
+    partially_grounded: bool = False,
 ) -> ResponseModeType:
-    """Resolve authoritative 4-tier ResponseModeType for metadata, UI, and evaluation."""
+    """Resolve authoritative ResponseModeType for metadata, UI, and evaluation."""
     _, _, legacy_mode = resolve_response_classification(
         conversation_mode=conversation_mode,
         unsupported_question=unsupported_question,
@@ -152,6 +158,7 @@ def resolve_response_mode(
         execution_trace=execution_trace,
         is_casual_conversation=is_casual_conversation,
         strict_json_grounded=strict_json_grounded,
+        partially_grounded=partially_grounded,
     )
     return legacy_mode
 
@@ -181,9 +188,7 @@ def resolve_response_provenance(
         refs = list(evidence_assessment.checked_document_references)
 
     if evidence_available is None:
-        if answer_source == "DOCUMENT_GROUNDED":
-            eff_evidence = True
-        elif answer_source == "HYBRID":
+        if answer_source in ("DOCUMENT_GROUNDED", "PARTIALLY_GROUNDED", "HYBRID"):
             eff_evidence = True
         elif evidence_assessment is not None:
             eff_evidence = evidence_assessment.is_supported
@@ -205,6 +210,8 @@ def resolve_response_provenance(
         eff_response_type = response_type
     elif answer_source == "INSUFFICIENT_EVIDENCE":
         eff_response_type = "insufficient_evidence"
+    elif answer_source == "PARTIALLY_GROUNDED":
+        eff_response_type = "partially_grounded"
     elif answer_source == "HYBRID":
         eff_response_type = "hybrid_grounded"
     elif answer_source == "GENERAL_KNOWLEDGE":
@@ -221,6 +228,8 @@ def resolve_response_provenance(
         eff_grounding_status = grounding_status
     elif eff_response_type == "document_grounded":
         eff_grounding_status = "grounded"
+    elif eff_response_type == "partially_grounded":
+        eff_grounding_status = "partial"
     elif eff_response_type == "hybrid_grounded":
         eff_grounding_status = "hybrid"
     elif eff_response_type == "insufficient_evidence":

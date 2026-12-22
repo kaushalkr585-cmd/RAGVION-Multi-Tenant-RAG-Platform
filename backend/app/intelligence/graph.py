@@ -1538,7 +1538,9 @@ class RAGWorkflowOrchestrator:
                 classify_document_intent,
             )
 
-            sec_brief = build_semantic_evidence_brief(chunks, classify_document_intent(query))
+            sec_brief = build_semantic_evidence_brief(
+                chunks, classify_document_intent(query), query=query
+            )
             if sec_brief:
                 fmt_directive = f"{fmt_directive}\n\n{sec_brief}" if fmt_directive else sec_brief
         from app.intelligence.writing_intelligence import (
@@ -1692,6 +1694,7 @@ class RAGWorkflowOrchestrator:
         )
 
         wp = build_writing_plan(query, chunks, state.get("history", []))
+        ext_writing_status: Optional[str] = None
         if wp.artifact_type != "none" and wp.should_omit_inline_citations and chunks:
             _src_text = "\n".join(c.text or "" for c in chunks)
             answer = clean_external_writing_artifact(
@@ -1701,17 +1704,30 @@ class RAGWorkflowOrchestrator:
                 source_text=_src_text,
             )
             ext_verif = verify_external_writing_grounding(answer, chunks, wp)
+            ext_writing_status = ext_verif.status
             if ext_verif.verified_citations:
                 citations = ext_verif.verified_citations
-            if ext_verif.status in ("grounded", "partial"):
+            if ext_verif.status == "grounded":
                 output_val.is_grounded = True
-                output_val.hallucination_risk = "low" if ext_verif.status == "grounded" else "medium"
+                output_val.hallucination_risk = "low"
                 output_val.grounding_score = ext_verif.grounding_score
-                if ext_verif.warnings:
-                    output_val.warnings = list(dict.fromkeys([*output_val.warnings, *ext_verif.warnings]))
+                output_val.warnings = [
+                    w for w in output_val.warnings
+                    if not w.startswith("High hallucination risk:")
+                ]
+            elif ext_verif.status == "partial":
+                output_val.is_grounded = True
+                output_val.hallucination_risk = "medium"
+                output_val.grounding_score = ext_verif.grounding_score
+                cleaned_warnings = [
+                    w for w in output_val.warnings
+                    if not w.startswith("High hallucination risk:")
+                ]
+                output_val.warnings = list(dict.fromkeys([*cleaned_warnings, *ext_verif.warnings]))
             else:
                 output_val.is_grounded = False
                 output_val.grounding_score = ext_verif.grounding_score
+                output_val.warnings = list(dict.fromkeys([*output_val.warnings, *ext_verif.warnings]))
             trace.append(
                 f"external_writing_grounding:{ext_verif.status}:score={ext_verif.grounding_score}:facts={ext_verif.matched_fact_count}"
             )
@@ -1720,12 +1736,19 @@ class RAGWorkflowOrchestrator:
 
         has_gen_marker = has_general_knowledge_marker(answer)
         is_insufficient = (
-            is_pure_insufficient_evidence_answer(answer)
+            (ext_writing_status == "insufficient")
             or (
-                (not output_val.is_grounded and output_val.hallucination_risk == "low")
-                and not has_gen_marker
+                ext_writing_status is None
+                and (
+                    is_pure_insufficient_evidence_answer(answer)
+                    or (
+                        (not output_val.is_grounded and output_val.hallucination_risk == "low")
+                        and not has_gen_marker
+                    )
+                )
             )
         )
+        partially_grounded = bool(ext_writing_status == "partial")
         knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
             state.get("knowledge_mode"), default="hybrid_knowledge"
         )
@@ -1752,6 +1775,7 @@ class RAGWorkflowOrchestrator:
             route_reason=state.get("route_reason"),
             retrieval_performed=retrieval_performed,
             strict_json_grounded=strict_json_grounded,
+            partially_grounded=partially_grounded,
         )
         if response_mode == "INSUFFICIENT_EVIDENCE":
             is_insufficient = True
@@ -1780,7 +1804,7 @@ class RAGWorkflowOrchestrator:
             answer_source=response_mode,
             knowledge_mode=knowledge_mode,
             checked_chunks=state.get("checked_chunks") or chunks,
-            evidence_available=response_mode in ("DOCUMENT_GROUNDED", "HYBRID"),
+            evidence_available=response_mode in ("DOCUMENT_GROUNDED", "PARTIALLY_GROUNDED", "HYBRID"),
             general_knowledge_used=response_mode in ("HYBRID", "GENERAL_KNOWLEDGE"),
             fallback_reason=fb_reason if response_mode != "DOCUMENT_GROUNDED" else None,
             evidence_assessment=assessment,

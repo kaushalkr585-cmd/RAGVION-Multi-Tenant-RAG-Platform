@@ -1847,6 +1847,7 @@ async def guest_chat_stream(
             retrieval_error_msg = ""
             retrieved_chunks = []
             stale_note: Optional[str] = None
+            section_evidence_note: Optional[str] = None
             embed_ms = 0.0
             dense_ms = 0.0
             rerank_ms = 0.0
@@ -1926,6 +1927,31 @@ async def guest_chat_stream(
                             request.strategy == "hybrid_rerank",
                         )
                     )
+                if retrieved_chunks is not None:
+                    from app.intelligence.evidence_organizer import (
+                        build_semantic_evidence_brief,
+                        expand_section_evidence,
+                    )
+
+                    sec_chunks, sec_plan, sec_applied = await anyio.to_thread.run_sync(
+                        lambda: expand_section_evidence(
+                            bm25_index,
+                            query=sanitized_query,
+                            retrieved_chunks=retrieved_chunks,
+                            user_id=gid,
+                            workspace_id=None,
+                            document_id=effective_document_id,
+                            document_ids=effective_document_ids,
+                        )
+                    )
+                    if sec_applied and sec_chunks:
+                        retrieved_chunks = sec_chunks
+                        section_evidence_note = build_semantic_evidence_brief(
+                            sec_chunks, sec_plan, query=sanitized_query
+                        )
+                        trace_steps.append(
+                            f"evidence:section_organized:{sec_plan.intent}:chunks={len(sec_chunks)}"
+                        )
             except VectorStoreError as vs_err:
                 retrieval_failed = True
                 retrieval_error_msg = f"Vector database retrieval failed: {vs_err}"
@@ -2449,6 +2475,7 @@ async def guest_chat_stream(
             if use_hybrid_prompt:
                 trace_steps.append("generation:hybrid_synthesis")
 
+            writing_plan = None
             if intent_spec.strict_json_only:
                 g_rag_kw: Dict[str, Any] = {
                     "query": guest_generation_query,
@@ -2501,6 +2528,29 @@ async def guest_chat_stream(
                     guest_stream_kwargs["allow_hybrid_fallback"] = True
                 if fmt_directive and "format_directive" in guest_sig_params:
                     guest_stream_kwargs["format_directive"] = fmt_directive
+                from app.intelligence.writing_intelligence import (
+                    build_writing_plan,
+                    build_writing_plan_directive,
+                )
+
+                writing_plan = build_writing_plan(
+                    sanitized_query,
+                    retrieved_chunks,
+                    guest_history,
+                )
+                writing_plan_note = (
+                    build_writing_plan_directive(writing_plan)
+                    if writing_plan.artifact_type != "none"
+                    else ""
+                )
+                if writing_plan.artifact_type != "none":
+                    trace_steps.append(
+                        f"writing_plan:{writing_plan.artifact_type}:{writing_plan.recipient_category}:{writing_plan.technical_depth}"
+                    )
+                _extra_guest_notes = [n for n in (section_evidence_note, writing_plan_note) if n]
+                eff_guest_fmt_directive = "\n\n".join([d for d in (fmt_directive, *_extra_guest_notes) if d])
+                if eff_guest_fmt_directive and "format_directive" in guest_sig_params:
+                    guest_stream_kwargs["format_directive"] = eff_guest_fmt_directive
                 if "temperature" in guest_sig_params:
                     guest_stream_kwargs["temperature"] = intent_spec.recommended_temperature(effective_knowledge_mode)
                 if "max_tokens" in guest_sig_params:
@@ -2508,8 +2558,11 @@ async def guest_chat_stream(
 
                 guest_rag_guard = UnexpectedJsonStreamGuard(enabled=True)
                 guest_rag_streamed_any = False
+                _raw_guest_stream = llm.generate_stream(**guest_stream_kwargs)
+                if writing_plan.artifact_type != "none" and writing_plan.should_omit_inline_citations:
+                    _raw_guest_stream = strip_citations_from_stream(_raw_guest_stream)
                 async for token in _iter_guest_with_idle_timeout(
-                    llm.generate_stream(**guest_stream_kwargs),
+                    _raw_guest_stream,
                     float(settings.SSE_IDLE_TIMEOUT_SECONDS),
                 ):
                     if await http_request.is_disconnected():
@@ -2560,6 +2613,54 @@ async def guest_chat_stream(
                     out_val.suppressed_citation_indices,
                     max_chunks=len(retrieved_chunks),
                 )
+            ext_writing_status: Optional[str] = None
+            ext_cleaned = False
+            if writing_plan is not None and writing_plan.artifact_type != "none" and writing_plan.should_omit_inline_citations:
+                from app.intelligence.writing_intelligence import (
+                    clean_external_writing_artifact,
+                    verify_external_writing_grounding,
+                )
+
+                _src_text = "\n".join(c.text or "" for c in retrieved_chunks)
+                cleaned_ext_answer = clean_external_writing_artifact(
+                    complete,
+                    strip_citations=True,
+                    recipient_email=writing_plan.extracted_recipient_email,
+                    source_text=_src_text,
+                )
+                if cleaned_ext_answer != complete:
+                    ext_cleaned = True
+                    complete = cleaned_ext_answer
+                ext_verif = verify_external_writing_grounding(
+                    complete, retrieved_chunks, writing_plan
+                )
+                ext_writing_status = ext_verif.status
+                if ext_verif.verified_citations:
+                    citations = ext_verif.verified_citations
+                if ext_verif.status == "grounded":
+                    out_val.is_grounded = True
+                    out_val.hallucination_risk = "low"
+                    out_val.grounding_score = ext_verif.grounding_score
+                    out_val.warnings = [
+                        w for w in out_val.warnings
+                        if not w.startswith("High hallucination risk:")
+                    ]
+                elif ext_verif.status == "partial":
+                    out_val.is_grounded = True
+                    out_val.hallucination_risk = "medium"
+                    out_val.grounding_score = ext_verif.grounding_score
+                    cleaned_warnings = [
+                        w for w in out_val.warnings
+                        if not w.startswith("High hallucination risk:")
+                    ]
+                    out_val.warnings = list(dict.fromkeys([*cleaned_warnings, *ext_verif.warnings]))
+                else:
+                    out_val.is_grounded = False
+                    out_val.grounding_score = ext_verif.grounding_score
+                    out_val.warnings = list(dict.fromkeys([*out_val.warnings, *ext_verif.warnings]))
+                trace_steps.append(
+                    f"external_writing_grounding:{ext_verif.status}:score={ext_verif.grounding_score}:facts={ext_verif.matched_fact_count}"
+                )
             trace_steps.append(
                 f"9.grounding_validated:risk={out_val.hallucination_risk}:score={out_val.grounding_score}"
             )
@@ -2573,12 +2674,19 @@ async def guest_chat_stream(
             )
             has_gen_marker = has_general_knowledge_marker(complete)
             is_honest_insufficiency = (
-                is_pure_insufficient_evidence_answer(complete)
+                (ext_writing_status == "insufficient")
                 or (
-                    (not out_val.is_grounded and out_val.hallucination_risk == "low")
-                    and not has_gen_marker
+                    ext_writing_status is None
+                    and (
+                        is_pure_insufficient_evidence_answer(complete)
+                        or (
+                            (not out_val.is_grounded and out_val.hallucination_risk == "low")
+                            and not has_gen_marker
+                        )
+                    )
                 )
             )
+            partially_grounded = bool(ext_writing_status == "partial")
             hybrid_recovery_used = False
             if is_honest_insufficiency and allow_hybrid_fallback:
                 hybrid_recovery_used = True
@@ -2634,6 +2742,7 @@ async def guest_chat_stream(
                 route_reason=route_decision.reason,
                 retrieval_performed=retrieval_executed,
                 strict_json_grounded=strict_json_grounded,
+                partially_grounded=partially_grounded and not hybrid_recovery_used,
             )
             if response_mode == "INSUFFICIENT_EVIDENCE" and not hybrid_recovery_used:
                 is_honest_insufficiency = True
@@ -2643,7 +2752,7 @@ async def guest_chat_stream(
                 answer_source=response_mode,
                 knowledge_mode=effective_knowledge_mode,
                 checked_chunks=checked_chunks,
-                evidence_available=response_mode in ("DOCUMENT_GROUNDED", "HYBRID"),
+                evidence_available=response_mode in ("DOCUMENT_GROUNDED", "PARTIALLY_GROUNDED", "HYBRID"),
                 general_knowledge_used=response_mode in ("HYBRID", "GENERAL_KNOWLEDGE"),
                 fallback_reason=(
                     evidence_assessment.reason
@@ -2784,7 +2893,7 @@ async def guest_chat_stream(
             rag_comp = evaluate_mode_policy_compliance(rag_tele)
 
             yield f"event: sources\ndata: {json.dumps({'strategy': request.strategy, 'sources': sources_dicts, 'citations': citations_dicts})}\n\n"
-            yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': effective_guest_conv_mode, 'source_types': source_types, 'knowledge_mode_used': effective_knowledge_mode, 'selected_knowledge_mode': provenance_obj.selected_knowledge_mode, 'response_type': provenance_obj.response_type, 'grounding_status': provenance_obj.grounding_status, 'retrieval_performed': provenance_obj.retrieval_performed, 'response_format': guest_rag_resp.format, 'response_intent': guest_rag_resp.intent, 'quality_evaluation': guest_rag_quality.model_dump(), 'normalized_content': complete if (guest_rag_resp.metadata.get('normalized') or citations_suppressed) else None, 'provenance': provenance_obj.model_dump(), 'strategy': request.strategy, 'query_mode': request.query_mode, 'citations': citations_dicts, 'guardrails': guard_report.model_dump(), 'execution_trace': trace_steps, 'mode_telemetry': rag_tele, 'policy_compliance': rag_comp})}\n\n"
+            yield f"event: metadata\ndata: {json.dumps({'latency_ms': round(dur, 2), 'request_id': request_id, 'model': llm.model, 'conversation_mode': effective_guest_conv_mode, 'source_types': source_types, 'knowledge_mode_used': effective_knowledge_mode, 'selected_knowledge_mode': provenance_obj.selected_knowledge_mode, 'response_type': provenance_obj.response_type, 'grounding_status': provenance_obj.grounding_status, 'retrieval_performed': provenance_obj.retrieval_performed, 'response_format': guest_rag_resp.format, 'response_intent': guest_rag_resp.intent, 'quality_evaluation': guest_rag_quality.model_dump(), 'normalized_content': complete if (guest_rag_resp.metadata.get('normalized') or citations_suppressed or ext_cleaned) else None, 'provenance': provenance_obj.model_dump(), 'strategy': request.strategy, 'query_mode': request.query_mode, 'citations': citations_dicts, 'guardrails': guard_report.model_dump(), 'execution_trace': trace_steps, 'mode_telemetry': rag_tele, 'policy_compliance': rag_comp})}\n\n"
             yield "event: done\ndata: {}\n\n"
         except asyncio.CancelledError:
             logger.info(

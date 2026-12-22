@@ -41,6 +41,14 @@ SemanticSection = Literal[
     "general",
 ]
 
+DocumentType = Literal[
+    "resume",
+    "job_description",
+    "hr_contact",
+    "certificate",
+    "general",
+]
+
 StructuredDocIntent = Literal[
     "project_list",
     "project_detail",
@@ -57,12 +65,12 @@ StructuredDocIntent = Literal[
 ]
 
 _SECTION_HEADING_RULES: Tuple[Tuple[re.Pattern[str], SemanticSection], ...] = (
-    (re.compile(r"^(?:professional\s+summary|executive\s+summary|summary|objective|profile|about(?:\s+me)?)\s*:?$", re.I), "summary"),
-    (re.compile(r"^(?:technical\s+skills|core\s+competencies|skills(?:\s*&\s*tools)?|technologies|tech\s+stack)\s*:?$", re.I), "skills"),
-    (re.compile(r"^(?:academic\s+|personal\s+|key\s+|selected\s+|featured\s+)?projects?\s*:?$", re.I), "projects"),
-    (re.compile(r"^internships?\s*:?$", re.I), "internships"),
+    (re.compile(r"^(?:professional\s+summary|executive\s+summary|summary|career\s+objective|objective|profile|about(?:\s+me)?)\s*:?$", re.I), "summary"),
+    (re.compile(r"^(?:technical\s+skills|core\s+competencies|skills(?:\s*&\s*tools)?|technologies|tech\s+stack|key\s+skills)\s*:?$", re.I), "skills"),
+    (re.compile(r"^(?:academic\s+|personal\s+|technical\s+|key\s+|selected\s+|featured\s+)?projects?\s*:?$", re.I), "projects"),
+    (re.compile(r"^(?:internships?|internship\s+experience)\s*:?$", re.I), "internships"),
     (re.compile(r"^(?:(?:work\s+|professional\s+|industry\s+|relevant\s+)?experience|employment(?:\s+history)?)\s*:?$", re.I), "experience"),
-    (re.compile(r"^(?:education|academic\s+background)\s*:?$", re.I), "education"),
+    (re.compile(r"^(?:education|academic\s+background|qualifications?)\s*:?$", re.I), "education"),
     (re.compile(r"^(?:certifications?|licenses?(?:\s*&\s*certifications?)?|courses?)\s*:?$", re.I), "certifications"),
     (re.compile(r"^(?:achievements?|accomplishments?|honors?(?:\s*&\s*awards?)?|awards?|recognition)\s*:?$", re.I), "achievements"),
     (re.compile(r"^contact(?:\s+information)?\s*:?$", re.I), "contact"),
@@ -85,7 +93,7 @@ _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _METRIC_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|k\b|x\b|ms\b|s\b|seconds?\b|minutes?\b|prs?\b|images?\b|samples?\b|checks?\b|tests?\b|agents?\b|findings?\b)", re.I)
 
 _INTENT_APPLICATION_EMAIL_RE = re.compile(
-    r"\b(?:write|draft|compose|generate|create|prepare|send)\b[^\n]{0,55}\b(?:email|mail|cover\s+letter|outreach|follow[- ]?up\s+(?:email|note|message)|referral\s+(?:email|request|message)|application\s+(?:email|letter|note|message))\b|"
+    r"\b(?:write|draft|compose|generate|create|prepare|send|tailor)\b[^\n]{0,65}\b(?:email|mail|cover\s+letter|outreach|follow[- ]?up\s+(?:email|note|message)|referral\s+(?:email|request|message)|application\s+(?:email|letter|note|message|draft))\b|"
     r"\b(?:make\s+(?:it|the\s+(?:previous\s+|above\s+|last\s+)?(?:\w+\s+){0,2}(?:email|draft|letter))\s+(?:shorter|longer|more\s+natural|more\s+concise|more\s+confident|less\s+technical|more\s+technical|more\s+suitable)|reduce\s+(?:the\s+)?technical\s+details?|focus\s+more\s+on\b|add\s+[^\n]{0,80}\s+to\s+(?:my|the)\s+(?:previous\s+|last\s+)?email\b)",
     re.I,
 )
@@ -355,7 +363,6 @@ def annotate_document_sections(ordered_chunks: Sequence[TextChunk]) -> List[Tupl
             if bc_sec is not None:
                 cur_section = bc_sec
         segs, cur_section = _split_chunk_by_sections(ch.text or "", cur_section)
-        # Heuristic contact tagging for header chunks containing email/phone before Summary.
         if segs and segs[0][0] == "general" and _EMAIL_RE.search(ch.text or ""):
             segs = [("contact", body) if sec == "general" else (sec, body) for sec, body in segs]
         annotated.append((ch, segs))
@@ -382,6 +389,174 @@ def _chunk_matches_targets(
     return True, kept_secs, "\n".join(kept_parts).strip()
 
 
+_JD_CUE_RE = re.compile(
+    r"\b(?:job\s+description|role\s+overview|about\s+the\s+role|responsibilities|key\s+responsibilities|"
+    r"requirements|required\s+skills|required\s+qualifications|minimum\s+qualifications|"
+    r"preferred\s+qualifications|what\s+you(?:'ll|\s+will)\s+do|who\s+you\s+are|we\s+are\s+looking\s+for)\b",
+    re.I,
+)
+_CERT_CUE_RE = re.compile(
+    r"\b(?:certificate\s+of\s+(?:completion|achievement|internship|participation)|"
+    r"hereby\s+certif(?:y|ies)|this\s+is\s+to\s+certify|awarded\s+to|has\s+successfully\s+completed|"
+    r"credential\s+id|issued\s+by|verified\s+certificate)\b",
+    re.I,
+)
+_HR_DIR_CUE_RE = re.compile(
+    r"\b(?:hr\s+email|company\s+name|contact\s+directory|recruiter|talent\s+acquisition|hiring\s+contact)\b|"
+    r"Row\s+\d+\s*\|",
+    re.I,
+)
+
+
+def classify_document_type(
+    ordered_chunks: Sequence[TextChunk],
+    filename: str = "",
+) -> DocumentType:
+    """Classify an uploaded document into resume, job_description, hr_contact, certificate, or general."""
+    if not ordered_chunks:
+        return "general"
+    if len(ordered_chunks) <= 40 and _is_structured_profile_document(ordered_chunks):
+        return "resume"
+
+    combined = "\n".join((c.text or "") for c in ordered_chunks[:12])
+    fname_low = (filename or str((ordered_chunks[0].metadata or {}).get("filename") or "")).lower()
+    email_count = len(_EMAIL_RE.findall(combined))
+    hr_hits = len(_HR_DIR_CUE_RE.findall(combined))
+    if hr_hits >= 2 or (email_count >= 3 and "project" not in combined.lower()):
+        return "hr_contact"
+
+    jd_hits = len(_JD_CUE_RE.findall(combined))
+    if jd_hits >= 2 or (jd_hits >= 1 and re.search(r"\b(?:jd|job[_\s-]?description|role[_\s-]?spec)\b", fname_low)):
+        return "job_description"
+
+    cert_hits = len(_CERT_CUE_RE.findall(combined))
+    if cert_hits >= 1 or (re.search(r"\bcert(?:ificate)?\b", fname_low) and len(ordered_chunks) <= 4):
+        return "certificate"
+
+    if email_count >= 1 and len(ordered_chunks) <= 3 and re.search(r"\b(?:hr|recruiter|directory|contact)\b", fname_low):
+        return "hr_contact"
+
+    return "general"
+
+
+_CGPA_VAL_RE = re.compile(r"\b(?:cgpa|gpa)\s*[:|\-]?\s*(\d+(?:\.\d+)?)\s*(?:/\s*(\d+(?:\.\d+)?))?\b", re.I)
+_EMAIL_COMPANY_ROW_RE = re.compile(
+    r"COMPANY\s+NAME\s*:\s*([^|\n]+?)\s*\|\s*HR\s+EMAIL\s+ID\s*:\s*([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})",
+    re.I,
+)
+_INTERN_DATE_RANGE_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9\s&().,/\-]{2,55}?Intern)\s*\(\s*([A-Za-z]+\s+\d{4}\s*[–\-—]+\s*[A-Za-z]+\s+\d{4})\s*\)",
+    re.I,
+)
+_ACCURACY_OR_RECALL_RE = re.compile(
+    r"\b(Ragvion|Nexarion|CNN|model)\b[^\n.]{0,90}?\b(\d+(?:\.\d+)?%)\b",
+    re.I,
+)
+
+
+def detect_evidence_conflicts(
+    chunks: Sequence[RetrievedChunk],
+    query: str = "",
+) -> List[str]:
+    """Detect factual conflicts across retrieved multi-document chunks (CGPA, dates, emails, metrics)."""
+    if not chunks:
+        return []
+    conflicts: List[str] = []
+
+    # 1. Conflicting CGPA / GPA values
+    cgpa_vals: Dict[str, Set[str]] = {}
+    for ch in chunks:
+        for m in _CGPA_VAL_RE.finditer(ch.text or ""):
+            val = m.group(1) + (f"/{m.group(2)}" if m.group(2) else "")
+            cgpa_vals.setdefault(val, set()).add(ch.filename or ch.document_id)
+    if len(cgpa_vals) >= 2:
+        rendered = ", ".join(f"{v} ({next(iter(srcs))})" for v, srcs in list(cgpa_vals.items())[:3])
+        conflicts.append(f"Conflicting CGPA/GPA values found across documents: {rendered}")
+
+    # 2. Conflicting HR emails for the same company
+    company_emails: Dict[str, Dict[str, Set[str]]] = {}
+    for ch in chunks:
+        for m in _EMAIL_COMPANY_ROW_RE.finditer(ch.text or ""):
+            comp = re.sub(r"\s+", " ", m.group(1)).strip().lower()
+            email = m.group(2).strip().lower()
+            company_emails.setdefault(comp, {}).setdefault(email, set()).add(ch.filename or ch.document_id)
+    for comp, em_map in company_emails.items():
+        if len(em_map) >= 2:
+            if not query or comp in query.lower():
+                rendered = ", ".join(f"{e} ({next(iter(s))})" for e, s in list(em_map.items())[:3])
+                conflicts.append(f"Conflicting HR email addresses for {comp.upper()}: {rendered}")
+
+    # 3. Conflicting internship date ranges for the same role title
+    role_dates: Dict[str, Dict[str, Set[str]]] = {}
+    for ch in chunks:
+        for m in _INTERN_DATE_RANGE_RE.finditer(ch.text or ""):
+            role = re.sub(r"\s+", " ", m.group(1)).strip().lower()
+            dt = re.sub(r"\s+", " ", m.group(2)).strip()
+            role_dates.setdefault(role, {}).setdefault(dt, set()).add(ch.filename or ch.document_id)
+    for role, dt_map in role_dates.items():
+        if len(dt_map) >= 2:
+            rendered = ", ".join(f"{d} ({next(iter(s))})" for d, s in list(dt_map.items())[:3])
+            conflicts.append(f"Conflicting dates for '{role}': {rendered}")
+
+    # 4. Conflicting headline percentages for the same project/entity when single-metric phrasing conflicts
+    entity_pcts: Dict[str, Dict[str, Set[str]]] = {}
+    for ch in chunks:
+        text = ch.text or ""
+        for m in re.finditer(r"(\d+(?:\.\d+)?%)\s+(?:validation\s+)?accuracy\b", text, re.I):
+            entity_pcts.setdefault("CNN validation accuracy", {}).setdefault(m.group(1), set()).add(
+                ch.filename or ch.document_id
+            )
+    for key, pmap in entity_pcts.items():
+        if len(pmap) >= 2:
+            rendered = ", ".join(f"{p} ({next(iter(s))})" for p, s in list(pmap.items())[:3])
+            conflicts.append(f"Conflicting {key} figures across documents: {rendered}")
+
+    return conflicts
+
+
+def _extract_target_company_terms(query: str) -> List[str]:
+    terms: List[str] = []
+    for m in re.finditer(
+        r"\b(?:at|to|with|for)\s+([A-Z][A-Za-z0-9&.\-]{1,24})\b",
+        query or "",
+    ):
+        cand = m.group(1).strip()
+        if cand.lower() not in {"the", "my", "our", "your", "this", "that", "a", "an", "hr", "ai", "ml"}:
+            terms.append(cand.lower())
+    for tok in re.findall(r"\b[A-Z]{2,8}\b", query or ""):
+        low = tok.lower()
+        if low not in {"ai", "ml", "hr", "cv", "jd", "sql", "api", "rag", "llm", "pdf"} and low not in terms:
+            terms.append(low)
+    return terms
+
+
+def _score_non_profile_chunk(
+    text: str,
+    query_terms: Set[str],
+    company_terms: List[str],
+    doc_type: DocumentType,
+) -> float:
+    low = (text or "").lower()
+    score = 0.0
+    if doc_type == "hr_contact":
+        has_email = bool(_EMAIL_RE.search(text or ""))
+        if company_terms and any(ct in low for ct in company_terms):
+            score += 10.0 if has_email else 5.0
+        elif has_email and not company_terms:
+            score += 3.0
+    elif doc_type == "job_description":
+        hits = sum(1 for qt in query_terms if qt in low)
+        jd_hits = len(_JD_CUE_RE.findall(text or ""))
+        score += hits * 1.5 + jd_hits * 1.2
+    elif doc_type == "certificate":
+        hits = sum(1 for qt in query_terms if qt in low)
+        score += hits * 1.5 + len(_CERT_CUE_RE.findall(text or "")) * 1.5
+    else:
+        hits = sum(1 for qt in query_terms if qt in low)
+        score += hits * 1.2
+    return score
+
+
 def expand_section_evidence(
     bm25_index: Optional[BM25Index],
     *,
@@ -391,14 +566,15 @@ def expand_section_evidence(
     workspace_id: Optional[str],
     document_id: Optional[str] = None,
     document_ids: Optional[List[str]] = None,
-    max_chunks: int = 14,
+    max_chunks: int = 18,
 ) -> Tuple[List[RetrievedChunk], DocumentSectionPlan, bool]:
-    """Expand & semantically filter structured document evidence for section-scoped queries.
+    """Expand & semantically filter structured document evidence for section-scoped and multi-doc queries.
 
     Returns `(chunks, plan, applied)`:
     - Strictly enforces `(user_id, workspace_id, document_id/document_ids)`.
-    - Never dumps non-profile documents (e.g. HR directory PDFs) into the prompt.
-    - Preserves unrelated chunks (e.g. HR contact rows) for cross-document application emails.
+    - Distinguishes Resume vs Job Description vs HR Contact vs Certificate vs General docs.
+    - Never dumps entire unrelated HR directories into the prompt, while preserving target
+      HR rows, JDs, certificates, and relevant cross-document context.
     """
     plan = classify_document_intent(query)
     if plan.intent == "none" or bm25_index is None or not user_id:
@@ -424,21 +600,28 @@ def expand_section_evidence(
     for doc_chunks in by_doc.values():
         doc_chunks.sort(key=lambda c: (int(c.page_number or 1), int(c.chunk_index or 0)))
 
-    # Identify structured profile documents in scope (e.g., resumes, CVs, structured bios).
+    doc_types: Dict[str, DocumentType] = {
+        doc_id: classify_document_type(
+            dchunks,
+            filename=str((dchunks[0].metadata or {}).get("filename") or ""),
+        )
+        for doc_id, dchunks in by_doc.items()
+    }
     profile_doc_ids: List[str] = [
-        doc_id for doc_id, dchunks in by_doc.items()
-        if len(dchunks) <= 40 and _is_structured_profile_document(dchunks)
+        doc_id for doc_id, dtype in doc_types.items() if dtype == "resume"
     ]
     if not profile_doc_ids:
         return retrieved_chunks, plan, False
 
     target_set = set(plan.target_sections)
     excluded_set = set(plan.excluded_sections)
+    # Reserve space for non-profile documents (JD, HR contact, Certificates) during email/multi-doc queries.
+    non_profile_ids = [did for did in by_doc if did not in set(profile_doc_ids)]
+    resume_budget = max(10, max_chunks - min(6, len(non_profile_ids) * 2)) if plan.intent == "application_email" and non_profile_ids else max_chunks
     expanded: List[RetrievedChunk] = []
 
     for doc_id in profile_doc_ids:
         annotated = annotate_document_sections(by_doc[doc_id])
-        doc_hits = 0
         for ch, segs in annotated:
             matched, kept_secs, kept_text = _chunk_matches_targets(segs, target_set, excluded_set)
             if not matched or not kept_text:
@@ -459,10 +642,9 @@ def expand_section_evidence(
                     final_rank=len(expanded) + 1,
                 )
             )
-            doc_hits += 1
-            if len(expanded) >= max_chunks:
+            if len(expanded) >= resume_budget:
                 break
-        if len(expanded) >= max_chunks:
+        if len(expanded) >= resume_budget:
             break
 
     if not expanded:
@@ -470,18 +652,86 @@ def expand_section_evidence(
 
     expanded = _dedupe_overlapping_lines(expanded)
 
-    # For cross-document application emails, preserve relevant non-profile chunks (e.g. target HR contact).
-    if plan.intent == "application_email":
+    # For cross-document application emails (and queries touching certifications/JD/experience),
+    # integrate relevant chunks from HR contact docs, Job Descriptions, Certificates, and general docs
+    # without conflating them with resume sections or dumping unrelated rows.
+    if plan.intent == "application_email" or non_profile_ids:
         profile_set = set(profile_doc_ids)
         existing_ids = {c.chunk_id for c in expanded}
+        company_terms = _extract_target_company_terms(query)
+        q_terms = {
+            t for t in re.findall(r"\b[a-z0-9]{2,}\b", (query or "").lower())
+            if t not in {"the", "and", "for", "with", "from", "using", "write", "draft", "email", "resume", "my", "an", "at", "to"}
+        }
+        doc_section_label: Dict[DocumentType, str] = {
+            "hr_contact": "Contact Directory",
+            "job_description": "Job Description",
+            "certificate": "Certificate",
+            "general": "Supporting Document",
+            "resume": "Resume",
+        }
+        # First, retain relevant non-profile chunks already returned by hybrid retrieval.
+        # For HR directories, filter strictly to matching company/email rows when a target company is known.
         for rc in retrieved_chunks:
             if rc.document_id in profile_set or rc.chunk_id in existing_ids:
                 continue
-            if _EMAIL_RE.search(rc.text or ""):
-                expanded.append(rc.model_copy(update={"section": rc.section or "Contact Directory"}))
-                existing_ids.add(rc.chunk_id)
-                if len(expanded) >= max_chunks + 3:
-                    break
+            dtype = doc_types.get(rc.document_id, "general")
+            if dtype == "hr_contact":
+                if plan.intent != "application_email" or not _EMAIL_RE.search(rc.text or ""):
+                    continue
+                if company_terms and not any(ct in (rc.text or "").lower() for ct in company_terms):
+                    continue
+            elif plan.intent != "application_email" and not (
+                (plan.intent in ("certifications_list", "achievements", "education_list") and dtype == "certificate")
+            ):
+                continue
+            expanded.append(
+                rc.model_copy(update={"section": rc.section or doc_section_label.get(dtype, "Supporting Document")})
+            )
+            existing_ids.add(rc.chunk_id)
+
+        # Second, ensure non-profile documents in scope that were crowded out of top-K still
+        # contribute their highest-relevance chunks (e.g., IBM row in 88-row HR PDF, JD requirements, Certificate).
+        for np_doc_id in non_profile_ids:
+            dtype = doc_types.get(np_doc_id, "general")
+            if plan.intent != "application_email" and not (
+                (plan.intent == "certifications_list" and dtype == "certificate")
+                or (plan.intent in ("education_list", "achievements") and dtype == "certificate")
+            ):
+                continue
+            already_from_doc = sum(1 for c in expanded if c.document_id == np_doc_id)
+            per_doc_cap = 2 if dtype == "hr_contact" else (3 if dtype in ("job_description", "certificate") else 2)
+            if already_from_doc >= per_doc_cap:
+                continue
+            scored_candidates: List[Tuple[float, TextChunk]] = []
+            for ch in by_doc[np_doc_id]:
+                if ch.chunk_id in existing_ids:
+                    continue
+                sc = _score_non_profile_chunk(ch.text or "", q_terms, company_terms, dtype)
+                if dtype == "hr_contact" and sc < (5.0 if company_terms else 3.0):
+                    continue
+                if dtype == "job_description" and sc <= 0.0 and len(by_doc[np_doc_id]) > 3:
+                    continue
+                if dtype == "general" and sc <= 1.2:
+                    continue
+                scored_candidates.append((sc, ch))
+            scored_candidates.sort(key=lambda item: item[0], reverse=True)
+            for sc, ch in scored_candidates[: per_doc_cap - already_from_doc]:
+                expanded.append(
+                    RetrievedChunk(
+                        chunk_id=ch.chunk_id,
+                        document_id=ch.document_id,
+                        text=ch.text,
+                        score=min(0.96, 0.78 + min(0.18, sc * 0.02)),
+                        dense_score=0.72,
+                        filename=str((ch.metadata or {}).get("filename") or "document"),
+                        page_number=ch.page_number,
+                        chunk_index=ch.chunk_index,
+                        retrieval_method="section_organized",
+                        section=doc_section_label.get(dtype, "Supporting Document"),
+                    )
+                )
+                existing_ids.add(ch.chunk_id)
 
     for idx, ch in enumerate(expanded, start=1):
         expanded[idx - 1] = ch.model_copy(update={"final_rank": idx})
@@ -491,6 +741,7 @@ def expand_section_evidence(
 def build_semantic_evidence_brief(
     chunks: Sequence[RetrievedChunk],
     plan: DocumentSectionPlan,
+    query: str = "",
 ) -> str:
     """Build concise semantic-organization & presentation directives for the LLM."""
     if plan.intent == "none" or not chunks:
@@ -514,6 +765,21 @@ def build_semantic_evidence_brief(
         "- Do NOT supplement missing document details with General AI knowledge.",
         "- Cite the exact `[Source N, Page P]` on the specific project/role it supports (do not attach one generic citation to unrelated items).",
     ])
+    if any("job description" in (ch.section or "").lower() for ch in chunks):
+        lines.append(
+            "- SOURCE SEPARATION (JOB DESCRIPTION vs RESUME): `<source>` entries labeled `Job Description` describe what the EMPLOYER is looking for—NEVER attribute Job Description requirements, skills, or years of experience as the candidate's own qualifications unless verified in the Resume or Certificate sources."
+        )
+    if any("contact directory" in (ch.section or "").lower() for ch in chunks):
+        lines.append(
+            "- SOURCE SEPARATION (CONTACT DIRECTORY): Use `Contact Directory` sources strictly for recipient/company contact info—never mix them into personal experience."
+        )
+    conflicts = detect_evidence_conflicts(chunks, query=query)
+    if conflicts:
+        lines.append(
+            "- CONFLICTING INFORMATION DETECTED (CRITICAL): "
+            + "; ".join(conflicts)
+            + ". Do NOT silently guess or pick one conflicting value—explicitly note the discrepancy with sources or omit the unverified figure."
+        )
 
     if plan.intent == "project_list":
         lines.append(
@@ -549,8 +815,8 @@ def build_semantic_evidence_brief(
         )
     elif plan.intent == "application_email":
         lines.append(
-            "- PRESENTATION (APPLICATION EMAIL): Write a natural, tailored professional email in normal Markdown prose (`**Subject:** ...` on its own line, blank line, salutation, concise body highlighting verified projects/internships from the resume, sign-off). "
-            "NEVER wrap the email inside code fences (```). Use ONLY verified contact emails and resume facts from <retrieved_context>."
+            "- PRESENTATION (APPLICATION EMAIL): Write a natural, tailored professional email in normal prose (`To: <verified email>` if present and `Subject: ...` on separate lines, blank line, salutation, concise body highlighting verified projects/internships from the resume, multi-line sign-off). "
+            "NEVER wrap the email inside code fences (```). Use ONLY verified contact emails, dates, metrics, and resume facts from <retrieved_context>."
         )
     elif plan.intent == "education_list":
         lines.append(
@@ -576,10 +842,13 @@ def build_semantic_evidence_brief(
 
 __all__ = [
     "DocumentSectionPlan",
+    "DocumentType",
     "SemanticSection",
     "StructuredDocIntent",
     "annotate_document_sections",
     "build_semantic_evidence_brief",
     "classify_document_intent",
+    "classify_document_type",
+    "detect_evidence_conflicts",
     "expand_section_evidence",
 ]

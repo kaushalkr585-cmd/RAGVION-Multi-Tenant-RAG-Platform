@@ -9,18 +9,23 @@ from pydantic import BaseModel, Field
 
 
 ResponseModeType = Literal[
-    "DOCUMENT_GROUNDED", "GENERAL_KNOWLEDGE", "HYBRID", "INSUFFICIENT_EVIDENCE"
+    "DOCUMENT_GROUNDED",
+    "PARTIALLY_GROUNDED",
+    "GENERAL_KNOWLEDGE",
+    "HYBRID",
+    "INSUFFICIENT_EVIDENCE",
 ]
 KnowledgeModeType = Literal["strict_document", "hybrid_knowledge", "general_ai"]
 SelectedKnowledgeModeType = Literal["document_grounded", "hybrid_ai", "general_ai"]
 ResponseType = Literal[
     "general_conversation",
     "document_grounded",
+    "partially_grounded",
     "hybrid_grounded",
     "general_ai",
     "insufficient_evidence",
 ]
-GroundingStatusType = Literal["not_required", "grounded", "hybrid", "insufficient"]
+GroundingStatusType = Literal["not_required", "grounded", "partial", "hybrid", "insufficient"]
 
 
 class CitationItem(BaseModel):

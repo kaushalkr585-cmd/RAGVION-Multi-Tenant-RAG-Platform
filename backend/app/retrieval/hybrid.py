@@ -295,6 +295,7 @@ class HybridRetriever:
         top_k: int,
         dense_rank_by_id: Dict[str, int],
         bm25_rank_by_id: Dict[str, int],
+        document_ids: Optional[List[str]] = None,
     ) -> List[RetrievedChunk]:
         """Blend calibrated cross-encoder scores with RRF consensus while preserving high-consensus anchors."""
         if not rerank_pool or not self.reranker:
@@ -380,6 +381,7 @@ class HybridRetriever:
             query=query,
             ranked_chunks=deduped_pool,
             top_k=top_k,
+            document_ids=document_ids,
         )
 
     def search(
@@ -577,14 +579,31 @@ class HybridRetriever:
                     status_message=b_err,
                 )
 
-            # Stage 2b: When 2-5 documents are explicitly selected, supplement the global pool
-            # with per-document candidates so a large/repetitive PDF cannot crowd smaller docs out.
-            if document_ids and 2 <= len(document_ids) <= 5:
+            # Stage 2b: When 2-6 documents are active in scope, supplement the global pool
+            # with per-document candidates so a large/repetitive PDF cannot crowd other docs out.
+            suppl_doc_ids: List[str] = []
+            if document_ids and 2 <= len(document_ids) <= 6:
+                suppl_doc_ids = list(dict.fromkeys(d for d in document_ids if d))
+            elif document_id is None and document_ids is None and user_id and hasattr(self.bm25_index, "get_chunks_for_user"):
+                user_doc_ids = list(
+                    dict.fromkeys(
+                        c.document_id
+                        for c in self.bm25_index.get_chunks_for_user(
+                            user_id=user_id,
+                            workspace_id=workspace_id,
+                        )
+                        if getattr(c, "document_id", None)
+                    )
+                )
+                if 2 <= len(user_doc_ids) <= 6:
+                    suppl_doc_ids = user_doc_ids
+
+            if suppl_doc_ids:
                 per_doc_k = max(top_k, 4)
                 existing_dense_ids = {c.chunk_id for c in dense_candidates}
                 existing_bm25_ids = {c.chunk_id for c in bm25_candidates}
-                for sub_doc_id in dict.fromkeys(d for d in document_ids if d):
-                    if not any(c.document_id == sub_doc_id for c in dense_candidates):
+                for sub_doc_id in suppl_doc_ids:
+                    if sum(1 for c in dense_candidates if c.document_id == sub_doc_id) < 2:
                         extra_dense = self.vector_store.search(
                             query_vector=query_vector,
                             top_k=per_doc_k,
@@ -597,7 +616,7 @@ class HybridRetriever:
                             if ec.chunk_id not in existing_dense_ids:
                                 dense_candidates.append(ec)
                                 existing_dense_ids.add(ec.chunk_id)
-                    if not any(c.document_id == sub_doc_id for c in bm25_candidates):
+                    if sum(1 for c in bm25_candidates if c.document_id == sub_doc_id) < 2:
                         extra_bm25 = self.bm25_index.search(
                             query=query,
                             top_k=per_doc_k,
@@ -633,11 +652,11 @@ class HybridRetriever:
                 # Stage 4: Calibrated Cross-Encoder Reranking blended with RRF Consensus
                 t2 = time.perf_counter()
                 rerank_pool = fused_candidates[:candidate_pool_size]
-                if document_ids and 2 <= len(document_ids) <= 5:
+                if suppl_doc_ids:
                     # Guarantee every active document with fused hits has representation in rerank_pool.
                     pool_ids = {c.chunk_id for c in rerank_pool}
                     per_doc_keep = max(top_k, 3)
-                    for sub_doc_id in dict.fromkeys(d for d in document_ids if d):
+                    for sub_doc_id in suppl_doc_ids:
                         doc_in_pool = sum(1 for c in rerank_pool if c.document_id == sub_doc_id)
                         if doc_in_pool < per_doc_keep:
                             for fc in fused_candidates:
@@ -654,6 +673,7 @@ class HybridRetriever:
                         top_k=top_k,
                         dense_rank_by_id=dense_rank_by_id,
                         bm25_rank_by_id=bm25_rank_by_id,
+                        document_ids=suppl_doc_ids or document_ids,
                     )
                 rerank_latency_ms = (time.perf_counter() - t2) * 1000.0
                 reranking_executed = True
@@ -662,7 +682,7 @@ class HybridRetriever:
                     query=query,
                     ranked_chunks=fused_candidates,
                     top_k=top_k,
-                    document_ids=document_ids,
+                    document_ids=suppl_doc_ids or document_ids,
                 )
 
         else:

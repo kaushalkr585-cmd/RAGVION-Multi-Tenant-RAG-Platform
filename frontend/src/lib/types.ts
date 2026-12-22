@@ -6,10 +6,11 @@ export type SelectedKnowledgeMode = "document_grounded" | "hybrid_ai" | "general
 export type ResponseType =
   | "general_conversation"
   | "document_grounded"
+  | "partially_grounded"
   | "hybrid_grounded"
   | "general_ai"
   | "insufficient_evidence";
-export type GroundingStatus = "not_required" | "grounded" | "hybrid" | "insufficient";
+export type GroundingStatus = "not_required" | "grounded" | "partial" | "hybrid" | "insufficient";
 export type ResponseFormatKind = "markdown" | "json";
 
 export type ResponseContentType =
@@ -53,6 +54,7 @@ export interface DocumentEditResponse {
 }
 export type ResponseMode =
   | "DOCUMENT_GROUNDED"
+  | "PARTIALLY_GROUNDED"
   | "GENERAL_KNOWLEDGE"
   | "HYBRID"
   | "INSUFFICIENT_EVIDENCE";

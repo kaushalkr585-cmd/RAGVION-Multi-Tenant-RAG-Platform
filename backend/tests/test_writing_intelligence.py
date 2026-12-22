@@ -104,7 +104,7 @@ def test_a_hr_outreach_plan_and_quality():
     assert plan.artifact_type == "email_draft"
     assert plan.recipient_category == "hr_recruiter"
     assert plan.technical_depth == "low"
-    assert (plan.target_min_words, plan.target_max_words) == (120, 180)
+    assert (plan.target_min_words, plan.target_max_words) == (150, 220)
     assert plan.extracted_recipient_email == "swati.sharma11@ibm.com"
     assert plan.should_omit_inline_citations is True
     # Prioritizes AI projects for an AI Engineer role.

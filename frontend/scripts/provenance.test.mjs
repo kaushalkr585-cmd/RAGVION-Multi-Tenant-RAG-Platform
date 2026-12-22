@@ -270,3 +270,25 @@ test("legacy uncited DOCUMENT_GROUNDED messages missing response_type never disp
   };
   assert.equal(resolveResponseType(legacyCited), "document_grounded");
 });
+
+test("resolves PARTIALLY_GROUNDED / partially_grounded badge cleanly", () => {
+  assert.equal(getSourceBadgeInfo("PARTIALLY_GROUNDED").label, "Partially Grounded");
+  assert.equal(getResponseTypeBadgeInfo("partially_grounded").label, "Partially Grounded");
+
+  const partialMeta = {
+    response_type: "partially_grounded",
+    grounding_status: "partial",
+    citations: [{ citation_index: 1, chunk_id: "c1", document_id: "d1", filename: "resume.pdf", quote_snippet: "q", score: 0.85 }],
+    provenance: {
+      answer_source: "PARTIALLY_GROUNDED",
+      knowledge_mode: "strict_document",
+      response_type: "partially_grounded",
+      grounding_status: "partial",
+      retrieved_document_references: [{ filename: "resume.pdf", page_numbers: [1], chunk_count: 1 }],
+      evidence_available: true,
+      general_knowledge_used: false,
+    },
+  };
+  assert.equal(resolveResponseType(partialMeta), "partially_grounded");
+  assert.equal(resolveResponseAnswerSource(partialMeta), "PARTIALLY_GROUNDED");
+});

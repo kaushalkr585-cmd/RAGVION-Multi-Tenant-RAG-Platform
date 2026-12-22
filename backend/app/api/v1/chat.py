@@ -2567,7 +2567,9 @@ async def chat_stream(
                         )
                         if sec_applied and sec_chunks:
                             retrieved_chunks = sec_chunks
-                            section_evidence_note = build_semantic_evidence_brief(sec_chunks, sec_plan)
+                            section_evidence_note = build_semantic_evidence_brief(
+                                sec_chunks, sec_plan, query=sanitized_query
+                            )
                             trace.append(
                                 f"evidence:section_organized:{sec_plan.intent}:chunks={len(sec_chunks)}"
                             )
@@ -3463,6 +3465,7 @@ async def chat_stream(
                 # claims/emails/metrics/names genuinely against retrieved chunks instead of
                 # falsely labeling grounded emails as `Insufficient Evidence`.
                 ext_writing_status: Optional[str] = None
+                ext_cleaned = False
                 if writing_plan is not None and writing_plan.artifact_type != "none" and writing_plan.should_omit_inline_citations:
                     from app.intelligence.writing_intelligence import (
                         clean_external_writing_artifact,
@@ -3470,12 +3473,15 @@ async def chat_stream(
                     )
 
                     _src_text = "\n".join(c.text or "" for c in retrieved_chunks)
-                    complete_answer = clean_external_writing_artifact(
+                    cleaned_ext_answer = clean_external_writing_artifact(
                         complete_answer,
                         strip_citations=True,
                         recipient_email=writing_plan.extracted_recipient_email,
                         source_text=_src_text,
                     )
+                    if cleaned_ext_answer != complete_answer:
+                        ext_cleaned = True
+                        complete_answer = cleaned_ext_answer
                     ext_verif = verify_external_writing_grounding(
                         complete_answer, retrieved_chunks, writing_plan
                     )
@@ -3486,11 +3492,19 @@ async def chat_stream(
                         output_val.is_grounded = True
                         output_val.hallucination_risk = "low"
                         output_val.grounding_score = ext_verif.grounding_score
+                        output_val.warnings = [
+                            w for w in output_val.warnings
+                            if not w.startswith("High hallucination risk:")
+                        ]
                     elif ext_verif.status == "partial":
                         output_val.is_grounded = True
                         output_val.hallucination_risk = "medium"
                         output_val.grounding_score = ext_verif.grounding_score
-                        output_val.warnings = list(dict.fromkeys([*output_val.warnings, *ext_verif.warnings]))
+                        cleaned_warnings = [
+                            w for w in output_val.warnings
+                            if not w.startswith("High hallucination risk:")
+                        ]
+                        output_val.warnings = list(dict.fromkeys([*cleaned_warnings, *ext_verif.warnings]))
                     else:
                         output_val.is_grounded = False
                         output_val.grounding_score = ext_verif.grounding_score
@@ -3516,12 +3530,19 @@ async def chat_stream(
 
             has_gen_marker = has_general_knowledge_marker(complete_answer)
             is_honest_insufficiency = (
-                is_pure_insufficient_evidence_answer(complete_answer)
+                (ext_writing_status == "insufficient")
                 or (
-                    (not output_val.is_grounded and output_val.hallucination_risk == "low")
-                    and not has_gen_marker
+                    ext_writing_status is None
+                    and (
+                        is_pure_insufficient_evidence_answer(complete_answer)
+                        or (
+                            (not output_val.is_grounded and output_val.hallucination_risk == "low")
+                            and not has_gen_marker
+                        )
+                    )
                 )
             )
+            partially_grounded = bool(ext_writing_status == "partial")
 
             hybrid_recovery_used = False
             if is_honest_insufficiency and allow_hybrid_fallback:
@@ -3581,6 +3602,7 @@ async def chat_stream(
                 route_reason=route_decision.reason,
                 retrieval_performed=retrieval_executed,
                 strict_json_grounded=strict_json_grounded,
+                partially_grounded=partially_grounded and not hybrid_recovery_used,
             )
             if response_mode == "INSUFFICIENT_EVIDENCE" and not hybrid_recovery_used:
                 is_honest_insufficiency = True
@@ -3589,7 +3611,7 @@ async def chat_stream(
                 answer_source=response_mode,
                 knowledge_mode=effective_knowledge_mode,
                 checked_chunks=checked_chunks,
-                evidence_available=response_mode in ("DOCUMENT_GROUNDED", "HYBRID"),
+                evidence_available=response_mode in ("DOCUMENT_GROUNDED", "PARTIALLY_GROUNDED", "HYBRID"),
                 general_knowledge_used=response_mode in ("HYBRID", "GENERAL_KNOWLEDGE"),
                 fallback_reason=(
                     evidence_assessment.reason
@@ -3841,7 +3863,7 @@ async def chat_stream(
                     "quality_evaluation": rag_quality.model_dump(),
                     "normalized_content": (
                         complete_answer
-                        if (rag_assistant_resp.metadata.get("normalized") or citations_suppressed)
+                        if (rag_assistant_resp.metadata.get("normalized") or citations_suppressed or ext_cleaned)
                         else None
                     ),
                     "provenance": provenance_obj.model_dump(),
