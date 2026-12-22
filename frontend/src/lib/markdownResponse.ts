@@ -217,7 +217,9 @@ export function stabilizeStreamingMarkdown(
 }
 
 const EMAIL_HEADER_RE = /(?:^|\n)\s*(?:\*\*)?(?:subject|to|cc|bcc)(?:\*\*)?\s*:/i;
-const EMAIL_SUBJECT_LINE_RE = /^(?:\*\*)?(?:subject)(?:\*\*)?\s*:\s*(.+?)(?:\*\*)?\s*$/i;
+const EMAIL_HEADER_LINE_RE = /^(?:\*\*)?(to|cc|bcc|subject)(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.*?)\s*(?:\*\*)?$/i;
+const INLINE_EMAIL_CITATION_RE = /(?:\s*(?:【(?:Source\s*)?\d+(?:\s*,\s*Page\s*\d+)?】|\[(?:Source\s+\d+(?:\s*,\s*Page\s*\d+)?|\d+)\]))+/gi;
+const MAILTO_LINK_RE = /\[([^\]]+@[^\]]+)\]\(mailto:[^)]+\)/gi;
 const EMAIL_SALUTATION_RE =
   /(?:^|\n)\s*(?:dear|hello|hi|good\s+(?:morning|afternoon|evening))\s+[^\n,]{1,60},/i;
 const EMAIL_SIGNOFF_RE =
@@ -287,38 +289,65 @@ export function unwrapAccidentalProseCodeFences(text: string): string {
 
 export interface ParsedEmailDraft {
   intro: string;
+  to: string;
+  cc: string;
+  bcc: string;
   subject: string;
   body: string;
   outro: string;
   fullEmailText: string;
 }
 
+function cleanEmailText(text: string): string {
+  return (text || "")
+    .replace(MAILTO_LINK_RE, "$1")
+    .replace(INLINE_EMAIL_CITATION_RE, "")
+    .replace(/[ \t]+([.,;:!?])/g, "$1")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
 /**
- * Separates an email draft (subject + body) from optional assistant intro/outro notes
- * so emails render cleanly in normal typography with a dedicated Copy Email action.
+ * Separates an email draft (recipient headers + subject + body) from optional assistant
+ * intro/outro notes so emails render cleanly in normal typography with zero raw Markdown
+ * artifacts or leaked internal `[Source N]` citations.
  */
 export function extractEmailDraft(raw: string): ParsedEmailDraft | null {
   const cleaned = unwrapAccidentalProseCodeFences(raw || "").trim();
   if (!looksLikeEmailOrLetter(cleaned)) return null;
 
   const lines = cleaned.split("\n");
-  let subjectIdx = -1;
+  let firstHeaderIdx = -1;
+  let lastHeaderIdx = -1;
+  let to = "";
+  let cc = "";
+  let bcc = "";
   let subject = "";
 
-  for (let i = 0; i < lines.length; i++) {
-    const m = EMAIL_SUBJECT_LINE_RE.exec(lines[i].trim());
+  // Scan top header block (To / Cc / Bcc / Subject) even if mixed with blank lines.
+  for (let i = 0; i < Math.min(lines.length, 16); i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    const m = EMAIL_HEADER_LINE_RE.exec(trimmed);
     if (m) {
-      subjectIdx = i;
-      subject = m[1].replace(/\*\*$/g, "").trim();
+      const key = m[1].toLowerCase();
+      const val = cleanEmailText(m[2].replace(/^\*+|\*+$/g, "").trim());
+      if (firstHeaderIdx === -1) firstHeaderIdx = i;
+      lastHeaderIdx = i;
+      if (key === "to" && !to) to = val;
+      else if (key === "cc" && !cc) cc = val;
+      else if (key === "bcc" && !bcc) bcc = val;
+      else if (key === "subject" && !subject) subject = val;
+    } else if (firstHeaderIdx !== -1 && i > lastHeaderIdx) {
       break;
     }
   }
 
-  let bodyStart = subjectIdx >= 0 ? subjectIdx + 1 : -1;
+  let bodyStart = lastHeaderIdx >= 0 ? lastHeaderIdx + 1 : -1;
   let intro = "";
-  if (subjectIdx > 0) {
-    intro = lines.slice(0, subjectIdx).join("\n").replace(/\n-{3,}\s*$/, "").trim();
-  } else if (subjectIdx === -1) {
+  if (firstHeaderIdx > 0) {
+    intro = lines.slice(0, firstHeaderIdx).join("\n").replace(/\n-{3,}\s*$/, "").trim();
+  } else if (firstHeaderIdx === -1) {
     const salIdx = lines.findIndex((ln) => EMAIL_SALUTATION_RE.test(ln));
     if (salIdx === -1) return null;
     intro = lines.slice(0, salIdx).join("\n").replace(/\n-{3,}\s*$/, "").trim();
@@ -326,7 +355,6 @@ export function extractEmailDraft(raw: string): ParsedEmailDraft | null {
   }
 
   const remaining = lines.slice(Math.max(0, bodyStart));
-  // Trim leading blank lines or separator rules after Subject
   while (remaining.length > 0 && (!remaining[0].trim() || /^[-*_]{3,}$/.test(remaining[0].trim()))) {
     remaining.shift();
   }
@@ -351,12 +379,49 @@ export function extractEmailDraft(raw: string): ParsedEmailDraft | null {
     }
   }
 
-  const body = remaining.join("\n").trim();
+  // Remove any accidental duplicated To/Cc/Bcc/Subject lines left inside the top of body.
+  while (remaining.length > 0) {
+    const top = remaining[0].trim();
+    if (!top) {
+      remaining.shift();
+      continue;
+    }
+    const hm = EMAIL_HEADER_LINE_RE.exec(top);
+    if (hm) {
+      const k = hm[1].toLowerCase();
+      const v = cleanEmailText(hm[2].replace(/^\*+|\*+$/g, "").trim());
+      if (k === "to" && !to) to = v;
+      if (k === "cc" && !cc) cc = v;
+      if (k === "bcc" && !bcc) bcc = v;
+      if (k === "subject" && !subject) subject = v;
+      remaining.shift();
+      continue;
+    }
+    break;
+  }
+
+  const body = remaining
+    .join("\n")
+    .split("\n")
+    .map((ln) => cleanEmailText(ln).length === 0 ? "" : ln.replace(MAILTO_LINK_RE, "$1").replace(INLINE_EMAIL_CITATION_RE, "").replace(/[ \t]+([.,;:!?])/g, "$1"))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
   if (!body) return null;
-  const fullEmailText = subject ? `Subject: ${subject}\n\n${body}` : body;
+
+  const headerParts: string[] = [];
+  if (to) headerParts.push(`To: ${to}`);
+  if (cc) headerParts.push(`Cc: ${cc}`);
+  if (bcc) headerParts.push(`Bcc: ${bcc}`);
+  if (subject) headerParts.push(`Subject: ${subject}`);
+  const fullEmailText = headerParts.length > 0 ? `${headerParts.join("\n")}\n\n${body}` : body;
 
   return {
     intro,
+    to,
+    cc,
+    bcc,
     subject,
     body,
     outro,

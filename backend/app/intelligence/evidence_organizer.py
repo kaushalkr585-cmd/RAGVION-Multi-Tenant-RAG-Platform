@@ -85,7 +85,8 @@ _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _METRIC_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|k\b|x\b|ms\b|s\b|seconds?\b|minutes?\b|prs?\b|images?\b|samples?\b|checks?\b|tests?\b|agents?\b|findings?\b)", re.I)
 
 _INTENT_APPLICATION_EMAIL_RE = re.compile(
-    r"\b(?:write|draft|compose|generate|create)\b[^\n]{0,45}\b(?:email|mail|cover\s+letter|outreach|application\s+(?:email|letter|note|message))\b",
+    r"\b(?:write|draft|compose|generate|create|prepare|send)\b[^\n]{0,55}\b(?:email|mail|cover\s+letter|outreach|follow[- ]?up\s+(?:email|note|message)|referral\s+(?:email|request|message)|application\s+(?:email|letter|note|message))\b|"
+    r"\b(?:make\s+(?:it|the\s+(?:previous\s+|above\s+|last\s+)?(?:\w+\s+){0,2}(?:email|draft|letter))\s+(?:shorter|longer|more\s+natural|more\s+concise|more\s+confident|less\s+technical|more\s+technical|more\s+suitable)|reduce\s+(?:the\s+)?technical\s+details?|focus\s+more\s+on\b|add\s+[^\n]{0,80}\s+to\s+(?:my|the)\s+(?:previous\s+|last\s+)?email\b)",
     re.I,
 )
 _INTENT_COMPARE_PROJECTS_RE = re.compile(

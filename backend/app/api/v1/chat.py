@@ -3322,7 +3322,26 @@ async def chat_stream(
                         stream_kwargs["hybrid_mode"] = True
                     if allow_hybrid_fallback and "allow_hybrid_fallback" in sig_params:
                         stream_kwargs["allow_hybrid_fallback"] = True
-                    _extra_notes = [n for n in (exhaustive_context_note, section_evidence_note) if n]
+                    from app.intelligence.writing_intelligence import (
+                        build_writing_plan,
+                        build_writing_plan_directive,
+                    )
+
+                    writing_plan = build_writing_plan(
+                        sanitized_query,
+                        retrieved_chunks,
+                        history_for_generation,
+                    )
+                    writing_plan_note = (
+                        build_writing_plan_directive(writing_plan)
+                        if writing_plan.artifact_type != "none"
+                        else ""
+                    )
+                    if writing_plan.artifact_type != "none":
+                        trace.append(
+                            f"writing_plan:{writing_plan.artifact_type}:{writing_plan.recipient_category}:{writing_plan.technical_depth}"
+                        )
+                    _extra_notes = [n for n in (exhaustive_context_note, section_evidence_note, writing_plan_note) if n]
                     eff_fmt_directive = "\n\n".join([d for d in (fmt_directive, *_extra_notes) if d])
                     if eff_fmt_directive and "format_directive" in sig_params:
                         stream_kwargs["format_directive"] = eff_fmt_directive
@@ -3336,8 +3355,11 @@ async def chat_stream(
                         )
                     rag_stream_guard = UnexpectedJsonStreamGuard(enabled=True)
                     rag_streamed_any = False
+                    _raw_rag_stream = llm.generate_stream(**stream_kwargs)
+                    if writing_plan.artifact_type != "none" and writing_plan.should_omit_inline_citations:
+                        _raw_rag_stream = strip_citations_from_stream(_raw_rag_stream)
                     async for token in _iter_with_idle_timeout(
-                        llm.generate_stream(**stream_kwargs),
+                        _raw_rag_stream,
                         sse_idle_timeout_s,
                     ):
                         if await http_request.is_disconnected():

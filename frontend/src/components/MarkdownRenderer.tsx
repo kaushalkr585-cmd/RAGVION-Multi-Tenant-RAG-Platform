@@ -26,7 +26,13 @@ interface MarkdownRendererProps {
   onCitationClick?: (citation: CitationItem) => void;
   activeCitationIndex?: number | null;
   className?: string;
-  onOpenEditor?: (payload: { title?: string; content: string; contentType: "email_draft" | "formal_letter" }) => void;
+  onOpenEditor?: (payload: {
+    title?: string;
+    recipient?: string;
+    subject?: string;
+    content: string;
+    contentType: "email_draft" | "formal_letter";
+  }) => void;
 }
 
 const ENTITY_MAP: Record<string, string> = {
@@ -653,13 +659,26 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
           className="my-2 rounded-xl border border-black/[0.09] dark:border-white/[0.1] bg-black/[0.02] dark:bg-white/[0.03] px-4 py-4 sm:px-5 sm:py-5 min-w-0 max-w-full"
         >
           <div className="flex flex-wrap items-start justify-between gap-3 pb-3 mb-3.5 border-b border-black/[0.07] dark:border-white/[0.08] min-w-0">
-            <div className="min-w-0 flex-1">
-              <span className="block text-[10.5px] font-medium uppercase tracking-[0.06em] text-muted mb-1">
-                {emailDraft.subject ? "Email Draft" : "Draft"}
+            <div className="min-w-0 flex-1 space-y-1">
+              <span className="block text-[10.5px] font-medium uppercase tracking-[0.06em] text-muted">
+                {emailDraft.subject || emailDraft.to ? "Email Draft" : "Draft"}
               </span>
+              {emailDraft.to && (
+                <p className="m-0 text-[13px] leading-snug text-ink/85 [overflow-wrap:anywhere]">
+                  <span className="font-medium text-muted">To:</span>{" "}
+                  <span>{emailDraft.to}</span>
+                </p>
+              )}
+              {emailDraft.cc && (
+                <p className="m-0 text-[13px] leading-snug text-ink/80 [overflow-wrap:anywhere]">
+                  <span className="font-medium text-muted">Cc:</span>{" "}
+                  <span>{emailDraft.cc}</span>
+                </p>
+              )}
               {emailDraft.subject && (
                 <h3 className="m-0 font-sans text-[15px] sm:text-[15.5px] font-semibold leading-snug text-ink [overflow-wrap:anywhere]">
-                  Subject: {emailDraft.subject}
+                  <span className="font-medium text-muted">Subject:</span>{" "}
+                  {emailDraft.subject}
                 </h3>
               )}
             </div>
@@ -688,8 +707,10 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
                   onClick={() =>
                     onOpenEditor({
                       title: emailDraft.subject || "Email Draft",
-                      content: emailDraft.fullEmailText,
-                      contentType: emailDraft.subject ? "email_draft" : "formal_letter",
+                      recipient: emailDraft.to || undefined,
+                      subject: emailDraft.subject || undefined,
+                      content: emailDraft.body,
+                      contentType: emailDraft.subject || emailDraft.to ? "email_draft" : "formal_letter",
                     })
                   }
                   className="ragvion-btn inline-flex items-center gap-1.5 rounded-lg border border-black/[0.09] dark:border-white/[0.1] bg-paper/70 dark:bg-white/[0.04] px-2.5 py-1 text-[11.5px] font-medium text-ink/85 hover:text-ink hover:bg-stone/70 dark:hover:bg-white/[0.09] cursor-pointer"
@@ -704,9 +725,30 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
 
           <div
             data-email-body="true"
-            className="font-sans text-[15px] leading-[1.7] text-ink whitespace-pre-wrap [overflow-wrap:anywhere] min-w-0 max-w-full"
+            className="ragvion-prose font-sans text-[15px] leading-[1.7] text-ink [overflow-wrap:anywhere] min-w-0 max-w-full [&>p]:my-3 [&>p:first-child]:mt-0 [&>p:last-child]:mb-0 [&>ul]:my-2.5 [&>ol]:my-2.5"
           >
-            {emailDraft.body}
+            <ReactMarkdown
+              remarkPlugins={REMARK_PLUGINS}
+              rehypePlugins={REHYPE_PLUGINS}
+              components={{
+                pre: CodeBlockPre,
+                p: ({ children }) => <p>{children}</p>,
+                li: ({ children }) => <li>{children}</li>,
+                a: ({ href, children, ...props }) => (
+                  <a
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-ink font-medium underline underline-offset-2 hover:opacity-75 transition"
+                    {...props}
+                  >
+                    {children}
+                  </a>
+                ),
+              }}
+            >
+              {preprocessMarkdown(emailDraft.body)}
+            </ReactMarkdown>
           </div>
         </article>
 

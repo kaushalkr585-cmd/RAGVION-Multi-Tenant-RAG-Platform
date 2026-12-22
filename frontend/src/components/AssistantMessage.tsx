@@ -46,6 +46,8 @@ interface AssistantMessageProps {
   onOpenEditor?: (payload: {
     messageId: string;
     title: string;
+    recipient?: string;
+    subject?: string;
     content: string;
     contentType: ResponseContentType;
   }) => void;
@@ -279,6 +281,8 @@ export const AssistantMessage = React.memo(
                         onOpenEditor({
                           messageId: message.id,
                           title: payload.title || deriveEditorTitle(message.content, payload.contentType),
+                          recipient: payload.recipient,
+                          subject: payload.subject,
                           content: payload.content,
                           contentType: payload.contentType,
                         })

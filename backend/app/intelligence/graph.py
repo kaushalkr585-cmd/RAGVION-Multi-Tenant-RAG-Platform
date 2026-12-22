@@ -1541,6 +1541,19 @@ class RAGWorkflowOrchestrator:
             sec_brief = build_semantic_evidence_brief(chunks, classify_document_intent(query))
             if sec_brief:
                 fmt_directive = f"{fmt_directive}\n\n{sec_brief}" if fmt_directive else sec_brief
+        from app.intelligence.writing_intelligence import (
+            build_writing_plan,
+            build_writing_plan_directive,
+        )
+
+        writing_plan = build_writing_plan(query, chunks, response_history)
+        if writing_plan.artifact_type != "none":
+            wp_directive = build_writing_plan_directive(writing_plan)
+            if wp_directive:
+                fmt_directive = f"{fmt_directive}\n\n{wp_directive}" if fmt_directive else wp_directive
+                trace.append(
+                    f"writing_plan:{writing_plan.artifact_type}:{writing_plan.recipient_category}:{writing_plan.technical_depth}"
+                )
         gen_kwargs: Dict[str, Any] = {
             "query": generation_query,
             "context_chunks": chunks,

@@ -563,6 +563,8 @@ export function UnifiedAskView({
     (payload: {
       messageId: string;
       title: string;
+      recipient?: string;
+      subject?: string;
       content: string;
       contentType: import("@/lib/types").ResponseContentType;
     }) => {
@@ -575,6 +577,10 @@ export function UnifiedAskView({
       setActiveEditorDraft({
         messageId: payload.messageId,
         title: payload.title,
+        recipient: payload.recipient,
+        originalRecipient: payload.recipient,
+        subject: payload.subject,
+        originalSubject: payload.subject,
         content: payload.content,
         originalContent: payload.content,
         contentType: payload.contentType,

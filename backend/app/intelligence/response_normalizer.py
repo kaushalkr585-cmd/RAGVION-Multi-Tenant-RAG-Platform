@@ -113,10 +113,9 @@ def unwrap_accidental_prose_code_fences(text: str) -> tuple[str, bool]:
                 cleaned_lines = [ln.lstrip(" ") if ln.startswith("    ") and not ln.lstrip().startswith(("-", "*")) else ln for ln in body.strip().splitlines()]
                 unwrapped = "\n".join(cleaned_lines).strip()
                 unwrapped = re.sub(
-                    r"^(Subject\s*:\s*.+)$",
-                    r"**\1**",
+                    r"^(?:\*\*)?(Subject|To|Cc|Bcc)(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.+?)\s*(?:\*\*)?$",
+                    lambda m: f"{m.group(1).capitalize()}: {m.group(2).strip().strip('*').strip()}",
                     unwrapped,
-                    count=1,
                     flags=re.MULTILINE | re.IGNORECASE,
                 )
                 return f"\n\n{unwrapped}\n\n"
@@ -508,11 +507,29 @@ def normalize_response(
     if unwrapped_prose:
         meta["normalized"] = True
         meta["normalization_reason"] = "unwrapped_prose_code_fence"
-    meta["content_type"] = classify_content_type(
+    content_type = classify_content_type(
         trimmed,
         query=query or spec.raw_query,
         response_format="markdown",
     )
+    meta["content_type"] = content_type
+    # Strip internal `[Source N]` citations & repair malformed header Markdown on external
+    # emails/letters (preserving internal `citations` / `sources` provenance separately!).
+    if content_type in ("email_draft", "formal_letter"):
+        from app.intelligence.writing_intelligence import (
+            _EXPLICIT_CITATION_REQUEST_RE,
+            clean_external_writing_artifact,
+        )
+
+        allow_inline_cites = bool(_EXPLICIT_CITATION_REQUEST_RE.search(query or spec.raw_query or ""))
+        cleaned_ext = clean_external_writing_artifact(
+            trimmed,
+            strip_citations=not allow_inline_cites,
+        )
+        if cleaned_ext and cleaned_ext != trimmed:
+            trimmed = cleaned_ext
+            meta["normalized"] = True
+            meta["normalization_reason"] = "external_writing_cleaned"
 
     return AssistantResponse(
         content=trimmed,

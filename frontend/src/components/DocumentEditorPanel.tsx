@@ -8,6 +8,10 @@ import type { DocumentEditAction, ResponseContentType } from "@/lib/types";
 export interface EditorDraftState {
   messageId: string;
   title: string;
+  recipient?: string;
+  originalRecipient?: string;
+  subject?: string;
+  originalSubject?: string;
   content: string;
   originalContent: string;
   contentType: ResponseContentType;
@@ -26,6 +30,10 @@ export function loadEditorDraft(messageId: string): EditorDraftState | null {
     return {
       messageId,
       title: parsed.title,
+      recipient: typeof parsed.recipient === "string" ? parsed.recipient : undefined,
+      originalRecipient: typeof parsed.originalRecipient === "string" ? parsed.originalRecipient : undefined,
+      subject: typeof parsed.subject === "string" ? parsed.subject : undefined,
+      originalSubject: typeof parsed.originalSubject === "string" ? parsed.originalSubject : undefined,
       content: parsed.content,
       originalContent:
         typeof parsed.originalContent === "string" ? parsed.originalContent : parsed.content,
@@ -50,14 +58,14 @@ export function saveEditorDraft(draft: EditorDraftState): boolean {
   }
 }
 
-const AI_QUICK_ACTIONS: { action: DocumentEditAction; label: string; tone?: string }[] = [
-  { action: "improve_writing", label: "Improve writing" },
-  { action: "make_shorter", label: "Make shorter" },
-  { action: "make_longer", label: "Make longer" },
+const AI_QUICK_ACTIONS: { action: DocumentEditAction; label: string; instruction?: string; tone?: string }[] = [
+  { action: "make_shorter", label: "Shorter" },
+  { action: "custom", label: "More natural", instruction: "Rewrite to sound more natural, human, and authentic while preserving verified facts." },
+  { action: "custom", label: "Less technical", instruction: "Reduce technical jargon and architecture details for a recruiter or non-technical reader." },
+  { action: "custom", label: "More confident", instruction: "Make the tone more confident and direct without sounding arrogant or inventing claims." },
+  { action: "custom", label: "For HR", instruction: "Adapt this email for an HR recruiter: concise (120-180 words), clear purpose, 1-2 highlights." },
+  { action: "custom", label: "For Hiring Mgr", instruction: "Adapt this email for a technical hiring manager: emphasize architecture, ownership, and key verified metrics." },
   { action: "fix_grammar", label: "Fix grammar" },
-  { action: "simplify_language", label: "Simplify" },
-  { action: "make_more_professional", label: "More professional" },
-  { action: "change_tone", label: "Warmer tone", tone: "warm, polite, and approachable" },
 ];
 
 interface DocumentEditorPanelProps {
@@ -74,7 +82,10 @@ export function DocumentEditorPanel({
   onClose,
 }: DocumentEditorPanelProps) {
   const [title, setTitle] = useState(draft.title);
+  const [recipient, setRecipient] = useState(draft.recipient || "");
+  const [subject, setSubject] = useState(draft.subject || (draft.contentType === "email_draft" ? draft.title : ""));
   const [content, setContent] = useState(draft.content);
+  const isEmailDraft = draft.contentType === "email_draft";
   const [undoStack, setUndoStack] = useState<string[]>([]);
   const [redoStack, setRedoStack] = useState<string[]>([]);
   const [saveState, setSaveState] = useState<"saved" | "saving" | "unsaved">("saved");
@@ -91,6 +102,8 @@ export function DocumentEditorPanel({
     if (lastDraftIdRef.current !== draft.messageId) {
       lastDraftIdRef.current = draft.messageId;
       setTitle(draft.title);
+      setRecipient(draft.recipient || "");
+      setSubject(draft.subject || (draft.contentType === "email_draft" ? draft.title : ""));
       setContent(draft.content);
       setUndoStack([]);
       setRedoStack([]);
@@ -107,7 +120,9 @@ export function DocumentEditorPanel({
     saveTimerRef.current = setTimeout(() => {
       const next: EditorDraftState = {
         ...draft,
-        title,
+        title: isEmailDraft ? (subject || title) : title,
+        recipient: isEmailDraft ? recipient : draft.recipient,
+        subject: isEmailDraft ? subject : draft.subject,
         content,
         updatedAt: Date.now(),
       };
@@ -119,7 +134,7 @@ export function DocumentEditorPanel({
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [title, content, draft.messageId]);
+  }, [title, recipient, subject, content, draft.messageId]);
 
   const commitContent = (nextContent: string) => {
     if (nextContent === content) return;
@@ -145,8 +160,14 @@ export function DocumentEditorPanel({
   };
 
   const handleCopy = async () => {
+    const parts: string[] = [];
+    if (isEmailDraft) {
+      if (recipient.trim()) parts.push(`To: ${recipient.trim()}`);
+      if (subject.trim()) parts.push(`Subject: ${subject.trim()}`);
+    }
+    const textToCopy = parts.length > 0 ? `${parts.join("\n")}\n\n${content}` : content;
     try {
-      await navigator.clipboard.writeText(content);
+      await navigator.clipboard.writeText(textToCopy);
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
     } catch {
@@ -220,7 +241,13 @@ export function DocumentEditorPanel({
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"
-                  onClick={() => commitContent(draft.originalContent)}
+                  onClick={() => {
+                    commitContent(draft.originalContent);
+                    if (isEmailDraft) {
+                      setRecipient(draft.originalRecipient || "");
+                      setSubject(draft.originalSubject || draft.title);
+                    }
+                  }}
                   className="hover:text-ink transition cursor-pointer"
                 >
                   Restore original
@@ -278,6 +305,37 @@ export function DocumentEditorPanel({
         </div>
       </header>
 
+      {/* Separate Email Metadata Fields */}
+      {isEmailDraft && (
+        <div className="shrink-0 border-b border-[var(--border-subtle)] bg-paper/40 dark:bg-white/[0.015] px-4 sm:px-6 py-2.5 space-y-1.5">
+          <label className="flex items-center gap-2 text-[12.5px] min-w-0">
+            <span className="w-14 shrink-0 font-medium text-muted">To</span>
+            <input
+              type="text"
+              value={recipient}
+              onChange={(e) => setRecipient(e.target.value)}
+              placeholder="recipient@company.com"
+              aria-label="Email recipient"
+              className="flex-1 min-w-0 bg-transparent text-[13px] text-ink outline-none placeholder:text-muted/60"
+            />
+          </label>
+          <label className="flex items-center gap-2 text-[12.5px] min-w-0">
+            <span className="w-14 shrink-0 font-medium text-muted">Subject</span>
+            <input
+              type="text"
+              value={subject}
+              onChange={(e) => {
+                setSubject(e.target.value);
+                setTitle(e.target.value);
+              }}
+              placeholder="Email subject"
+              aria-label="Email subject"
+              className="flex-1 min-w-0 bg-transparent text-[13px] font-medium text-ink outline-none placeholder:text-muted/60"
+            />
+          </label>
+        </div>
+      )}
+
       {/* Editable Document Surface */}
       <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-5">
         <textarea
@@ -305,7 +363,7 @@ export function DocumentEditorPanel({
               key={item.label}
               type="button"
               disabled={aiBusy}
-              onClick={() => void handleAiEdit(item.action, { tone: item.tone })}
+              onClick={() => void handleAiEdit(item.action, { instruction: item.instruction, tone: item.tone })}
               className="ragvion-btn rounded-full border border-black/[0.09] dark:border-white/[0.1] bg-alabaster px-2.5 py-1 text-[11.5px] font-medium text-ink/80 hover:text-ink hover:border-black/25 dark:hover:border-white/25 disabled:opacity-45 cursor-pointer"
             >
               {item.label}
