@@ -399,7 +399,7 @@ def _persist_chat_exchange(
     response_format: Optional[str] = None,
     response_intent: Optional[str] = None,
     quality_evaluation: Optional[Dict[str, Any]] = None,
-) -> None:
+) -> tuple[str, str]:
     prompt_toks = max(1, len(user_message) // 4)
     comp_toks = max(1, len(assistant_message) // 4)
     g_payload = dict(guardrails) if guardrails else {}
@@ -448,38 +448,41 @@ def _persist_chat_exchange(
         if user_index is not None:
             for later_row in ordered_rows[user_index + 1 :]:
                 db.delete(later_row)
+        persisted_user_row = user_row
     else:
-        db.add(
-            MessageRecord(
-                conversation_id=conv.id,
-                owner_id=conv.owner_id,
-                role="user",
-                content=user_message,
-                created_at=exchange_time,
-            )
-        )
-    db.add(
-        MessageRecord(
+        persisted_user_row = MessageRecord(
             conversation_id=conv.id,
             owner_id=conv.owner_id,
-            role="assistant",
-            content=assistant_message,
-            sources_json=sources,
-            citations_json=citations,
-            guardrails_json=g_payload,
-            strategy_used=strategy_used,
-            variant_name=variant_name,
-            prompt_tokens=prompt_toks,
-            completion_tokens=comp_toks,
-            latency_ms=round(latency_ms, 2),
-            trace_id=trace_id,
-            created_at=exchange_time + timedelta(microseconds=1),
+            role="user",
+            content=user_message,
+            created_at=exchange_time,
         )
+        db.add(persisted_user_row)
+    persisted_assistant_row = MessageRecord(
+        conversation_id=conv.id,
+        owner_id=conv.owner_id,
+        role="assistant",
+        content=assistant_message,
+        sources_json=sources,
+        citations_json=citations,
+        guardrails_json=g_payload,
+        strategy_used=strategy_used,
+        variant_name=variant_name,
+        prompt_tokens=prompt_toks,
+        completion_tokens=comp_toks,
+        latency_ms=round(latency_ms, 2),
+        trace_id=trace_id,
+        created_at=exchange_time + timedelta(microseconds=1),
     )
+    db.add(persisted_assistant_row)
+    db.flush()
+    persisted_user_id = str(persisted_user_row.id)
+    persisted_assistant_id = str(persisted_assistant_row.id)
     if conv.title == "New Conversation" and user_message.strip():
         conv.title = user_message.strip()[:72]
     conv.updated_at = datetime.now(timezone.utc)
     db.commit()
+    return persisted_user_id, persisted_assistant_id
 
 
 @router.get(
@@ -3733,12 +3736,14 @@ async def chat_stream(
                 response_type=resp_type,
                 general_ai_leak_detected=general_ai_leak_detected,
             )
+            persisted_user_msg_id: Optional[str] = None
+            persisted_assistant_msg_id: Optional[str] = None
             with SessionLocal() as bg_db:
                 c_row = (
                     bg_db.query(Conversation).filter(Conversation.id == conv_id).first()
                 )
                 if c_row:
-                    _persist_chat_exchange(
+                    persisted_user_msg_id, persisted_assistant_msg_id = _persist_chat_exchange(
                         bg_db,
                         c_row,
                         sanitized_query,
@@ -3848,6 +3853,8 @@ async def chat_stream(
             metadata_payload = json.dumps(
                 {
                     "conversation_id": conv_id,
+                    "user_message_id": persisted_user_msg_id,
+                    "assistant_message_id": persisted_assistant_msg_id,
                     "trace_id": trace_id,
                     "request_id": request_id,
                     "model": llm.model,

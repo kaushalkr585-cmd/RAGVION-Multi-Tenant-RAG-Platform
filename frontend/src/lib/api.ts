@@ -7,6 +7,10 @@ import {
   ChatHistoryItem,
   ChatResponse,
   ChunkingStrategy,
+  CrawlCollection,
+  CrawlJob,
+  CrawlMode,
+  CrawlPage,
   DocumentEditRequest,
   DocumentEditResponse,
   DocumentPreviewResponse,
@@ -17,6 +21,13 @@ import {
   EvaluationHistoryStats,
   EvaluationSample,
   ExperimentReport,
+  GitHubBatchImportResponse,
+  GitHubConnectorStatus,
+  GitHubRepoListResponse,
+  GitHubTreeResponse,
+  NotionBatchImportResponse,
+  NotionConnectorStatus,
+  NotionPageListResponse,
   GoogleDriveConnectorStatus,
   GoogleDriveFile,
   GoogleDriveListResponse,
@@ -26,6 +37,7 @@ import {
   QueryMode,
   RagvionPreferences,
   RetrievalStrategy,
+  StartCrawlResponse,
   TraceRecord,
   UserAccountState,
   WorkspaceItem,
@@ -461,7 +473,23 @@ export async function listDocuments(workspaceId?: string): Promise<ManagedDocume
     filename: r.filename,
     fileType: r.file_type,
     fileSizeBytes: r.file_size_bytes || 0,
-    source: r.source === "google_drive" ? "google_drive" : "local",
+    source:
+      r.source === "google_drive"
+        ? "google_drive"
+        : r.source === "github"
+        ? "github"
+        : r.source === "notion"
+        ? "notion"
+        : r.source === "web"
+        ? "web"
+        : "local",
+    sourceUrl: r.source_url ?? null,
+    canonicalUrl: r.canonical_url ?? null,
+    pageTitle: r.page_title ?? null,
+    crawlCollectionId: r.crawl_collection_id ?? null,
+    fetchedAt: r.fetched_at ?? null,
+    lastModified: r.last_modified ?? null,
+    extractionStatus: r.extraction_status ?? null,
     totalChunks: r.total_chunks || r.chunk_count || 0,
     processedChunks: r.processed_chunks ?? 0,
     selected: r.status === "completed",
@@ -1298,6 +1326,304 @@ export async function batchImportGoogleDriveFiles(params: {
     }),
   }, true, 180000);
   return parseJsonOrThrow(res, "Google Drive batch import failed");
+}
+
+// ---------- GitHub Repository Connector ----------
+
+export async function getGitHubStatus(): Promise<GitHubConnectorStatus> {
+  const res = await apiFetch("/connectors/github/status");
+  return parseJsonOrThrow(res, "Failed to load GitHub connector status");
+}
+
+export async function getGitHubOAuthUrl(): Promise<{
+  auth_url: string;
+  install_url: string;
+  state: string;
+  mode: "live" | "mock";
+}> {
+  const res = await apiFetch("/connectors/github/oauth/url");
+  return parseJsonOrThrow(res, "Failed to start GitHub connection");
+}
+
+export async function completeGitHubOAuthCallback(params: {
+  code: string;
+  state: string;
+  installation_id?: string;
+}): Promise<GitHubConnectorStatus> {
+  const res = await apiFetch("/connectors/github/oauth/callback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  return parseJsonOrThrow(res, "Failed to complete GitHub connection");
+}
+
+export async function disconnectGitHub(): Promise<GitHubConnectorStatus> {
+  const res = await apiFetch("/connectors/github/disconnect", { method: "POST" });
+  return parseJsonOrThrow(res, "Failed to disconnect GitHub");
+}
+
+export async function listGitHubRepos(search = ""): Promise<GitHubRepoListResponse> {
+  const qs = search.trim() ? `?search=${encodeURIComponent(search.trim())}` : "";
+  const res = await apiFetch(`/connectors/github/repos${qs}`);
+  return parseJsonOrThrow(res, "Failed to list GitHub repositories");
+}
+
+export async function listGitHubRepoTree(params: {
+  repo: string;
+  branch?: string;
+  search?: string;
+  category?: string;
+  workspaceId?: string;
+}): Promise<GitHubTreeResponse> {
+  const qs = new URLSearchParams({ repo: params.repo });
+  if (params.branch) qs.set("branch", params.branch);
+  if (params.search?.trim()) qs.set("search", params.search.trim());
+  if (params.category) qs.set("category", params.category);
+  if (params.workspaceId) qs.set("workspace_id", params.workspaceId);
+  const res = await apiFetch(`/connectors/github/tree?${qs.toString()}`);
+  return parseJsonOrThrow(res, "Failed to load repository files");
+}
+
+export async function importGitHubFiles(params: {
+  repo: string;
+  branch?: string;
+  paths: string[];
+  workspaceId?: string;
+  strategy?: ChunkingStrategy;
+}): Promise<GitHubBatchImportResponse> {
+  const res = await apiFetch(
+    "/connectors/github/import",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        repo: params.repo,
+        branch: params.branch || null,
+        paths: params.paths,
+        workspace_id: params.workspaceId || null,
+        strategy: params.strategy || "recursive",
+      }),
+    },
+    true,
+    180000
+  );
+  return parseJsonOrThrow(res, "GitHub file import failed");
+}
+
+export async function syncGitHubRepo(params: {
+  repo: string;
+  branch?: string;
+  workspaceId?: string;
+  fullResync?: boolean;
+  strategy?: ChunkingStrategy;
+}): Promise<GitHubBatchImportResponse> {
+  const res = await apiFetch(
+    "/connectors/github/sync",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        repo: params.repo,
+        branch: params.branch || null,
+        workspace_id: params.workspaceId || null,
+        full_resync: Boolean(params.fullResync),
+        strategy: params.strategy || "recursive",
+      }),
+    },
+    true,
+    180000
+  );
+  return parseJsonOrThrow(res, "GitHub repository sync failed");
+}
+
+// ---------- Notion Public OAuth Connector ----------
+
+export async function getNotionStatus(): Promise<NotionConnectorStatus> {
+  const res = await apiFetch("/connectors/notion/status");
+  return parseJsonOrThrow(res, "Failed to load Notion connector status");
+}
+
+export async function getNotionOAuthUrl(): Promise<{
+  auth_url: string;
+  redirect_uri: string;
+  state: string;
+  mode: "live" | "mock";
+}> {
+  const res = await apiFetch("/connectors/notion/oauth/url");
+  return parseJsonOrThrow(res, "Failed to start Notion connection");
+}
+
+export async function completeNotionOAuthCallback(params: {
+  code: string;
+  state: string;
+}): Promise<NotionConnectorStatus> {
+  const res = await apiFetch("/connectors/notion/oauth/callback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  return parseJsonOrThrow(res, "Failed to complete Notion connection");
+}
+
+export async function disconnectNotion(): Promise<NotionConnectorStatus> {
+  const res = await apiFetch("/connectors/notion/disconnect", { method: "POST" });
+  return parseJsonOrThrow(res, "Failed to disconnect Notion");
+}
+
+export async function listNotionPages(params?: {
+  search?: string;
+  objectType?: string;
+  workspaceId?: string;
+}): Promise<NotionPageListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.search) qs.set("search", params.search);
+  if (params?.objectType) qs.set("object_type", params.objectType);
+  if (params?.workspaceId) qs.set("workspace_id", params.workspaceId);
+  const query = qs.toString();
+  const res = await apiFetch(`/connectors/notion/pages${query ? `?${query}` : ""}`);
+  return parseJsonOrThrow(res, "Failed to load Notion pages");
+}
+
+export async function importNotionPages(params: {
+  pageIds: string[];
+  workspaceId?: string;
+  strategy?: ChunkingStrategy;
+}): Promise<NotionBatchImportResponse> {
+  const res = await apiFetch(
+    "/connectors/notion/import",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        page_ids: params.pageIds,
+        workspace_id: params.workspaceId || null,
+        strategy: params.strategy || "recursive",
+      }),
+    },
+    true,
+    180000
+  );
+  return parseJsonOrThrow(res, "Notion page import failed");
+}
+
+export async function syncNotionWorkspace(params?: {
+  pageIds?: string[];
+  workspaceId?: string;
+  fullResync?: boolean;
+  strategy?: ChunkingStrategy;
+}): Promise<NotionBatchImportResponse> {
+  const res = await apiFetch(
+    "/connectors/notion/sync",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        page_ids: params?.pageIds || null,
+        workspace_id: params?.workspaceId || null,
+        full_resync: Boolean(params?.fullResync),
+        strategy: params?.strategy || "recursive",
+      }),
+    },
+    true,
+    180000
+  );
+  return parseJsonOrThrow(res, "Notion sync failed");
+}
+
+// ---------- Web Knowledge Crawler ----------
+
+export async function startWebCrawl(params: {
+  url: string;
+  mode: CrawlMode;
+  name?: string;
+  workspaceId?: string;
+  maxPages?: number;
+  maxDepth?: number;
+  respectRobots?: boolean;
+  chunkingStrategy?: ChunkingStrategy;
+}): Promise<StartCrawlResponse> {
+  const res = await apiFetch("/crawler/crawl", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      url: params.url.trim(),
+      mode: params.mode,
+      name: params.name?.trim() || null,
+      workspace_id: params.workspaceId || null,
+      max_pages: params.maxPages ?? 100,
+      max_depth: params.maxDepth ?? 3,
+      respect_robots: params.respectRobots ?? true,
+      chunking_strategy: params.chunkingStrategy || "recursive",
+    }),
+  });
+  return parseJsonOrThrow(res, "Failed to start web crawl");
+}
+
+export async function getCrawlJobStatus(jobId: string): Promise<CrawlJob> {
+  const res = await apiFetch(`/crawler/jobs/${encodeURIComponent(jobId)}`);
+  return parseJsonOrThrow(res, "Failed to load crawl job status");
+}
+
+export async function cancelCrawlJob(jobId: string): Promise<CrawlJob> {
+  const res = await apiFetch(`/crawler/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: "POST",
+  });
+  return parseJsonOrThrow(res, "Failed to cancel crawl job");
+}
+
+export async function listCrawlCollections(workspaceId?: string): Promise<CrawlCollection[]> {
+  const qs = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : "";
+  const res = await apiFetch(`/crawler/collections${qs}`);
+  return parseJsonOrThrow(res, "Failed to load web crawl collections");
+}
+
+export async function listCrawlCollectionPages(
+  collectionId: string,
+  statusFilter?: string
+): Promise<CrawlPage[]> {
+  const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
+  const res = await apiFetch(`/crawler/collections/${encodeURIComponent(collectionId)}/pages${qs}`);
+  return parseJsonOrThrow(res, "Failed to load crawled pages");
+}
+
+export async function recrawlCollection(
+  collectionId: string,
+  options?: {
+    retryFailedOnly?: boolean;
+    maxPages?: number;
+    maxDepth?: number;
+    respectRobots?: boolean;
+    chunkingStrategy?: ChunkingStrategy;
+  }
+): Promise<StartCrawlResponse> {
+  const res = await apiFetch(`/crawler/collections/${encodeURIComponent(collectionId)}/recrawl`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      retry_failed_only: Boolean(options?.retryFailedOnly),
+      max_pages: options?.maxPages ?? null,
+      max_depth: options?.maxDepth ?? null,
+      respect_robots: options?.respectRobots ?? null,
+      chunking_strategy: options?.chunkingStrategy ?? null,
+    }),
+  });
+  return parseJsonOrThrow(res, "Failed to start re-crawl");
+}
+
+export async function deleteCrawlPage(collectionId: string, pageId: string): Promise<void> {
+  const res = await apiFetch(
+    `/crawler/collections/${encodeURIComponent(collectionId)}/pages/${encodeURIComponent(pageId)}`,
+    { method: "DELETE" }
+  );
+  await parseJsonOrThrow(res, "Failed to delete crawled page");
+}
+
+export async function deleteCrawlCollection(collectionId: string): Promise<void> {
+  const res = await apiFetch(`/crawler/collections/${encodeURIComponent(collectionId)}`, {
+    method: "DELETE",
+  });
+  await parseJsonOrThrow(res, "Failed to delete crawl collection");
 }
 
 // ---------- Evaluation, Observability & A/B Lab ----------

@@ -876,6 +876,33 @@ class OutputGuardrail:
                             claim_failed_indices = []
                             best_score = max(best_score, union_sc)
 
+                    # Cross-chunk synthesis rescue: when the LLM cited a genuinely relevant chunk
+                    # (score >= 0.30, zero numeric/unit/negation/NLI failures) while combining facts
+                    # from additional retrieved chunks in context, verify against all retrieved chunks
+                    # so accurate multi-chunk answers aren't falsely downgraded to insufficient evidence.
+                    if (
+                        not claim_supported_indices
+                        and len(chunks) > len(sent_valid)
+                        and best_score >= 0.30
+                        and not any(
+                            "number" in r
+                            or "negation" in r
+                            or "unit_mismatch" in r
+                            or "nli_contradiction" in r
+                            for r in failure_reasons
+                        )
+                    ):
+                        ctx_ok, ctx_sc, _ = self._verify_claim_against_texts(
+                            claim_clean=claim_clean,
+                            target_texts=[ch.text or "" for ch in chunks],
+                            query=query,
+                            verified_query_nums=verified_query_nums,
+                        )
+                        if ctx_ok:
+                            claim_supported_indices = list(sent_valid)
+                            claim_failed_indices = []
+                            best_score = max(best_score, ctx_sc)
+
                     if claim_supported_indices:
                         supported_claims_count += 1
                         entailed_source_indices.update(claim_supported_indices)

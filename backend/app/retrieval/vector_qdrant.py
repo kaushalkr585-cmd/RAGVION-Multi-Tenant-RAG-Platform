@@ -351,6 +351,9 @@ class QdrantVectorStore:
                 "filename": chunk.metadata.get("filename", "unknown"),
                 "file_type": chunk.metadata.get("file_type", ""),
                 "source_type": chunk.metadata.get("source_type") or chunk.metadata.get("source", "local"),
+                "source_url": chunk.metadata.get("source_url"),
+                "page_title": chunk.metadata.get("page_title"),
+                "crawl_collection_id": chunk.metadata.get("crawl_collection_id"),
                 "created_at": chunk.metadata.get("created_at") or datetime.now(timezone.utc).isoformat(),
                 "sha256": chunk.metadata.get("sha256", ""),
             }
@@ -450,6 +453,10 @@ class QdrantVectorStore:
                     page_number=payload.get("page_number"),
                     chunk_index=payload.get("chunk_index", 0),
                     retrieval_method="dense",
+                    source_url=payload.get("source_url"),
+                    page_title=payload.get("page_title"),
+                    source_type=payload.get("source_type"),
+                    crawl_collection_id=payload.get("crawl_collection_id"),
                 )
             )
         return retrieved

@@ -66,6 +66,11 @@ from app.services.ingestion_progress import (
     publish_document_progress,
 )
 from app.services.ingestion_worker import signal_ingestion_worker
+from app.services.unified_ingestion import (
+    create_ingestion_job,
+    find_active_job_for_document,
+    request_cancel_ingestion_job,
+)
 from app.services.document_preview import (
     build_document_preview,
     guess_media_type,
@@ -313,6 +318,22 @@ async def upload_document(
 
     if async_process:
         job_row = enqueue_document_ingestion_job(db, doc_row, idempotency_key=clean_idem)
+        create_ingestion_job(
+            owner_id=current_user.id,
+            workspace_id=resolved_ws,
+            source_type="local",
+            source_name=filename,
+            source_ref_id=doc_row.id,
+            document_id=doc_row.id,
+            chunking_strategy=strategy,
+            embedding_model=getattr(embedder, "model_name", None) or settings.EMBEDDING_MODEL_NAME,
+            total_bytes=file_size,
+            files_total=1,
+            message="Document received on server. Queued for processing...",
+            status="queued",
+            current_stage="receiving",
+            db=db,
+        )
         publish_document_progress(
             scope_key=f"user:{current_user.id}",
             document_id=doc_row.id,
@@ -541,6 +562,9 @@ async def cancel_document_ingestion(
         message="Ingestion cancelled by user.",
         error_details="Ingestion cancelled by user.",
     )
+    active_unified_id = find_active_job_for_document(doc_row.id, current_user.id)
+    if active_unified_id:
+        request_cancel_ingestion_job(active_unified_id, current_user.id)
 
     if was_queued:
         try:
@@ -679,6 +703,22 @@ async def rechunk_document(
 
     if async_process:
         job_row = enqueue_document_ingestion_job(db, doc_row)
+        create_ingestion_job(
+            owner_id=current_user.id,
+            workspace_id=doc_row.workspace_id,
+            source_type="local",
+            source_name=doc_row.filename,
+            source_ref_id=doc_row.id,
+            document_id=doc_row.id,
+            chunking_strategy=doc_row.chunking_strategy,
+            embedding_model=getattr(embedder, "model_name", None) or get_settings().EMBEDDING_MODEL_NAME,
+            total_bytes=doc_row.file_size_bytes or None,
+            files_total=1,
+            message="Queued for re-chunking...",
+            status="queued",
+            current_stage="receiving",
+            db=db,
+        )
         signal_ingestion_worker()
         payload = IngestionResponse(
             document_id=doc_row.id,
@@ -754,6 +794,22 @@ async def retry_document_ingestion(
 
     if async_process:
         job_row = enqueue_document_ingestion_job(db, doc_row)
+        create_ingestion_job(
+            owner_id=current_user.id,
+            workspace_id=doc_row.workspace_id,
+            source_type="local",
+            source_name=doc_row.filename,
+            source_ref_id=doc_row.id,
+            document_id=doc_row.id,
+            chunking_strategy=doc_row.chunking_strategy,
+            embedding_model=getattr(embedder, "model_name", None) or get_settings().EMBEDDING_MODEL_NAME,
+            total_bytes=doc_row.file_size_bytes or None,
+            files_total=1,
+            message="Queued for retry...",
+            status="queued",
+            current_stage="receiving",
+            db=db,
+        )
         signal_ingestion_worker()
         payload = IngestionResponse(
             document_id=doc_row.id,

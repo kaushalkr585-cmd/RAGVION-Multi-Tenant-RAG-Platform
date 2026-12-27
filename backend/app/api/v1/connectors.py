@@ -61,6 +61,11 @@ from app.services.document_ingestion import (
     resolve_user_workspace,
     save_raw_file,
 )
+from app.services.unified_ingestion import (
+    create_ingestion_job,
+    is_job_cancel_requested,
+    update_ingestion_job,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/connectors/gdrive", tags=["Google Drive Connector"])
@@ -599,11 +604,35 @@ def _sync_single_drive_file(
     embedder: FastEmbedBGEProvider,
     vector_store: QdrantVectorStore,
     bm25_index: BM25Index,
+    unified_job_id: Optional[str] = None,
+    file_index: int = 0,
+    files_total: int = 1,
+    prior_chunks: int = 0,
 ) -> GoogleDriveImportResult:
     from app.services.ingestion_progress import publish_document_progress
 
     progress_doc_id = f"gdrive:{drive_file_id}"
     scope_key = f"user:{owner_id}"
+    owns_unified_job = False
+    resolved_unified_job_id = unified_job_id
+    embedding_model_name = getattr(embedder, "model_name", None) or get_settings().EMBEDDING_MODEL_NAME
+    if resolved_unified_job_id is None:
+        u_job = create_ingestion_job(
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            source_type="google_drive",
+            source_name=drive_file_id,
+            source_ref_id=drive_file_id,
+            chunking_strategy=strategy,
+            embedding_model=embedding_model_name,
+            files_total=1,
+            message="Downloading from Google Drive...",
+            status="running",
+            current_stage="receiving",
+            is_indeterminate=True,
+        )
+        resolved_unified_job_id = u_job["id"]
+        owns_unified_job = True
 
     def _on_drive_download_progress(loaded: int, total: Optional[int], fname: str) -> None:
         pct = int(round((max(0, loaded) / total) * 100)) if (total and total > 0) else None
@@ -623,6 +652,19 @@ def _sync_single_drive_file(
                 f"Downloading from Google Drive ({pct}%)..."
                 if pct is not None
                 else "Downloading from Google Drive..."
+            ),
+        )
+        update_ingestion_job(
+            resolved_unified_job_id,
+            stage="receiving",
+            stage_fraction=((file_index + (pct / 100.0)) / max(1, files_total)) if pct is not None else None,
+            is_indeterminate=(pct is None),
+            loaded_bytes=loaded,
+            total_bytes=total,
+            message=(
+                f"Downloading {fname or drive_file_id} ({pct}%)..."
+                if pct is not None
+                else f"Downloading {fname or drive_file_id}..."
             ),
         )
 
@@ -652,6 +694,18 @@ def _sync_single_drive_file(
             if drive_modified_time and existing.drive_modified_time != drive_modified_time:
                 existing.drive_modified_time = drive_modified_time
                 db.commit()
+            if owns_unified_job:
+                update_ingestion_job(
+                    resolved_unified_job_id,
+                    status="completed",
+                    stage="completed",
+                    files_processed=1,
+                    files_skipped=1,
+                    total_chunks=int(existing.chunk_count or 0),
+                    message=f"'{filename}' is unchanged since last sync.",
+                    item_update={"key": drive_file_id, "name": filename, "status": "skipped", "document_id": existing.id, "chunks": int(existing.chunk_count or 0)},
+                    force=True,
+                )
             return GoogleDriveImportResult(
                 file_id=drive_file_id,
                 filename=filename,
@@ -716,6 +770,37 @@ def _sync_single_drive_file(
             message="Document received on server.",
         )
 
+        def _drive_hook(evt: Dict[str, Any]) -> None:
+            st = evt.get("stage") or "extraction"
+            if st in ("completed", "failed", "cancelled") and not owns_unified_job:
+                return
+            frac = float(evt.get("fraction") or 0.5)
+            agg_frac = frac if owns_unified_job else (file_index + frac) / max(1, files_total)
+            file_chunks = int(evt.get("total_chunks") or 0)
+            file_emb = int(evt.get("embeddings_generated") or 0)
+            file_vec = int(evt.get("indexed_vectors") or 0)
+            update_ingestion_job(
+                resolved_unified_job_id,
+                stage=st,
+                stage_fraction=agg_frac,
+                is_indeterminate=False,
+                document_id=doc_id,
+                message=(
+                    f"{filename}: {evt.get('message') or st}"
+                    if not owns_unified_job
+                    else evt.get("message")
+                ),
+                pages_processed=evt.get("pages_processed"),
+                total_pages=evt.get("total_pages"),
+                total_chunks=prior_chunks + file_chunks,
+                embeddings_generated=prior_chunks + file_emb,
+                embedding_batch=int(evt.get("embedding_batch") or 0),
+                total_embedding_batches=int(evt.get("total_embedding_batches") or 0),
+                indexed_vectors=prior_chunks + file_vec,
+                total_vectors=prior_chunks + file_chunks,
+                item_update={"key": drive_file_id, "name": filename, "status": "processing", "stage": st, "document_id": doc_id},
+            )
+
         resp, err = process_document_lifecycle(
             doc_id=doc_id,
             file_bytes=file_bytes,
@@ -723,8 +808,19 @@ def _sync_single_drive_file(
             embedder=embedder,
             vector_store=vector_store,
             bm25_index=bm25_index,
+            progress_hook=_drive_hook,
         )
         if err or not resp:
+            if owns_unified_job:
+                update_ingestion_job(
+                    resolved_unified_job_id,
+                    status="failed",
+                    files_processed=1,
+                    files_failed=1,
+                    error_message=err or "Processing failed.",
+                    item_update={"key": drive_file_id, "name": filename, "status": "failed", "document_id": doc_id, "error": err or "Processing failed."},
+                    force=True,
+                )
             publish_document_progress(
                 scope_key=scope_key,
                 document_id=progress_doc_id,
@@ -743,6 +839,22 @@ def _sync_single_drive_file(
                 filename=filename,
                 status="error",
                 error_message=err or "Processing failed.",
+            )
+        if owns_unified_job:
+            update_ingestion_job(
+                resolved_unified_job_id,
+                status="completed",
+                stage="completed",
+                document_id=doc_id,
+                files_processed=1,
+                files_succeeded=1,
+                total_chunks=resp.total_chunks,
+                embeddings_generated=resp.total_chunks,
+                indexed_vectors=resp.indexed_chunks,
+                total_vectors=resp.total_chunks,
+                message=f"Imported '{filename}' ({resp.total_chunks} chunks).",
+                item_update={"key": drive_file_id, "name": filename, "status": "completed", "document_id": doc_id, "chunks": resp.total_chunks},
+                force=True,
             )
         publish_document_progress(
             scope_key=scope_key,
@@ -765,6 +877,16 @@ def _sync_single_drive_file(
             ingestion=resp,
         )
     except Exception as e:
+        if owns_unified_job:
+            update_ingestion_job(
+                resolved_unified_job_id,
+                status="failed",
+                files_processed=1,
+                files_failed=1,
+                error_message=str(e),
+                item_update={"key": drive_file_id, "name": drive_file_id, "status": "failed", "error": str(e)},
+                force=True,
+            )
         publish_document_progress(
             scope_key=scope_key,
             document_id=progress_doc_id,
@@ -936,7 +1058,27 @@ async def sync_google_drive(
         drive_row.last_sync_status = "processing"
         db.commit()
 
-    for f in files_to_process:
+    sync_job = create_ingestion_job(
+        owner_id=current_user.id,
+        workspace_id=ws_id,
+        source_type="google_drive",
+        source_name=f"Google Drive Sync ({len(files_to_process)} files)",
+        source_ref_id=target_folder or "root",
+        chunking_strategy=request.strategy,
+        embedding_model=getattr(embedder, "model_name", None) or settings.EMBEDDING_MODEL_NAME,
+        files_total=len(files_to_process),
+        message=f"Discovered {len(files_to_process)} Drive file(s).",
+        status="running",
+        current_stage="receiving",
+    )
+    sync_job_id = sync_job["id"]
+    running_chunks = 0
+    sync_cancelled = False
+
+    for file_idx, f in enumerate(files_to_process):
+        if is_job_cancel_requested(sync_job_id):
+            sync_cancelled = True
+            break
         if not f.is_supported:
             results.append(
                 GoogleDriveImportResult(
@@ -945,6 +1087,12 @@ async def sync_google_drive(
                     status="skipped",
                     error_message="Unsupported file type",
                 )
+            )
+            update_ingestion_job(
+                sync_job_id,
+                files_processed=file_idx + 1,
+                files_skipped=sum(1 for r in results if r.status == "skipped"),
+                item_update={"key": f.id, "name": f.name, "status": "skipped", "error": "Unsupported file type"},
             )
             continue
 
@@ -963,32 +1111,86 @@ async def sync_google_drive(
                     error_message="Unchanged timestamp since last sync.",
                 )
             )
+            update_ingestion_job(
+                sync_job_id,
+                files_processed=file_idx + 1,
+                files_skipped=sum(1 for r in results if r.status == "skipped"),
+                item_update={"key": f.id, "name": f.name, "status": "skipped", "chunks": int(existing_doc.chunk_count or 0)},
+            )
             continue
 
         drive_row.last_sync_status = "indexing"
-        results.append(
-            _sync_single_drive_file(
-                db=db,
-                owner_id=current_user.id,
-                workspace_id=ws_id,
-                drive_file_id=f.id,
-                drive_modified_time=f.modified_time,
-                strategy=request.strategy,
-                chunk_size=eff_chunk_size,
-                chunk_overlap=eff_chunk_overlap,
-                client=client,
-                credentials=creds,
-                ingestion=ingestion,
-                embedder=embedder,
-                vector_store=vector_store,
-                bm25_index=bm25_index,
-            )
+        res_item = _sync_single_drive_file(
+            db=db,
+            owner_id=current_user.id,
+            workspace_id=ws_id,
+            drive_file_id=f.id,
+            drive_modified_time=f.modified_time,
+            strategy=request.strategy,
+            chunk_size=eff_chunk_size,
+            chunk_overlap=eff_chunk_overlap,
+            client=client,
+            credentials=creds,
+            ingestion=ingestion,
+            embedder=embedder,
+            vector_store=vector_store,
+            bm25_index=bm25_index,
+            unified_job_id=sync_job_id,
+            file_index=file_idx,
+            files_total=max(1, len(files_to_process)),
+            prior_chunks=running_chunks,
+        )
+        results.append(res_item)
+        if res_item.ingestion is not None:
+            running_chunks += int(res_item.ingestion.total_chunks or 0)
+        update_ingestion_job(
+            sync_job_id,
+            files_processed=file_idx + 1,
+            files_succeeded=sum(1 for r in results if r.status == "success"),
+            files_skipped=sum(1 for r in results if r.status == "skipped"),
+            files_failed=sum(1 for r in results if r.status == "error"),
+            total_chunks=running_chunks,
+            embeddings_generated=running_chunks,
+            indexed_vectors=running_chunks,
+            total_vectors=running_chunks,
+            item_update={
+                "key": f.id,
+                "name": res_item.filename or f.name,
+                "status": "completed" if res_item.status == "success" else ("skipped" if res_item.status == "skipped" else "failed"),
+                "chunks": int(res_item.ingestion.total_chunks or 0) if res_item.ingestion else 0,
+                "error": res_item.error_message,
+            },
         )
 
     batch = _aggregate_batch_response(results)
     imported_count = sum(1 for r in results if r.status == "success")
     skipped_count = sum(1 for r in results if r.status == "skipped")
     failed_count = sum(1 for r in results if r.status == "error")
+
+    final_sync_status = (
+        "cancelled"
+        if sync_cancelled
+        else ("failed" if failed_count > 0 and imported_count == 0 and skipped_count == 0 else ("partially_completed" if failed_count > 0 else "completed"))
+    )
+    update_ingestion_job(
+        sync_job_id,
+        status=final_sync_status,
+        stage="cancelled" if sync_cancelled else "finalizing",
+        files_processed=len(results),
+        files_succeeded=imported_count,
+        files_skipped=skipped_count,
+        files_failed=failed_count,
+        total_chunks=batch.total_chunks_created,
+        embeddings_generated=batch.total_chunks_created,
+        indexed_vectors=batch.total_chunks_created,
+        total_vectors=batch.total_chunks_created,
+        message=(
+            f"Sync cancelled ({imported_count} indexed, {skipped_count} skipped)."
+            if sync_cancelled
+            else f"Synced {imported_count} indexed, {skipped_count} unchanged, {failed_count} failed ({batch.total_chunks_created} chunks)."
+        ),
+        force=True,
+    )
 
     if failed_count > 0 and imported_count == 0 and skipped_count == 0:
         drive_row.last_sync_status = "failed"
@@ -1114,28 +1316,91 @@ async def batch_import_drive_files(
         target_ids = [f.id for f in files if f.is_supported]
         mod_map = {f.id: f.modified_time for f in files}
 
+    batch_job = create_ingestion_job(
+        owner_id=current_user.id,
+        workspace_id=ws_id,
+        source_type="google_drive",
+        source_name=f"Google Drive Import ({len(target_ids)} files)",
+        source_ref_id=request.folder_id or "batch",
+        chunking_strategy=request.strategy,
+        embedding_model=getattr(embedder, "model_name", None) or settings.EMBEDDING_MODEL_NAME,
+        files_total=len(target_ids),
+        message=f"Importing {len(target_ids)} Google Drive file(s)...",
+        status="running",
+        current_stage="receiving",
+    )
+    batch_job_id = batch_job["id"]
+    batch_chunks = 0
+    batch_cancelled = False
+
     results: List[GoogleDriveImportResult] = []
-    for fid in target_ids:
-        results.append(
-            _sync_single_drive_file(
-                db=db,
-                owner_id=current_user.id,
-                workspace_id=ws_id,
-                drive_file_id=fid,
-                drive_modified_time=mod_map.get(fid),
-                strategy=request.strategy,
-                chunk_size=eff_chunk_size,
-                chunk_overlap=eff_chunk_overlap,
-                client=client,
-                credentials=creds,
-                ingestion=ingestion,
-                embedder=embedder,
-                vector_store=vector_store,
-                bm25_index=bm25_index,
-            )
+    for idx, fid in enumerate(target_ids):
+        if is_job_cancel_requested(batch_job_id):
+            batch_cancelled = True
+            break
+        res_item = _sync_single_drive_file(
+            db=db,
+            owner_id=current_user.id,
+            workspace_id=ws_id,
+            drive_file_id=fid,
+            drive_modified_time=mod_map.get(fid),
+            strategy=request.strategy,
+            chunk_size=eff_chunk_size,
+            chunk_overlap=eff_chunk_overlap,
+            client=client,
+            credentials=creds,
+            ingestion=ingestion,
+            embedder=embedder,
+            vector_store=vector_store,
+            bm25_index=bm25_index,
+            unified_job_id=batch_job_id,
+            file_index=idx,
+            files_total=max(1, len(target_ids)),
+            prior_chunks=batch_chunks,
+        )
+        results.append(res_item)
+        if res_item.ingestion is not None:
+            batch_chunks += int(res_item.ingestion.total_chunks or 0)
+        update_ingestion_job(
+            batch_job_id,
+            files_processed=idx + 1,
+            files_succeeded=sum(1 for r in results if r.status == "success"),
+            files_skipped=sum(1 for r in results if r.status == "skipped"),
+            files_failed=sum(1 for r in results if r.status == "error"),
+            total_chunks=batch_chunks,
+            embeddings_generated=batch_chunks,
+            indexed_vectors=batch_chunks,
+            total_vectors=batch_chunks,
+            item_update={
+                "key": fid,
+                "name": res_item.filename or fid,
+                "status": "completed" if res_item.status == "success" else ("skipped" if res_item.status == "skipped" else "failed"),
+                "chunks": int(res_item.ingestion.total_chunks or 0) if res_item.ingestion else 0,
+                "error": res_item.error_message,
+            },
         )
 
     batch = _aggregate_batch_response(results)
+    final_batch_status = (
+        "cancelled"
+        if batch_cancelled
+        else ("completed" if batch.failed_imports == 0 else ("partially_completed" if batch.successful_imports > 0 else "failed"))
+    )
+    update_ingestion_job(
+        batch_job_id,
+        status=final_batch_status,
+        stage="cancelled" if batch_cancelled else "finalizing",
+        files_processed=len(results),
+        files_succeeded=sum(1 for r in results if r.status == "success"),
+        files_skipped=sum(1 for r in results if r.status == "skipped"),
+        files_failed=batch.failed_imports,
+        total_chunks=batch.total_chunks_created,
+        embeddings_generated=batch.total_chunks_created,
+        indexed_vectors=batch.total_chunks_created,
+        total_vectors=batch.total_chunks_created,
+        message=f"Imported {batch.successful_imports}/{batch.total_requested} Drive file(s) ({batch.total_chunks_created} chunks).",
+        force=True,
+    )
     drive_row.discovered_count = len(target_ids)
     drive_row.indexed_count = (
         db.query(DocumentRecord)

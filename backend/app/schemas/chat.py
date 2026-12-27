@@ -83,6 +83,22 @@ class RetrievedChunk(BaseModel):
         default=None,
         description="1-based final rank returned after fusion/reranking",
     )
+    source_url: Optional[str] = Field(
+        default=None,
+        description="Original web page URL when chunk originates from Web Knowledge Import",
+    )
+    page_title: Optional[str] = Field(
+        default=None,
+        description="Extracted webpage title when available",
+    )
+    source_type: Optional[str] = Field(
+        default=None,
+        description="Origin source type (e.g. 'local', 'google_drive', 'github', 'web')",
+    )
+    crawl_collection_id: Optional[str] = Field(
+        default=None,
+        description="Parent web crawl collection ID when ingested via crawler",
+    )
 
 
 class AssistantResponse(BaseModel):

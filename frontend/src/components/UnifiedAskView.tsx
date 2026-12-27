@@ -91,6 +91,10 @@ interface UnifiedAskViewProps {
   streamingText?: string;
   onFeedback: (payload: { messageId: string; responseId: string; score: number; question: string; answer: string; reason?: string; comment?: string }) => Promise<void>;
   onOpenDocuments: () => void;
+  onOpenGoogleDrive?: () => void;
+  onOpenGitHub?: () => void;
+  onOpenNotion?: () => void;
+  onOpenWebCrawler?: () => void;
   onUploadLocalFiles: (files: FileList | File[]) => Promise<void>;
   strategy: RetrievalStrategy;
   onChangeStrategy: (s: RetrievalStrategy) => void;
@@ -141,6 +145,10 @@ export function UnifiedAskView({
   streamingText = "",
   onFeedback,
   onOpenDocuments,
+  onOpenGoogleDrive,
+  onOpenGitHub,
+  onOpenNotion,
+  onOpenWebCrawler,
   onUploadLocalFiles,
   strategy,
   onChangeStrategy,
@@ -757,11 +765,12 @@ export function UnifiedAskView({
       {/* MAIN CHAT COLUMN */}
       <div className="flex-1 min-w-0 min-h-0 flex flex-col">
         {isLanding ? (
-          /* NEW CHAT LANDING SCREEN — Centered inside available main workspace */
+          /* NEW CHAT LANDING SCREEN — Centered with safe top clearance via my-auto */
           <main
-            className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-3.5 sm:px-6 pb-8 sm:pb-12 pt-4 sm:pt-6"
+            className="flex-1 min-h-0 overflow-y-auto overscroll-contain flex flex-col items-center justify-start px-3.5 sm:px-6 pt-3 sm:pt-6 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-12"
             data-conversation-initialized={conversationInitialized ? "true" : "false"}
           >
+            <div className="w-full max-w-[720px] my-auto flex flex-col items-center">
             <DynamicGreetingBanner
               greeting={greeting}
               greetingInitialized={greetingInitialized}
@@ -789,7 +798,10 @@ export function UnifiedAskView({
                 isLoading={isLoading}
                 selectedFiles={selectedFiles}
                 onOpenVault={onOpenDocuments}
-                onOpenGoogleDrive={onOpenDocuments}
+                onOpenGoogleDrive={onOpenGoogleDrive || onOpenDocuments}
+                onOpenGitHub={onOpenGitHub || onOpenDocuments}
+                onOpenNotion={onOpenNotion || onOpenDocuments}
+                onOpenWebCrawler={onOpenWebCrawler || onOpenDocuments}
                 onUploadLocalFiles={onUploadLocalFiles}
                 onToggleFile={onToggleDocument}
                 onSelectDocument={(doc) => setPreviewDoc(doc)}
@@ -809,10 +821,10 @@ export function UnifiedAskView({
             <section
               aria-label="Suggested prompts"
               data-suggestion-state={suggestionMode}
-              className="mt-4 sm:mt-5 w-full max-w-[720px] transition-opacity duration-200"
+              className="mt-3 sm:mt-5 w-full max-w-[720px] transition-opacity duration-200"
             >
               {suggestionMode === "processing" ? (
-                <div className="space-y-2.5" role="status" aria-live="polite">
+                <div className="space-y-2" role="status" aria-live="polite">
                   <div className="flex items-center justify-between px-1">
                     <span className="inline-flex items-center gap-2 text-[11px] font-medium text-muted">
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-secondary" />
@@ -827,7 +839,9 @@ export function UnifiedAskView({
                     {[0, 1, 2, 3].map((slot) => (
                       <div
                         key={slot}
-                        className="h-[54px] rounded-xl border border-[var(--border-subtle)]/80 px-3.5 py-2.5 flex flex-col justify-center gap-1.5 ragvion-skeleton"
+                        className={`h-[50px] sm:h-[54px] rounded-xl border border-[var(--border-subtle)]/80 px-3.5 py-2 sm:py-2.5 flex-col justify-center gap-1.5 ragvion-skeleton ${
+                          slot >= 2 ? "hidden sm:flex" : "flex"
+                        }`}
                       >
                         <div className="h-2.5 w-24 rounded bg-black/[0.04] dark:bg-white/[0.06]" />
                         <div className="h-3 w-4/5 rounded bg-black/[0.04] dark:bg-white/[0.06]" />
@@ -875,7 +889,7 @@ export function UnifiedAskView({
                       )}
                     </div>
                   )}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-2.5">
                     {documentSuggestions.slice(0, 5).map((chip, idx) => {
                       const matchedItem =
                         documentSuggestionItems[idx]?.question === chip
@@ -893,7 +907,9 @@ export function UnifiedAskView({
                           key={`${suggestionMode}-doc-${idx}-${chip.slice(0, 24)}`}
                           type="button"
                           onClick={() => handleUserSubmit(chip, provenance)}
-                          className="ragvion-card-interactive ragvion-section-reveal group w-full rounded-xl bg-paper/75 dark:bg-white/[0.03] hover:bg-[var(--surface-hover)]/85 dark:hover:bg-white/[0.06] backdrop-blur-[2px] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] px-4 py-3 text-left transition-[border-color,background-color,transform] duration-200 cursor-pointer select-none"
+                          className={`ragvion-card-interactive ragvion-section-reveal group w-full rounded-xl bg-paper/75 dark:bg-white/[0.03] hover:bg-[var(--surface-hover)]/85 dark:hover:bg-white/[0.06] backdrop-blur-[2px] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] px-3.5 py-2.5 sm:px-4 sm:py-3 text-left transition-[border-color,background-color,transform] duration-200 cursor-pointer select-none ${
+                            idx >= 2 ? "hidden sm:block" : ""
+                          }`}
                         >
                           <span className="block text-[12.5px] leading-snug text-ink/80 group-hover:text-ink line-clamp-2">
                             {chip}
@@ -911,23 +927,33 @@ export function UnifiedAskView({
                     </span>
                     <button
                       type="button"
-                      onClick={handleRotateEmptySuggestions}
-                      title="Discover another set of suggestions"
+                      onClick={
+                        selectedFiles.length > 0 && onRetryDocumentSuggestions
+                          ? onRetryDocumentSuggestions
+                          : handleRotateEmptySuggestions
+                      }
+                      title={
+                        selectedFiles.length > 0
+                          ? "Generate suggestions from active documents"
+                          : "Discover another set of suggestions"
+                      }
                       aria-label="Refresh suggestions"
                       className="ragvion-btn h-6 w-6 rounded-md inline-flex items-center justify-center text-muted hover:text-ink hover:bg-[var(--surface-hover)] cursor-pointer"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {emptySuggestions.map((item) => (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-2.5">
+                    {emptySuggestions.map((item, idx) => (
                       <button
                         key={item.id}
                         type="button"
                         onClick={() => handleUserSubmit(item.text)}
-                        className="ragvion-card-interactive ragvion-section-reveal group w-full rounded-xl bg-paper/75 dark:bg-white/[0.03] hover:bg-[var(--surface-hover)]/85 dark:hover:bg-white/[0.06] backdrop-blur-[2px] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] px-4 py-3 text-left transition-[border-color,background-color,transform] duration-200 cursor-pointer select-none"
+                        className={`ragvion-card-interactive ragvion-section-reveal group w-full rounded-xl bg-paper/75 dark:bg-white/[0.03] hover:bg-[var(--surface-hover)]/85 dark:hover:bg-white/[0.06] backdrop-blur-[2px] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] px-3.5 py-2.5 sm:px-4 sm:py-3 text-left transition-[border-color,background-color,transform] duration-200 cursor-pointer select-none ${
+                          idx >= 2 ? "hidden sm:block" : ""
+                        }`}
                       >
-                        <span className="block text-[10.5px] font-medium text-muted group-hover:text-secondary mb-1 truncate tracking-[0.01em] transition-colors">
+                        <span className="block text-[10.5px] font-medium text-muted group-hover:text-secondary mb-0.5 sm:mb-1 truncate tracking-[0.01em] transition-colors">
                           {item.categoryLabel}
                         </span>
                         <span className="block text-[12.5px] leading-snug text-ink/85 group-hover:text-ink line-clamp-2 transition-colors">
@@ -939,6 +965,7 @@ export function UnifiedAskView({
                 </div>
               )}
             </section>
+            </div>
           </main>
         ) : (
           /* ACTIVE CONVERSATION — Minimal header + Independent scrolling thread + Stationary composer */
@@ -1109,7 +1136,7 @@ export function UnifiedAskView({
             </div>
 
             {/* Region C: Stationary Bottom Message Composer */}
-            <div className="shrink-0 relative z-20 px-4 sm:px-6 md:px-8 pt-3 pb-[max(0.85rem,env(safe-area-inset-bottom))] border-t border-[var(--border-subtle)] bg-alabaster/95 backdrop-blur-sm md:border-t-0 md:bg-gradient-to-t md:from-alabaster md:via-alabaster/95 md:to-transparent md:backdrop-blur-none">
+            <div className="shrink-0 relative z-20 px-3 sm:px-6 md:px-8 pt-2.5 sm:pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-[var(--border-subtle)] bg-alabaster/95 backdrop-blur-sm md:border-t-0 md:bg-gradient-to-t md:from-alabaster md:via-alabaster/95 md:to-transparent md:backdrop-blur-none">
               <div className="max-w-[760px] w-full mx-auto">
                 {selectedContext && (
                   <SelectionContextPreview
@@ -1139,7 +1166,10 @@ export function UnifiedAskView({
                   isLoading={isLoading}
                   selectedFiles={selectedFiles}
                   onOpenVault={onOpenDocuments}
-                  onOpenGoogleDrive={onOpenDocuments}
+                  onOpenGoogleDrive={onOpenGoogleDrive || onOpenDocuments}
+                  onOpenGitHub={onOpenGitHub || onOpenDocuments}
+                  onOpenNotion={onOpenNotion || onOpenDocuments}
+                  onOpenWebCrawler={onOpenWebCrawler || onOpenDocuments}
                   onUploadLocalFiles={onUploadLocalFiles}
                   onToggleFile={onToggleDocument}
                   onSelectDocument={(doc) => setPreviewDoc(doc)}

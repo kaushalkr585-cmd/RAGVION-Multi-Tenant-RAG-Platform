@@ -34,6 +34,11 @@ from app.schemas.document import (
     TextChunk,
 )
 from app.services.ingestion_progress import publish_document_progress
+from app.services.unified_ingestion import (
+    create_ingestion_job,
+    find_active_job_for_document,
+    update_ingestion_job,
+)
 
 logger = get_logger(__name__)
 
@@ -329,6 +334,13 @@ def to_document_record_out(
         file_size_bytes=row.file_size_bytes,
         source=row.source,
         drive_file_id=row.drive_file_id,
+        source_url=getattr(row, "source_url", None),
+        canonical_url=getattr(row, "canonical_url", None),
+        page_title=getattr(row, "page_title", None),
+        crawl_collection_id=getattr(row, "crawl_collection_id", None),
+        fetched_at=row.fetched_at.isoformat() if getattr(row, "fetched_at", None) else None,
+        last_modified=getattr(row, "last_modified", None),
+        extraction_status=getattr(row, "extraction_status", None),
         chunking_strategy=row.chunking_strategy,
         chunk_size=row.chunk_size,
         chunk_overlap=row.chunk_overlap,
@@ -435,6 +447,16 @@ def create_pending_document_record(
     chunk_overlap: int = 50,
     drive_file_id: Optional[str] = None,
     drive_modified_time: Optional[str] = None,
+    github_repo: Optional[str] = None,
+    github_path: Optional[str] = None,
+    github_sha: Optional[str] = None,
+    source_url: Optional[str] = None,
+    canonical_url: Optional[str] = None,
+    page_title: Optional[str] = None,
+    crawl_collection_id: Optional[str] = None,
+    fetched_at: Optional[datetime] = None,
+    last_modified: Optional[str] = None,
+    extraction_status: Optional[str] = None,
     storage_path: Optional[str] = None,
     file_size_bytes: Optional[int] = None,
     sha256_hash: Optional[str] = None,
@@ -464,6 +486,16 @@ def create_pending_document_record(
         source=source,
         drive_file_id=drive_file_id,
         drive_modified_time=drive_modified_time,
+        github_repo=github_repo,
+        github_path=github_path,
+        github_sha=github_sha,
+        source_url=source_url,
+        canonical_url=canonical_url,
+        page_title=page_title,
+        crawl_collection_id=crawl_collection_id,
+        fetched_at=fetched_at,
+        last_modified=last_modified,
+        extraction_status=extraction_status,
         storage_path=storage_path,
         chunking_strategy=chunking_strategy,
         chunk_size=chunk_size,
@@ -576,6 +608,8 @@ def process_document_lifecycle(
     raise_on_error: bool = False,
     file_path: Optional[str] = None,
     job_id: Optional[str] = None,
+    unified_job_id: Optional[str] = None,
+    progress_hook: Optional[Callable[[Dict], None]] = None,
 ) -> Tuple[Optional[IngestionResponse], Optional[str]]:
     """Run durable step-by-step document lifecycle in its own DB session with batch progress."""
     start_time = time.perf_counter()
@@ -591,11 +625,110 @@ def process_document_lifecycle(
     embedder = embedder or get_embedding_provider()
     vector_store = vector_store or get_vector_store()
     bm25_index = bm25_index or get_bm25_index()
+    embedding_model_name = getattr(embedder, "model_name", None) or settings.EMBEDDING_MODEL_NAME
 
     with SessionLocal() as db:
         doc_row = db.query(DocumentRecord).filter(DocumentRecord.id == doc_id).first()
         if not doc_row or doc_row.is_deleted:
             return None, "Document record not found or deleted."
+
+        resolved_unified_job_id = unified_job_id
+        if resolved_unified_job_id is None and progress_hook is None and doc_row.source == "local":
+            resolved_unified_job_id = find_active_job_for_document(doc_row.id, doc_row.owner_id)
+            if resolved_unified_job_id is None:
+                created_u = create_ingestion_job(
+                    owner_id=doc_row.owner_id,
+                    workspace_id=doc_row.workspace_id,
+                    source_type="local",
+                    source_name=doc_row.filename,
+                    source_ref_id=doc_row.id,
+                    document_id=doc_row.id,
+                    chunking_strategy=doc_row.chunking_strategy,
+                    embedding_model=embedding_model_name,
+                    total_bytes=doc_row.file_size_bytes or None,
+                    files_total=1,
+                    status="running",
+                    current_stage="receiving",
+                    db=db,
+                )
+                resolved_unified_job_id = created_u["id"]
+
+        def _emit_unified(
+            *,
+            stage: str,
+            status_val: str = "running",
+            fraction: Optional[float] = None,
+            message: Optional[str] = None,
+            pages_processed: Optional[int] = None,
+            total_pages: Optional[int] = None,
+            total_chunks: Optional[int] = None,
+            embeddings_generated: Optional[int] = None,
+            embedding_batch: Optional[int] = None,
+            total_embedding_batches: Optional[int] = None,
+            indexed_vectors: Optional[int] = None,
+            total_vectors: Optional[int] = None,
+            error_stage: Optional[str] = None,
+            error_message: Optional[str] = None,
+            force: bool = False,
+        ) -> None:
+            hook_payload = {
+                "document_id": doc_row.id,
+                "filename": doc_row.filename,
+                "stage": stage,
+                "status": status_val,
+                "fraction": fraction,
+                "message": message,
+                "chunking_strategy": doc_row.chunking_strategy,
+                "embedding_model": embedding_model_name,
+                "pages_processed": pages_processed,
+                "total_pages": total_pages,
+                "total_chunks": total_chunks,
+                "embeddings_generated": embeddings_generated,
+                "embedding_batch": embedding_batch,
+                "total_embedding_batches": total_embedding_batches,
+                "indexed_vectors": indexed_vectors,
+                "total_vectors": total_vectors,
+                "error_stage": error_stage,
+                "error_message": error_message,
+            }
+            if progress_hook is not None:
+                try:
+                    progress_hook(hook_payload)
+                except Exception:
+                    pass
+            if resolved_unified_job_id:
+                extra_kwargs: Dict = {}
+                if status_val == "completed":
+                    extra_kwargs["files_processed"] = 1
+                    extra_kwargs["files_succeeded"] = 1
+                    extra_kwargs["duration_ms"] = round((time.perf_counter() - start_time) * 1000.0, 1)
+                elif status_val == "failed":
+                    extra_kwargs["files_processed"] = 1
+                    extra_kwargs["files_failed"] = 1
+                update_ingestion_job(
+                    resolved_unified_job_id,
+                    status=status_val,
+                    stage=stage,
+                    stage_fraction=fraction,
+                    message=message,
+                    document_id=doc_row.id,
+                    chunking_strategy=doc_row.chunking_strategy,
+                    embedding_model=embedding_model_name,
+                    loaded_bytes=doc_row.file_size_bytes or None,
+                    total_bytes=doc_row.file_size_bytes or None,
+                    pages_processed=pages_processed,
+                    total_pages=total_pages,
+                    total_chunks=total_chunks,
+                    embeddings_generated=embeddings_generated,
+                    embedding_batch=embedding_batch,
+                    total_embedding_batches=total_embedding_batches,
+                    indexed_vectors=indexed_vectors,
+                    total_vectors=total_vectors,
+                    error_stage=error_stage,
+                    error_message=error_message,
+                    force=force,
+                    **extra_kwargs,
+                )
 
         job_row: Optional[DocumentIngestionJobRecord] = None
         if job_id:
@@ -749,6 +882,13 @@ def process_document_lifecycle(
                 embedding_status="pending",
                 mark_started=True,
             )
+            _emit_unified(
+                stage="extraction",
+                status_val="running",
+                fraction=0.0,
+                message=f"Extracting {'PDF' if doc_row.file_type == 'pdf' else doc_row.file_type.upper()} content...",
+                force=True,
+            )
 
             logger.info(
                 f"[ingestion job={log_job_id}] Extracting document='{doc_row.id}' user='{doc_row.owner_id}' file='{doc_row.filename}'"
@@ -775,6 +915,15 @@ def process_document_lifecycle(
                         doc_status="processing",
                         progress_pct=_compute_stage_progress("text_cleaning"),
                     )
+                    _emit_unified(
+                        stage="cleaning",
+                        status_val="running",
+                        fraction=0.5,
+                        message="Cleaning and normalizing extracted text...",
+                        pages_processed=total_pages or 0,
+                        total_pages=total_pages,
+                        force=True,
+                    )
 
             def _on_extract_progress(page_num: int, total_pages: int) -> None:
                 if doc_row.total_pages != total_pages:
@@ -783,6 +932,14 @@ def process_document_lifecycle(
                     extract_stage, fraction=page_num / max(1, total_pages)
                 )
                 _sync_progress(extract_stage, doc_status="processing", progress_pct=pct)
+                _emit_unified(
+                    stage="extraction",
+                    status_val="running",
+                    fraction=page_num / max(1, total_pages),
+                    message=f"Extracting pages: {page_num} / {total_pages}",
+                    pages_processed=page_num,
+                    total_pages=total_pages,
+                )
 
             document, page_texts = ingestion.process_file(
                 file_bytes=file_bytes if not target_file_path else None,
@@ -811,6 +968,15 @@ def process_document_lifecycle(
                 doc_status="processing",
                 progress_pct=_compute_stage_progress("chunk_generation"),
             )
+            _emit_unified(
+                stage="chunking",
+                status_val="running",
+                fraction=0.1,
+                message=f"Chunking with {doc_row.chunking_strategy} strategy...",
+                pages_processed=doc_row.total_pages or 0,
+                total_pages=doc_row.total_pages,
+                force=True,
+            )
 
             chunker = get_chunker(
                 strategy=doc_row.chunking_strategy,  # type: ignore[arg-type]
@@ -831,11 +997,27 @@ def process_document_lifecycle(
                 c.metadata["file_type"] = doc_row.file_type
                 c.metadata["source"] = doc_row.source
                 c.metadata["source_type"] = doc_row.source
+                if getattr(doc_row, "source_url", None):
+                    c.metadata["source_url"] = doc_row.source_url
+                if getattr(doc_row, "page_title", None):
+                    c.metadata["page_title"] = doc_row.page_title
+                if getattr(doc_row, "crawl_collection_id", None):
+                    c.metadata["crawl_collection_id"] = doc_row.crawl_collection_id
                 if created_ts:
                     c.metadata["created_at"] = created_ts
                 c.metadata["sha256"] = document.metadata.sha256_hash
 
             total_chunk_count = len(chunks)
+            batch_size = max(1, int(settings.INGESTION_EMBED_BATCH_SIZE))
+            total_embed_batches = max(1, (total_chunk_count + batch_size - 1) // batch_size)
+            _emit_unified(
+                stage="chunking",
+                status_val="running",
+                fraction=1.0,
+                message=f"Generated {total_chunk_count} chunks ({doc_row.chunking_strategy}).",
+                total_chunks=total_chunk_count,
+                force=True,
+            )
             _sync_progress(
                 "embedding_generation",
                 doc_status="processing",
@@ -844,12 +1026,22 @@ def process_document_lifecycle(
                 processed_chunks=0,
                 embedding_status="embedding",
             )
+            _emit_unified(
+                stage="embedding",
+                status_val="running",
+                fraction=0.0,
+                message=f"Generating embeddings: 0 / {total_chunk_count}",
+                total_chunks=total_chunk_count,
+                embeddings_generated=0,
+                embedding_batch=0,
+                total_embedding_batches=total_embed_batches,
+                force=True,
+            )
 
             # Stage 4: Controlled embedding batching with retries and persisted chunk progress
-            batch_size = max(1, int(settings.INGESTION_EMBED_BATCH_SIZE))
             chunk_texts = [c.text for c in chunks]
             all_vectors: list = []
-            for b_idx in range(0, len(chunk_texts), batch_size):
+            for batch_ordinal, b_idx in enumerate(range(0, len(chunk_texts), batch_size), start=1):
                 _check_not_cancelled()
                 sub_texts = chunk_texts[b_idx : b_idx + batch_size]
                 sub_vecs = None
@@ -880,6 +1072,17 @@ def process_document_lifecycle(
                     processed_chunks=done_count,
                     embedding_status="embedding",
                 )
+                _emit_unified(
+                    stage="embedding",
+                    status_val="running",
+                    fraction=done_count / max(1, total_chunk_count),
+                    message=f"Generating embeddings: {done_count} / {total_chunk_count}",
+                    total_chunks=total_chunk_count,
+                    embeddings_generated=done_count,
+                    embedding_batch=batch_ordinal,
+                    total_embedding_batches=total_embed_batches,
+                    force=(done_count == total_chunk_count),
+                )
             vectors = all_vectors
 
             if len(vectors) != len(chunks):
@@ -894,6 +1097,17 @@ def process_document_lifecycle(
                 progress_pct=_compute_stage_progress("qdrant_indexing", total_chunk_count, total_chunk_count, 0.0),
                 total_chunks=total_chunk_count,
                 processed_chunks=total_chunk_count,
+            )
+            _emit_unified(
+                stage="indexing",
+                status_val="running",
+                fraction=0.0,
+                message=f"Indexing vectors in Qdrant: 0 / {total_chunk_count}",
+                total_chunks=total_chunk_count,
+                embeddings_generated=total_chunk_count,
+                indexed_vectors=0,
+                total_vectors=total_chunk_count,
+                force=True,
             )
 
             try:
@@ -915,6 +1129,17 @@ def process_document_lifecycle(
                         ),
                         total_chunks=total_chunk_count,
                         processed_chunks=total_chunk_count,
+                    )
+                    _emit_unified(
+                        stage="indexing",
+                        status_val="running",
+                        fraction=done_upserts / max(1, total_chunk_count),
+                        message=f"Indexing vectors: {done_upserts} / {total_chunk_count}",
+                        total_chunks=total_chunk_count,
+                        embeddings_generated=total_chunk_count,
+                        indexed_vectors=done_upserts,
+                        total_vectors=total_chunk_count,
+                        force=(done_upserts == total_chunk_count),
                     )
 
                 new_chunk_ids = {chunk.chunk_id for chunk in chunks}
@@ -983,6 +1208,17 @@ def process_document_lifecycle(
                 processed_chunks=total_chunk_count,
                 embedding_status="completed",
             )
+            _emit_unified(
+                stage="finalizing",
+                status_val="running",
+                fraction=0.5,
+                message="Finalizing metadata and search index...",
+                total_chunks=total_chunk_count,
+                embeddings_generated=total_chunk_count,
+                indexed_vectors=total_chunk_count,
+                total_vectors=total_chunk_count,
+                force=True,
+            )
             _sync_progress(
                 "ready",
                 doc_status="completed",
@@ -991,6 +1227,19 @@ def process_document_lifecycle(
                 processed_chunks=total_chunk_count,
                 embedding_status="completed",
                 mark_completed=True,
+            )
+            _emit_unified(
+                stage="completed",
+                status_val="completed",
+                fraction=1.0,
+                message=f"Indexed {total_chunk_count} chunks and ready for search.",
+                pages_processed=doc_row.total_pages or 0,
+                total_pages=doc_row.total_pages,
+                total_chunks=total_chunk_count,
+                embeddings_generated=total_chunk_count,
+                indexed_vectors=total_chunk_count,
+                total_vectors=total_chunk_count,
+                force=True,
             )
             from app.services.document_suggestions import invalidate_suggestion_cache_for_scope
             invalidate_suggestion_cache_for_scope(f"auth:{doc_row.owner_id}:{doc_row.workspace_id}")
@@ -1051,10 +1300,18 @@ def process_document_lifecycle(
                 message="Ingestion cancelled by user.",
                 error_details="Ingestion cancelled by user.",
             )
+            _emit_unified(
+                stage="cancelled",
+                status_val="cancelled",
+                message="Ingestion cancelled by user.",
+                error_message="Ingestion cancelled by user.",
+                force=True,
+            )
             return None, "Ingestion cancelled by user."
 
         except Exception as exc:
             logger.error(f"Ingestion failure for document '{doc_row.id}' ({doc_row.filename}): {exc}")
+            failed_stage = getattr(doc_row, "current_stage", None) or "extraction"
             db.rollback()
             doc_row = db.query(DocumentRecord).filter(DocumentRecord.id == doc_id).first() or doc_row
             if job_id:
@@ -1079,6 +1336,14 @@ def process_document_lifecycle(
                 progress=int(getattr(doc_row, "progress_pct", 0) or 0),
                 message=str(exc),
                 error_details=str(exc),
+            )
+            _emit_unified(
+                stage=failed_stage,
+                status_val="failed",
+                message=str(exc),
+                error_stage=failed_stage,
+                error_message=str(exc),
+                force=True,
             )
             if raise_on_error:
                 raise

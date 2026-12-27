@@ -77,6 +77,13 @@ class DocumentRecordOut(BaseModel):
     file_size_bytes: int
     source: str
     drive_file_id: Optional[str] = None
+    source_url: Optional[str] = None
+    canonical_url: Optional[str] = None
+    page_title: Optional[str] = None
+    crawl_collection_id: Optional[str] = None
+    fetched_at: Optional[str] = None
+    last_modified: Optional[str] = None
+    extraction_status: Optional[str] = None
     chunking_strategy: str
     chunk_size: int
     chunk_overlap: int

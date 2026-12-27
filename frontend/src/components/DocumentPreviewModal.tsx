@@ -860,7 +860,28 @@ export function DocumentPreviewModal({
               <div className="text-[11.5px] text-muted mt-0.5 flex items-center gap-1.5 font-mono">
                 {formattedSize && <span>{formattedSize}</span>}
                 {formattedSize && <span>&middot;</span>}
-                <span>{activeDoc.source === "google_drive" ? "Google Drive" : "Uploaded file"}</span>
+                <span>
+                  {activeDoc.source === "google_drive"
+                    ? "Google Drive"
+                    : activeDoc.source === "github"
+                    ? "GitHub"
+                    : activeDoc.source === "web"
+                    ? "Web page"
+                    : "Uploaded file"}
+                </span>
+                {activeDoc.sourceUrl &&
+                  (activeDoc.sourceUrl.startsWith("https://") ||
+                    activeDoc.sourceUrl.startsWith("http://")) && (
+                    <a
+                      href={activeDoc.sourceUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="ml-2 underline underline-offset-2 hover:text-ink truncate max-w-[260px] inline-block align-bottom"
+                      title={activeDoc.sourceUrl}
+                    >
+                      Source URL
+                    </a>
+                  )}
               </div>
             </div>
           </div>

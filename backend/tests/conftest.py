@@ -37,6 +37,7 @@ os.environ["APP_ENV"] = "testing"
 os.environ["GROQ_API_KEY"] = ""
 os.environ["NVIDIA_API_KEY"] = ""
 os.environ["GOOGLE_DRIVE_MOCK_MODE"] = "true"
+os.environ["GITHUB_MOCK_MODE"] = "true"
 os.environ["LANGFUSE_MOCK_MODE"] = "true"
 
 from app.api.deps import (  # noqa: E402

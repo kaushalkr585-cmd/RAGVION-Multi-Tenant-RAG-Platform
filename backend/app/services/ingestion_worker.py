@@ -175,6 +175,14 @@ def recover_stale_ingestion_jobs(*, startup: bool = False) -> int:
                 job.completed_at = now
                 continue
 
+            if doc_row.status == "completed":
+                job.status = "completed"
+                job.current_stage = "ready"
+                job.progress_pct = 100
+                job.lease_expires_at = None
+                job.completed_at = job.completed_at or now
+                continue
+
             if job.retry_count < job.max_retries:
                 job.retry_count += 1
                 job.status = "queued"

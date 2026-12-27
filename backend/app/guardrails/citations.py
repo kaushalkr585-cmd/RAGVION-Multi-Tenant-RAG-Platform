@@ -136,6 +136,9 @@ class CitationExtractor:
                             quote_snippet=snippet,
                             score=chunk.score,
                             retrieval_method=chunk.retrieval_method,
+                            source_url=chunk.source_url,
+                            page_title=chunk.page_title,
+                            source_type=chunk.source_type,
                         )
                 else:
                     if idx not in invalid_indices:

@@ -392,3 +392,67 @@ def test_api_guardrails_check_endpoint(isolated_m5_client):
     data = resp.json()
     assert data["is_safe"] is False
     assert data["injection_detected"] is True
+
+
+def test_output_guardrail_rescues_valid_cross_chunk_synthesis_but_blocks_hallucination():
+    from app.schemas.chat import RetrievedChunk
+
+    guard = OutputGuardrail()
+    chunks = [
+        RetrievedChunk(
+            chunk_id="c1",
+            document_id="d1",
+            text="Production deployments use `.env.production.example` variables.",
+            score=0.9,
+            filename="README.md",
+            page_number=1,
+            chunk_index=0,
+        ),
+        RetrievedChunk(
+            chunk_id="c2",
+            document_id="d1",
+            text="`DATABASE_URL` defaults to `sqlite:///./rag_app.db`; Compose overrides to `postgresql+psycopg2://ragvion:...@postgres:5432/ragvion`.",
+            score=0.95,
+            filename="README.md",
+            page_number=1,
+            chunk_index=1,
+        ),
+        RetrievedChunk(
+            chunk_id="c3",
+            document_id="d1",
+            text="| **Database** | PostgreSQL `16` (`psycopg2-binary`) in Compose; SQLite (WAL mode) for local dev |",
+            score=0.92,
+            filename="README.md",
+            page_number=1,
+            chunk_index=2,
+        ),
+        RetrievedChunk(
+            chunk_id="c4",
+            document_id="d1",
+            text="Keep `.env` out of commits and open a pull request describing the change.",
+            score=0.5,
+            filename="README.md",
+            page_number=1,
+            chunk_index=3,
+        ),
+    ]
+
+    # Valid synthesis across chunks [2] and [3] while citing [Source 3] should pass as grounded
+    res_ok, cits_ok = guard.validate(
+        answer="Ragvion uses **PostgreSQL 16** as its production database (Docker Compose overrides the default SQLite with a PostgreSQL connection string) [Source 3].",
+        chunks=chunks,
+        query="What database does Ragvion use in production?",
+    )
+    assert res_ok.is_grounded is True
+    assert res_ok.hallucination_risk in ("low", "medium")
+    assert [c.citation_index for c in cits_ok] == [3]
+
+    # Unrelated hallucination citing chunk [4] must still be rejected
+    res_bad, _ = guard.validate(
+        answer="Ragvion runs on Oracle 19c in Kubernetes [Source 4].",
+        chunks=chunks,
+        query="What database does Ragvion use in production?",
+    )
+    assert res_bad.is_grounded is False
+    assert res_bad.hallucination_risk == "high"
+

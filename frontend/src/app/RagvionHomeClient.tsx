@@ -571,7 +571,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
           setDocSuggestionItems(res.grounded_suggestions || []);
           setSuggestionMode("ready");
           setSuggestionError(null);
-        } else if (res.state === "empty") {
+        } else if (res.state === "empty" && docsSnapshot.length === 0) {
           setDocSuggestions([]);
           setDocSuggestionItems([]);
           setSuggestionMode("empty");
@@ -654,6 +654,30 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
   );
 
   const handleOpenDocumentsTab = useCallback(() => setActiveTab("documents"), []);
+  const handleOpenGoogleDriveTab = useCallback(() => {
+    setActiveTab("documents");
+    window.setTimeout(() => {
+      document.getElementById("google-drive-connector")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 120);
+  }, []);
+  const handleOpenGitHubTab = useCallback(() => {
+    setActiveTab("documents");
+    window.setTimeout(() => {
+      document.getElementById("github-connector")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 120);
+  }, []);
+  const handleOpenNotionTab = useCallback(() => {
+    setActiveTab("documents");
+    window.setTimeout(() => {
+      document.getElementById("notion-connector")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 120);
+  }, []);
+  const handleOpenWebCrawlerTab = useCallback(() => {
+    setActiveTab("documents");
+    window.setTimeout(() => {
+      document.getElementById("web-crawler")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 120);
+  }, []);
   const handleClearSelectedContextMemo = useCallback(() => setSelectedContext(""), []);
   const handleStopGenerationMemo = useCallback(() => abortControllerRef.current?.abort(), []);
   const handleUploadLocalFilesMemo = useCallback(
@@ -2894,7 +2918,11 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
         navigateConversationRoute(created.id, { replace: true });
       }
 
-      const isGeneralAiMode = requestKnowledgeMode === "general_ai";
+      const noDocumentsSelected = selectedFiles.length === 0 && !options.suggestionEvidence;
+      const effectiveKnowledgeMode: KnowledgeMode = noDocumentsSelected
+        ? "general_ai"
+        : requestKnowledgeMode;
+      const isGeneralAiMode = effectiveKnowledgeMode === "general_ai";
       const onlyOneDoc = !isGeneralAiMode && selectedFiles.length === 1 ? selectedFiles[0].id : undefined;
       const activeDocIds = !isGeneralAiMode && selectedFiles.length > 0 ? selectedFiles.map((d) => d.id) : undefined;
       const scopedSuggestionEvidence = isGeneralAiMode ? undefined : options.suggestionEvidence;
@@ -2935,7 +2963,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
               history: existingHistory,
               strategy,
               queryMode,
-              knowledgeMode: requestKnowledgeMode,
+              knowledgeMode: effectiveKnowledgeMode,
               topK,
               documentId: onlyOneDoc,
               documentIds: activeDocIds,
@@ -3023,9 +3051,9 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                 start_time: new Date().toISOString(),
                 total_duration_ms: latencyMs,
                 spans: computedSpans,
-                tags: ["guest", meta.conversation_mode || "rag", `mode:${meta.knowledge_mode_used || requestKnowledgeMode}`],
+                tags: ["guest", meta.conversation_mode || "rag", `mode:${meta.knowledge_mode_used || effectiveKnowledgeMode}`],
                 metadata: {
-                  knowledge_mode: meta.knowledge_mode_used || requestKnowledgeMode,
+                  knowledge_mode: meta.knowledge_mode_used || effectiveKnowledgeMode,
                   mode_telemetry: meta.mode_telemetry || null,
                   policy_compliance: meta.policy_compliance || null,
                 },
@@ -3054,7 +3082,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                         model: meta.model || "groq",
                         conversation_mode: meta.conversation_mode || "rag",
                         source_types: meta.source_types || [],
-                        knowledge_mode_used: meta.knowledge_mode_used || requestKnowledgeMode,
+                        knowledge_mode_used: meta.knowledge_mode_used || effectiveKnowledgeMode,
                         selected_knowledge_mode:
                           meta.selected_knowledge_mode || meta.provenance?.selected_knowledge_mode || null,
                         response_type: meta.response_type || meta.provenance?.response_type || null,
@@ -3103,7 +3131,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
               replaceMessageId: options.replaceMessageId,
                 strategy,
                 queryMode,
-                knowledgeMode: requestKnowledgeMode,
+                knowledgeMode: effectiveKnowledgeMode,
                 topK,
                 documentId: onlyOneDoc,
                 documentIds: activeDocIds,
@@ -3144,13 +3172,25 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                 typeof meta.normalized_content === "string" && meta.normalized_content.trim()
                   ? meta.normalized_content
                   : streamer.getFullText();
+              const metaUserId =
+                typeof meta.user_message_id === "string" && meta.user_message_id
+                  ? meta.user_message_id
+                  : null;
+              const metaAssistantId =
+                typeof meta.assistant_message_id === "string" && meta.assistant_message_id
+                  ? meta.assistant_message_id
+                  : null;
               updateThreadMessages(targetConvId, (current) =>
-                current.map((m) =>
-                  m.id === assistantMsgId
-                    ? {
-                        ...m,
-                        content: fullAnswer,
-                        responseMeta: {
+                current.map((m) => {
+                  if (metaUserId && !options.replaceMessageId && m.id === userMsgId) {
+                    return { ...m, id: metaUserId };
+                  }
+                  if (m.id === assistantMsgId) {
+                    return {
+                      ...m,
+                      id: metaAssistantId || m.id,
+                      content: fullAnswer,
+                      responseMeta: {
                           answer: fullAnswer,
                           conversation_id: targetConvId,
                           sources: latestSources,
@@ -3159,7 +3199,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                           model: meta.model || "groq",
                           conversation_mode: meta.conversation_mode || "rag",
                           source_types: meta.source_types || [],
-                          knowledge_mode_used: meta.knowledge_mode_used || requestKnowledgeMode,
+                          knowledge_mode_used: meta.knowledge_mode_used || effectiveKnowledgeMode,
                           selected_knowledge_mode:
                             meta.selected_knowledge_mode || meta.provenance?.selected_knowledge_mode || null,
                           response_type: meta.response_type || meta.provenance?.response_type || null,
@@ -3185,10 +3225,11 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                           mode_telemetry: meta.mode_telemetry || null,
                           policy_compliance: meta.policy_compliance || null,
                         },
-                      }
-                    : m
-                )
-              );
+                      };
+                    }
+                    return m;
+                  })
+                );
               loadedConversationIdsRef.current.add(targetConvId);
               evalTabLoadedRef.current = false;
               void fetchRecentTraces(25).then(setTraces).catch(() => {});
@@ -3209,7 +3250,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
               replaceMessageId: options.replaceMessageId,
               strategy,
               queryMode,
-              knowledgeMode: requestKnowledgeMode,
+              knowledgeMode: effectiveKnowledgeMode,
               topK,
               documentId: onlyOneDoc,
               documentIds: activeDocIds,
@@ -3274,12 +3315,52 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
     const messageIndex = currentMessages.findIndex((message) => message.id === messageId && message.role === "user");
     if (messageIndex < 0) throw new Error("This message is no longer available.");
     const history = serializeThreadHistory(currentMessages.slice(0, messageIndex), 8);
-    const selectedContextForMessage = currentMessages[messageIndex].selectedContext;
+    const originalMessage = currentMessages[messageIndex];
+    const selectedContextForMessage = originalMessage.selectedContext;
+    const localUserTurnIndex = currentMessages
+      .slice(0, messageIndex + 1)
+      .filter((m) => m.role === "user").length - 1;
+
+    const resolvePersistedMessageId = async (): Promise<string> => {
+      const serverMessages = await getConversationMessages(activeSessionId, { limit: 100 });
+      const serverUsers = serverMessages.filter((m: any) => m && m.role === "user");
+      const byIndex = serverUsers[localUserTurnIndex];
+      if (byIndex?.id && (byIndex.content === originalMessage.content || !originalMessage.content)) {
+        return String(byIndex.id);
+      }
+      const reversedMatch = [...serverUsers].reverse().find((m: any) => m.content === originalMessage.content && m.id);
+      if (reversedMatch?.id) return String(reversedMatch.id);
+      if (byIndex?.id) return String(byIndex.id);
+      throw new Error("Could not locate this message in conversation history. Refresh the page and try again.");
+    };
+
     submittingRef.current = true;
     try {
-      if (!isGuest) await editConversationMessage(activeSessionId, messageId, content);
+      let targetMessageId = messageId;
+      if (!isGuest) {
+        if (/^u-\d+$/.test(targetMessageId)) {
+          targetMessageId = await resolvePersistedMessageId();
+          updateThreadMessages(activeSessionId, (current) =>
+            current.map((m) => (m.id === messageId ? { ...m, id: targetMessageId } : m))
+          );
+        }
+        try {
+          await editConversationMessage(activeSessionId, targetMessageId, content);
+        } catch (editErr: any) {
+          if (editErr?.status === 404) {
+            const syncedId = await resolvePersistedMessageId();
+            updateThreadMessages(activeSessionId, (current) =>
+              current.map((m) => (m.id === targetMessageId ? { ...m, id: syncedId } : m))
+            );
+            targetMessageId = syncedId;
+            await editConversationMessage(activeSessionId, targetMessageId, content);
+          } else {
+            throw editErr;
+          }
+        }
+      }
       void handleSubmitQuery(content, {
-        replaceMessageId: messageId,
+        replaceMessageId: targetMessageId,
         historyOverride: history,
         selectedContext: selectedContextForMessage,
       });
@@ -3578,7 +3659,8 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
           }
         />
         {/* Compact Mobile-Only Header (< 768px) */}
-        <header className="relative z-10 md:hidden shrink-0 h-14 px-3 grid grid-cols-[40px_minmax(0,1fr)_40px] items-center gap-2 border-b border-[var(--border-subtle)] bg-sidebar/75 backdrop-blur-sm">
+        <header className="relative z-10 md:hidden shrink-0 pt-[env(safe-area-inset-top)] border-b border-[var(--border-subtle)] bg-sidebar/75 backdrop-blur-sm">
+          <div className="h-14 px-3 grid grid-cols-[40px_minmax(0,1fr)_40px] items-center gap-2">
           <button
             type="button"
             onClick={() => setMobileDrawerOpen(true)}
@@ -3614,6 +3696,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
           >
             <Plus className="w-5 h-5" />
           </button>
+          </div>
         </header>
 
         {activeTab !== "ask" && (
@@ -3695,6 +3778,10 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
             streamingText={streamingText}
             onFeedback={handleFeedbackMemo}
             onOpenDocuments={handleOpenDocumentsTab}
+            onOpenGoogleDrive={handleOpenGoogleDriveTab}
+            onOpenGitHub={handleOpenGitHubTab}
+            onOpenNotion={handleOpenNotionTab}
+            onOpenWebCrawler={handleOpenWebCrawlerTab}
             onUploadLocalFiles={handleUploadLocalFilesMemo}
             strategy={strategy}
             onChangeStrategy={setStrategy}
@@ -4041,6 +4128,18 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
                   } finally {
                     setImportingId(null);
                     setDriveLiveSyncActive(false);
+                  }
+                }}
+                onDocumentsChanged={async () => {
+                  if (activeWorkspaceId) {
+                    if (authUserIdRef.current) {
+                      clearCachedDocumentSuggestionsForScope(
+                        `auth:${authUserIdRef.current}:${activeWorkspaceId}`
+                      );
+                    }
+                    setLoadedDocuments(await listDocuments(activeWorkspaceId), activeWorkspaceId);
+                    forceRefreshSuggestionRef.current = true;
+                    setSuggestionRefreshNonce((prev) => prev + 1);
                   }
                 }}
                 driveLoading={driveLoading}

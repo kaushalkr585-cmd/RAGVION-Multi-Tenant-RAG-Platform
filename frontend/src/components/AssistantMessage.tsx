@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Copy,
   Check,
+  ExternalLink,
   RotateCcw,
   ThumbsUp,
   ThumbsDown,
@@ -358,11 +359,27 @@ export const AssistantMessage = React.memo(
                           : `Inspect excerpts from ${group.filename}`
                       }
                     >
-                      <span className="truncate max-w-[165px] font-medium">{group.filename}</span>
+                      <span className="truncate max-w-[165px] font-medium">
+                      {group.items[0]?.page_title || group.filename}
+                    </span>
                       {pageLabel && (
                         <span className="text-muted font-mono shrink-0">&middot; {pageLabel}</span>
                       )}
                     </button>
+                    {group.items[0]?.source_url &&
+                      (group.items[0].source_url.startsWith("https://") ||
+                        group.items[0].source_url.startsWith("http://")) && (
+                        <a
+                          href={group.items[0].source_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label={`Open source page ${group.items[0].source_url}`}
+                          title={group.items[0].source_url}
+                          className="text-muted hover:text-ink shrink-0 inline-flex items-center"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
                     <span className="inline-flex items-center gap-1 shrink-0">
                       {group.items.map((cit) => {
                         const isActive = activeCitationIndex === cit.citation_index;
@@ -502,11 +519,11 @@ export const AssistantMessage = React.memo(
                     aria-expanded={feedbackOpen}
                     aria-controls={`feedback-popover-${message.id}`}
                     className={`ragvion-btn inline-flex h-8 w-8 items-center justify-center rounded-lg cursor-pointer ${
-                      message.feedbackScore === 0.0 || feedbackSubmitted
+                      message.feedbackScore === 0.0
                         ? "bg-red-500/15 text-red-600 dark:text-red-400"
                         : "hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-muted hover:text-ink"
                     }`}
-                    aria-pressed={message.feedbackScore === 0.0 || feedbackSubmitted}
+                    aria-pressed={message.feedbackScore === 0.0}
                     title="Poor response"
                   >
                     <ThumbsDown className="w-3.5 h-3.5" />

@@ -32,15 +32,16 @@ import {
   WorkspaceItem,
 } from "@/lib/types";
 import {
-  computeWeightedBatchProgress,
   isDocumentActivelyProcessing,
 } from "@/lib/uploadProgress";
 import {
-  DocumentProcessingCard,
-  UploadBatchSummary,
   UploadTransferCard,
 } from "./DocumentUploadProgressCard";
 import { GoogleDriveIcon } from "./GoogleDriveIcon";
+import { GitHubConnectorCard, GitHubMark } from "./GitHubConnectorCard";
+import { NotionConnectorCard, NotionMark } from "./NotionConnectorCard";
+import { GlobeMark, WebKnowledgeImportCard } from "./WebKnowledgeImportCard";
+import { UnifiedIngestionMonitor, useUnifiedIngestionJobs } from "./UnifiedIngestionMonitor";
 import { UserAvatar } from "./shared/UserAvatar";
 
 interface VaultViewProps {
@@ -83,6 +84,7 @@ interface VaultViewProps {
   onSyncDrive: (strategy: ChunkingStrategy) => Promise<void>;
   onRefreshDrive: () => Promise<void>;
   onImportDriveFile: (fileId: string, strategy: ChunkingStrategy) => Promise<void>;
+  onDocumentsChanged?: () => void | Promise<void>;
   driveLoading: boolean;
   importingId: string | null;
 }
@@ -249,6 +251,12 @@ const WorkspaceDocumentRow = React.memo(function WorkspaceDocumentRow({
 
           {doc.source === "google_drive" ? (
             <GoogleDriveIcon className="w-4 h-4 shrink-0" />
+          ) : doc.source === "github" ? (
+            <GitHubMark className="w-4 h-4 text-ink shrink-0" />
+          ) : doc.source === "notion" ? (
+            <NotionMark className="w-4 h-4 text-ink shrink-0" />
+          ) : doc.source === "web" ? (
+            <GlobeMark className="w-4 h-4 text-ink shrink-0" />
           ) : (
             <FileText className="w-4 h-4 text-muted shrink-0" />
           )}
@@ -387,6 +395,7 @@ export function VaultView({
   onSyncDrive,
   onRefreshDrive,
   onImportDriveFile,
+  onDocumentsChanged,
   driveLoading,
   importingId,
 }: VaultViewProps) {
@@ -404,6 +413,43 @@ export function VaultView({
   const [creatingWs, setCreatingWs] = useState(false);
   const [confirmDeleteWs, setConfirmDeleteWs] = useState(false);
   const [deletingWs, setDeletingWs] = useState(false);
+  const [ingestionRefreshTick, setIngestionRefreshTick] = useState(0);
+  const bumpIngestionMonitor = useCallback(() => {
+    setIngestionRefreshTick((n) => n + 1);
+  }, []);
+  const handleIngestionCompleted = useCallback(() => {
+    void onDocumentsChanged?.();
+  }, [onDocumentsChanged]);
+
+  // Single SSE connection for the active workspace, partitioned into each source's own card
+  const ingestion = useUnifiedIngestionJobs({
+    workspaceId: activeWorkspaceId,
+    refreshSignal: ingestionRefreshTick,
+    onJobCompleted: handleIngestionCompleted,
+  });
+  const localIngestionJobs = useMemo(
+    () => ingestion.jobs.filter((j) => j.source_type === "local"),
+    [ingestion.jobs]
+  );
+  const driveIngestionJobs = useMemo(
+    () => ingestion.jobs.filter((j) => j.source_type === "google_drive"),
+    [ingestion.jobs]
+  );
+  const githubIngestionJobs = useMemo(
+    () => ingestion.jobs.filter((j) => j.source_type === "github"),
+    [ingestion.jobs]
+  );
+  const notionIngestionJobs = useMemo(
+    () => ingestion.jobs.filter((j) => j.source_type === "notion"),
+    [ingestion.jobs]
+  );
+  const webIngestionJobs = useMemo(
+    () =>
+      ingestion.jobs.filter(
+        (j) => j.source_type === "web" || j.source_type === "sitemap" || j.source_type === "crawl"
+      ),
+    [ingestion.jobs]
+  );
 
   const [searchInput, setSearchInput] = useState(driveSearchQuery);
   const [selectedDriveIds, setSelectedDriveIds] = useState<string[]>([]);
@@ -496,6 +542,7 @@ export function VaultView({
 
     try {
       await onUploadFiles(selectedFiles, chunkStrategy);
+      bumpIngestionMonitor();
       setUploadStatus({ kind: "idle" });
     } catch (err: any) {
       setUploadStatus({
@@ -515,21 +562,6 @@ export function VaultView({
     [activeUploads, activeWorkspaceId]
   );
 
-  const visibleProcessingCards = useMemo(() => {
-    const trackedSet = new Set(trackedProcessingDocIds);
-    const dismissedSet = new Set(dismissedProcessingIds);
-    return documents.filter((d) => {
-      if (dismissedSet.has(d.id)) return false;
-      if (isDocumentActivelyProcessing(d.status)) return true;
-      return trackedSet.has(d.id);
-    });
-  }, [documents, trackedProcessingDocIds, dismissedProcessingIds]);
-
-  const batchSummary = useMemo(
-    () => computeWeightedBatchProgress(visibleTransferCards, visibleProcessingCards),
-    [visibleTransferCards, visibleProcessingCards]
-  );
-
   const handleCreateWorkspace = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newWsName.trim()) return;
@@ -547,6 +579,7 @@ export function VaultView({
     setSyncingDrive(true);
     try {
       await onSyncDrive(chunkStrategy);
+      bumpIngestionMonitor();
     } finally {
       setSyncingDrive(false);
     }
@@ -590,6 +623,7 @@ export function VaultView({
     setBatchImporting(true);
     try {
       await onBatchImportDriveFiles(selectedDriveIds, chunkStrategy);
+      bumpIngestionMonitor();
       setSelectedDriveIds([]);
     } finally {
       setBatchImporting(false);
@@ -940,67 +974,21 @@ export function VaultView({
             </span>
           </div>
 
-          {(visibleTransferCards.length > 0 || visibleProcessingCards.length > 0) && (
-            <div className="space-y-2.5 pt-1">
-              {visibleTransferCards.length + visibleProcessingCards.length >= 2 ? (
-                <UploadBatchSummary
-                  summary={batchSummary}
-                  title="Document Upload & Ingestion"
-                  onDismissCompleted={
-                    onDismissProcessedCard
-                      ? () => {
-                          for (const doc of visibleProcessingCards) {
-                            if (doc.status === "completed") {
-                              onDismissProcessedCard(doc.id);
-                            }
-                          }
-                        }
-                      : undefined
-                  }
-                >
-                  {visibleTransferCards.map((item) => (
-                    <UploadTransferCard
-                      key={item.localId}
-                      item={item}
-                      onCancel={onCancelUpload}
-                      onRetry={onRetryUpload}
-                      onDismiss={onDismissUpload}
-                    />
-                  ))}
-                  {visibleProcessingCards.map((doc) => (
-                    <DocumentProcessingCard
-                      key={doc.id}
-                      doc={doc}
-                      onCancel={onCancelDocumentProcessing}
-                      onRetry={onRetryDocument}
-                      onDismiss={onDismissProcessedCard}
-                    />
-                  ))}
-                </UploadBatchSummary>
-              ) : (
-                <>
-                  {visibleTransferCards.map((item) => (
-                    <UploadTransferCard
-                      key={item.localId}
-                      item={item}
-                      onCancel={onCancelUpload}
-                      onRetry={onRetryUpload}
-                      onDismiss={onDismissUpload}
-                    />
-                  ))}
-                  {visibleProcessingCards.map((doc) => (
-                    <DocumentProcessingCard
-                      key={doc.id}
-                      doc={doc}
-                      onCancel={onCancelDocumentProcessing}
-                      onRetry={onRetryDocument}
-                      onDismiss={onDismissProcessedCard}
-                    />
-                  ))}
-                </>
-              )}
-            </div>
-          )}
+          <div className="space-y-2.5 pt-1">
+            {visibleTransferCards.length > 0 && (
+              <div className="space-y-2.5">
+                {visibleTransferCards.map((item) => (
+                  <UploadTransferCard
+                    key={item.localId}
+                    item={item}
+                    onCancel={onCancelUpload}
+                    onRetry={onRetryUpload}
+                    onDismiss={onDismissUpload}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
 
           {uploadStatus.kind === "error" && uploadStatus.message && (
             <div className="text-[12px] text-red-600 dark:text-red-400 flex items-center gap-1.5">
@@ -1008,6 +996,16 @@ export function VaultView({
               <span>{uploadStatus.message}</span>
             </div>
           )}
+
+          {/* Local Upload Ingestion Activity (inline inside Upload Documents card) */}
+          <UnifiedIngestionMonitor
+            jobs={localIngestionJobs}
+            onCancelJob={ingestion.cancelJob}
+            onRetryJob={ingestion.retryJob}
+            onDismissJob={ingestion.dismissJob}
+            onDismissJobs={ingestion.dismissJobs}
+            title="Upload Activity"
+          />
         </div>
       </section>
 
@@ -1022,7 +1020,7 @@ export function VaultView({
           </p>
         </div>
 
-        <div className="rounded-2xl bg-paper border border-[var(--border-subtle)] overflow-hidden">
+        <div id="google-drive-connector" className="scroll-mt-6 rounded-2xl bg-paper border border-[var(--border-subtle)] overflow-hidden">
           {/* Connection Header */}
           <div className="px-3.5 sm:px-5 py-3 sm:py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 border-b border-[var(--border-subtle)]">
             <div className="flex items-center gap-3 min-w-0">
@@ -1102,6 +1100,17 @@ export function VaultView({
               </button>
             )}
           </div>
+
+          {/* Google Drive Ingestion Activity (inline inside Google Drive card) */}
+          <UnifiedIngestionMonitor
+            jobs={driveIngestionJobs}
+            onCancelJob={ingestion.cancelJob}
+            onRetryJob={ingestion.retryJob}
+            onDismissJob={ingestion.dismissJob}
+            onDismissJobs={ingestion.dismissJobs}
+            title="Drive Ingestion Activity"
+            embedded
+          />
 
           {!isConnected ? (
             <div className="px-4 sm:px-5 py-6 text-[13px] text-secondary space-y-1.5">
@@ -1448,6 +1457,70 @@ export function VaultView({
             </div>
           )}
         </div>
+
+        <div id="github-connector" className="scroll-mt-6">
+          <GitHubConnectorCard
+            workspaceId={activeWorkspaceId}
+            chunkStrategy={chunkStrategy}
+            onDocumentsChanged={() => {
+              bumpIngestionMonitor();
+              return onDocumentsChanged?.();
+            }}
+            ingestionActivity={
+              <UnifiedIngestionMonitor
+                jobs={githubIngestionJobs}
+                onCancelJob={ingestion.cancelJob}
+                onRetryJob={ingestion.retryJob}
+                onDismissJob={ingestion.dismissJob}
+                onDismissJobs={ingestion.dismissJobs}
+                title="GitHub Ingestion Activity"
+                embedded
+              />
+            }
+          />
+        </div>
+
+        <div id="notion-connector" className="scroll-mt-6">
+          <NotionConnectorCard
+            workspaceId={activeWorkspaceId}
+            chunkStrategy={chunkStrategy}
+            onDocumentsChanged={() => {
+              bumpIngestionMonitor();
+              return onDocumentsChanged?.();
+            }}
+            ingestionActivity={
+              <UnifiedIngestionMonitor
+                jobs={notionIngestionJobs}
+                onCancelJob={ingestion.cancelJob}
+                onRetryJob={ingestion.retryJob}
+                onDismissJob={ingestion.dismissJob}
+                onDismissJobs={ingestion.dismissJobs}
+                title="Notion Ingestion Activity"
+                embedded
+              />
+            }
+          />
+        </div>
+
+        <WebKnowledgeImportCard
+          workspaceId={activeWorkspaceId}
+          chunkStrategy={chunkStrategy}
+          onDocumentsChanged={() => {
+            bumpIngestionMonitor();
+            return onDocumentsChanged?.();
+          }}
+          ingestionActivity={
+            <UnifiedIngestionMonitor
+              jobs={webIngestionJobs}
+              onCancelJob={ingestion.cancelJob}
+              onRetryJob={ingestion.retryJob}
+              onDismissJob={ingestion.dismissJob}
+              onDismissJobs={ingestion.dismissJobs}
+              title="Web Ingestion Activity"
+              embedded
+            />
+          }
+        />
       </section>
     </div>
   );

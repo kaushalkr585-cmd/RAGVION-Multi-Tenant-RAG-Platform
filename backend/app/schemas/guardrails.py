@@ -39,6 +39,9 @@ class CitationItem(BaseModel):
     quote_snippet: str = Field(..., description="Preview excerpt from the source chunk for UI popovers")
     score: float = Field(..., description="Retrieval relevance score")
     retrieval_method: Optional[str] = Field(default="hybrid", description="Retrieval stage that surfaced this chunk")
+    source_url: Optional[str] = Field(default=None, description="Original webpage URL for web-crawled sources")
+    page_title: Optional[str] = Field(default=None, description="Original webpage title for web-crawled sources")
+    source_type: Optional[str] = Field(default=None, description="Document origin type (local, google_drive, github, web)")
 
 
 class InputValidationResult(BaseModel):

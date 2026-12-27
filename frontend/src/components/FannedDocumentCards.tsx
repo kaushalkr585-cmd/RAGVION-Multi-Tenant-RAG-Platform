@@ -34,7 +34,7 @@ export function FannedDocumentCards({
 
   // Responsive sheet sizing
   const sheetW = compact ? "w-[96px] sm:w-[116px]" : "w-[118px] sm:w-[144px]";
-  const sheetH = compact ? "h-[58px] sm:h-[66px]" : "h-[68px] sm:h-[82px]";
+  const sheetH = compact ? "h-[54px] sm:h-[66px]" : "h-[56px] sm:h-[82px]";
 
   // Rotation and stacking offsets for 1, 2, or 3 visible physical sheets
   const activeConfigs =

@@ -399,6 +399,10 @@ class BM25Index:
                     page_number=chunk.page_number,
                     chunk_index=chunk.chunk_index,
                     retrieval_method="bm25",
+                    source_url=chunk.metadata.get("source_url"),
+                    page_title=chunk.metadata.get("page_title"),
+                    source_type=chunk.metadata.get("source_type") or chunk.metadata.get("source"),
+                    crawl_collection_id=chunk.metadata.get("crawl_collection_id"),
                 )
                 for score, chunk in top_candidates
             ]

@@ -16,6 +16,10 @@
   --ink-muted: #72726C;
   --thinking-shimmer-soft: #999992;
   --thinking-shimmer-peak: #D1D1CB;
+  --gemini-star-core: #DCE8FF;
+  --gemini-star-mid: #6E8EC2;
+  --gemini-star-edge: #466393;
+  --gemini-star-glow: rgba(110, 142, 194, 0.22);
   --obsidian: #141413;
   --border-subtle: rgba(24, 24, 22, 0.1);
 
@@ -57,6 +61,10 @@
 
 html.dark {
   color-scheme: dark;
+  --gemini-star-core: #EEF4FF;
+  --gemini-star-mid: #A8BEE6;
+  --gemini-star-edge: #6E87BA;
+  --gemini-star-glow: rgba(173, 195, 232, 0.34);
   --bg-alabaster: #141413;
   --bg-sidebar: #1B1B1A;
   --surface-paper: #222221;
@@ -473,6 +481,96 @@ html.dark {
   animation-delay: 0.32s;
 }
 
+/* Gemini-inspired three-particle crystalline orbital thinking indicator */
+.ragvion-gemini-stars {
+  width: 24px;
+  height: 24px;
+  overflow: visible;
+  filter: drop-shadow(0 0 2.5px var(--gemini-star-glow));
+}
+
+.ragvion-gemini-star {
+  will-change: transform, opacity;
+  transform-box: view-box;
+  transform-origin: 0px 0px;
+}
+
+.ragvion-gemini-star__glyph {
+  will-change: transform;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+/* Resting triangular formation + coordinated orbital rotation & subtle wave repositioning */
+.ragvion-gemini-star--1 {
+  transform: translate(7.5px, 9.2px);
+  animation: ragvion-gemini-orbit-1 4.8s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+.ragvion-gemini-star--2 {
+  transform: translate(14px, 20.4px);
+  animation: ragvion-gemini-orbit-2 4.8s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+.ragvion-gemini-star--3 {
+  transform: translate(20.5px, 9.2px);
+  animation: ragvion-gemini-orbit-3 4.8s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+.ragvion-gemini-star__glyph--1 {
+  animation: ragvion-gemini-spin-cw 3.6s linear infinite;
+}
+
+.ragvion-gemini-star__glyph--2 {
+  animation: ragvion-gemini-spin-ccw 4.1s linear infinite;
+}
+
+.ragvion-gemini-star__glyph--3 {
+  animation: ragvion-gemini-spin-cw 3.2s linear infinite;
+}
+
+@keyframes ragvion-gemini-spin-cw {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes ragvion-gemini-spin-ccw {
+  from { transform: rotate(360deg); }
+  to { transform: rotate(0deg); }
+}
+
+/* Smooth non-crossing choreography matching Gemini's recording:
+   triangular orbit -> horizontal line -> rising diagonal -> lower arc -> falling diagonal -> triangle */
+@keyframes ragvion-gemini-orbit-1 {
+  0%, 100% { transform: translate(7.5px, 9.2px); opacity: 0.96; }
+  14%      { transform: translate(10.6px, 6.8px); opacity: 1; }
+  28%      { transform: translate(7.0px, 10.2px); opacity: 0.94; }
+  42%      { transform: translate(7.0px, 17.6px); opacity: 0.9; }
+  56%      { transform: translate(7.0px, 17.6px); opacity: 0.98; }
+  70%      { transform: translate(7.0px, 10.2px); opacity: 0.92; }
+  85%      { transform: translate(7.2px, 9.4px); opacity: 0.98; }
+}
+
+@keyframes ragvion-gemini-orbit-2 {
+  0%, 100% { transform: translate(14.0px, 20.4px); opacity: 0.92; }
+  14%      { transform: translate(8.4px, 16.8px); opacity: 0.98; }
+  28%      { transform: translate(14.0px, 10.2px); opacity: 1; }
+  42%      { transform: translate(14.0px, 13.8px); opacity: 0.94; }
+  56%      { transform: translate(14.0px, 17.8px); opacity: 0.9; }
+  70%      { transform: translate(14.0px, 13.8px); opacity: 1; }
+  85%      { transform: translate(14.0px, 19.8px); opacity: 0.95; }
+}
+
+@keyframes ragvion-gemini-orbit-3 {
+  0%, 100% { transform: translate(20.5px, 9.2px); opacity: 0.9; }
+  14%      { transform: translate(20.2px, 15.8px); opacity: 0.95; }
+  28%      { transform: translate(21.0px, 10.2px); opacity: 0.98; }
+  42%      { transform: translate(21.0px, 10.2px); opacity: 0.92; }
+  56%      { transform: translate(21.0px, 17.6px); opacity: 1; }
+  70%      { transform: translate(21.0px, 17.6px); opacity: 0.94; }
+  85%      { transform: translate(20.8px, 10.2px); opacity: 0.96; }
+}
+
 .ragvion-skeleton {
   background: linear-gradient(90deg,
       var(--surface-hover) 25%,
@@ -652,6 +750,8 @@ button.ragvion-card-interactive:active:not(:disabled) {
   .ragvion-success-pop,
   .ragvion-live-dot,
   .ragvion-typing-dots>span,
+  .ragvion-gemini-star,
+  .ragvion-gemini-star__glyph,
   .ragvion-skeleton,
   .ragvion-btn,
   .ragvion-card-interactive,
@@ -667,6 +767,21 @@ button.ragvion-card-interactive:active:not(:disabled) {
     background: none;
     color: var(--ink-muted);
     -webkit-text-fill-color: currentColor;
+  }
+
+  .ragvion-gemini-star--1 {
+    transform: translate(7.5px, 9.2px) !important;
+    opacity: 0.96 !important;
+  }
+
+  .ragvion-gemini-star--2 {
+    transform: translate(14px, 20.4px) !important;
+    opacity: 0.92 !important;
+  }
+
+  .ragvion-gemini-star--3 {
+    transform: translate(20.5px, 9.2px) !important;
+    opacity: 0.9 !important;
   }
 }
 

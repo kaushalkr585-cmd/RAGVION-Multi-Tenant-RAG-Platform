@@ -151,7 +151,14 @@ export interface ManagedDocument {
   filename: string;
   fileType: string;
   fileSizeBytes: number;
-  source: "local" | "google_drive";
+  source: "local" | "google_drive" | "github" | "notion" | "web";
+  sourceUrl?: string | null;
+  canonicalUrl?: string | null;
+  pageTitle?: string | null;
+  crawlCollectionId?: string | null;
+  fetchedAt?: string | null;
+  lastModified?: string | null;
+  extractionStatus?: string | null;
   totalChunks: number;
   processedChunks?: number;
   selected: boolean;
@@ -195,6 +202,9 @@ export interface CitationItem {
   quote_snippet: string;
   score: number;
   retrieval_method?: string;
+  source_url?: string | null;
+  page_title?: string | null;
+  source_type?: string | null;
 }
 
 export interface RetrievedChunk {
@@ -831,4 +841,240 @@ export interface DocumentSuggestionsResponse {
   suggestions: string[];
   grounded_suggestions?: GroundedSuggestionItem[];
   error?: string | null;
+}
+
+// ---------- GitHub Repository Connector ----------
+
+export interface GitHubConnectorStatus {
+  connected: boolean;
+  configured: boolean;
+  mode: "live" | "mock";
+  needs_reauth: boolean;
+  login?: string | null;
+  name?: string | null;
+  avatar_url?: string | null;
+  app_slug: string;
+  install_url: string;
+  selected_repo?: string | null;
+  selected_branch?: string | null;
+  last_synced_commit_sha?: string | null;
+  last_sync_at?: string | null;
+  sync_status: string;
+  discovered_count: number;
+  indexed_count: number;
+  skipped_count: number;
+  failed_count: number;
+  last_error?: string | null;
+}
+
+export interface GitHubRepoItem {
+  full_name: string;
+  name: string;
+  owner: string;
+  default_branch: string;
+  private: boolean;
+  description?: string | null;
+  html_url?: string | null;
+  pushed_at?: string | null;
+  language?: string | null;
+}
+
+export interface GitHubRepoListResponse {
+  repos: GitHubRepoItem[];
+  total_repos: number;
+  mode: "live" | "mock";
+  connected_login?: string | null;
+}
+
+export interface GitHubTreeFile {
+  path: string;
+  name: string;
+  sha: string;
+  size_bytes: number;
+  category: "readme" | "docs" | "code" | "config" | string;
+  ingested_status?: string | null;
+  outdated: boolean;
+}
+
+export interface GitHubTreeResponse {
+  repo: string;
+  branch: string;
+  commit_sha?: string | null;
+  total_files: number;
+  files: GitHubTreeFile[];
+  mode: "live" | "mock";
+}
+
+export interface GitHubImportResult {
+  path: string;
+  filename: string;
+  sha?: string | null;
+  status: "success" | "skipped" | "error" | string;
+  document_id?: string | null;
+  chunk_count: number;
+  error_message?: string | null;
+}
+
+export interface GitHubBatchImportResponse {
+  repo: string;
+  branch: string;
+  commit_sha?: string | null;
+  total_requested: number;
+  indexed_count: number;
+  skipped_count: number;
+  failed_count: number;
+  total_chunks_created: number;
+  results: GitHubImportResult[];
+}
+
+// ---------- Notion Public OAuth Connector ----------
+
+export interface NotionConnectorStatus {
+  connected: boolean;
+  configured: boolean;
+  mode: "live" | "mock";
+  needs_reauth: boolean;
+  workspace_id?: string | null;
+  workspace_name?: string | null;
+  workspace_icon?: string | null;
+  owner_name?: string | null;
+  owner_email?: string | null;
+  last_sync_at?: string | null;
+  sync_status: string;
+  discovered_count: number;
+  indexed_count: number;
+  skipped_count: number;
+  failed_count: number;
+  last_error?: string | null;
+}
+
+export interface NotionPageItem {
+  id: string;
+  object_type: "page" | "database" | string;
+  title: string;
+  url?: string | null;
+  icon?: string | null;
+  parent_type?: string | null;
+  last_edited_time?: string | null;
+  archived: boolean;
+  ingested_status?: string | null;
+  outdated: boolean;
+}
+
+export interface NotionPageListResponse {
+  pages: NotionPageItem[];
+  total_pages: number;
+  mode: "live" | "mock";
+  workspace_name?: string | null;
+}
+
+export interface NotionImportResult {
+  page_id: string;
+  object_type: string;
+  title: string;
+  filename: string;
+  url?: string | null;
+  last_edited_time?: string | null;
+  status: "success" | "skipped" | "error" | string;
+  document_id?: string | null;
+  chunk_count: number;
+  error_message?: string | null;
+}
+
+export interface NotionBatchImportResponse {
+  workspace_name?: string | null;
+  total_requested: number;
+  indexed_count: number;
+  skipped_count: number;
+  failed_count: number;
+  total_chunks_created: number;
+  results: NotionImportResult[];
+}
+
+// ---------- Web Knowledge Crawler ----------
+
+export type CrawlMode = "single" | "sitemap" | "crawl";
+
+export type CrawlJobStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "partially_completed"
+  | "failed"
+  | "cancelled";
+
+export interface CrawlJob {
+  id: string;
+  collection_id: string;
+  workspace_id: string;
+  job_type: string;
+  status: CrawlJobStatus | string;
+  stage: string;
+  current_url?: string | null;
+  cancel_requested: boolean;
+  discovered_count: number;
+  queued_count: number;
+  fetched_count: number;
+  extracted_count: number;
+  indexed_count: number;
+  unchanged_count: number;
+  skipped_count: number;
+  failed_count: number;
+  total_chunks_created: number;
+  elapsed_ms: number;
+  error_message?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CrawlCollection {
+  id: string;
+  workspace_id: string;
+  name: string;
+  root_url: string;
+  origin: string;
+  mode: CrawlMode | string;
+  max_pages: number;
+  max_depth: number;
+  respect_robots: boolean;
+  chunking_strategy: ChunkingStrategy | string;
+  status: CrawlJobStatus | string;
+  robots_status?: string | null;
+  discovered_count: number;
+  indexed_count: number;
+  skipped_count: number;
+  failed_count: number;
+  total_chunks: number;
+  active_job?: CrawlJob | null;
+  last_crawled_at?: string | null;
+  last_error?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CrawlPage {
+  id: string;
+  collection_id: string;
+  document_id?: string | null;
+  normalized_url: string;
+  canonical_url?: string | null;
+  page_title?: string | null;
+  depth: number;
+  status: string;
+  extraction_status?: string | null;
+  skip_reason?: string | null;
+  error_message?: string | null;
+  content_hash?: string | null;
+  content_type?: string | null;
+  last_modified?: string | null;
+  chunk_count: number;
+  fetched_at?: string | null;
+  updated_at: string;
+}
+
+export interface StartCrawlResponse {
+  collection: CrawlCollection;
+  job: CrawlJob;
 }

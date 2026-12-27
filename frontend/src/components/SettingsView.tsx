@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -19,12 +19,20 @@ import {
   User,
 } from "@/components/icons";
 import {
+  GitHubConnectorStatus,
   KnowledgeMode,
   RagvionPreferences,
   ThemeMode,
   UserAccountState,
 } from "@/lib/types";
+import {
+  completeGitHubOAuthCallback,
+  disconnectGitHub,
+  getGitHubOAuthUrl,
+  getGitHubStatus,
+} from "@/lib/api";
 import { GoogleDriveIcon } from "./GoogleDriveIcon";
+import { GitHubMark } from "./GitHubConnectorCard";
 import { UserAvatar } from "./shared/UserAvatar";
 import { AccentColorSelector } from "./AccentColorSelector";
 import { useTheme } from "./ThemeProvider";
@@ -61,7 +69,64 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [activeSection, setActiveSection] = useState<SettingsSection>("account");
   const [driveActionLoading, setDriveActionLoading] = useState(false);
+  const [githubStatus, setGithubStatus] = useState<GitHubConnectorStatus | null>(null);
+  const [githubLoading, setGithubLoading] = useState(false);
+  const [githubActionLoading, setGithubActionLoading] = useState(false);
+  const [githubError, setGithubError] = useState<string | null>(null);
   const [avatarLoading, setAvatarLoading] = useState(false);
+
+  const loadGithubStatus = useCallback(async () => {
+    setGithubLoading(true);
+    setGithubError(null);
+    try {
+      const s = await getGitHubStatus();
+      setGithubStatus(s);
+    } catch (err) {
+      setGithubError(err instanceof Error ? err.message : "Failed to load GitHub status.");
+    } finally {
+      setGithubLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeSection === "integrations") {
+      void loadGithubStatus();
+    }
+  }, [activeSection, loadGithubStatus]);
+
+  const handleConnectGithub = async () => {
+    setGithubActionLoading(true);
+    setGithubError(null);
+    try {
+      const oauth = await getGitHubOAuthUrl();
+      if (oauth.mode === "mock") {
+        const next = await completeGitHubOAuthCallback({
+          code: "mock-oauth-code",
+          state: oauth.state,
+        });
+        setGithubStatus(next);
+        setGithubActionLoading(false);
+        return;
+      }
+      window.location.href = oauth.auth_url;
+    } catch (err) {
+      setGithubError(err instanceof Error ? err.message : "Failed to connect GitHub.");
+      setGithubActionLoading(false);
+    }
+  };
+
+  const handleDisconnectGithub = async () => {
+    setGithubActionLoading(true);
+    setGithubError(null);
+    try {
+      const next = await disconnectGitHub();
+      setGithubStatus(next);
+    } catch (err) {
+      setGithubError(err instanceof Error ? err.message : "Failed to disconnect GitHub.");
+    } finally {
+      setGithubActionLoading(false);
+    }
+  };
   const [avatarMsg, setAvatarMsg] = useState<string | null>(null);
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const [currPw, setCurrPw] = useState("");
@@ -702,6 +767,110 @@ export function SettingsView({
                     >
                       <GoogleDriveIcon className="w-4 h-4" />
                       {account.google_drive.needs_reauth ? "Reconnect Google Drive" : "Connect Google Drive"}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="paper-card rounded-2xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <GitHubMark className="w-6 h-6 text-ink" />
+                    <div>
+                      <h3 className="text-sm font-semibold text-ink m-0">GitHub</h3>
+                      <p className="text-xs text-secondary mt-0.5 m-0">
+                        GitHub App OAuth connector for READMEs, docs, and source files.
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`text-xs font-medium px-2.5 py-0.5 rounded-full ${
+                      githubStatus?.connected
+                        ? "bg-emerald-500/15 text-emerald-500"
+                        : githubStatus?.needs_reauth
+                          ? "bg-amber-500/15 text-amber-400"
+                          : "bg-stone text-muted"
+                    }`}
+                  >
+                    {githubLoading
+                      ? "Checking…"
+                      : githubStatus?.connected
+                        ? githubStatus.mode === "mock"
+                          ? "Connected (mock)"
+                          : "Connected"
+                        : githubStatus?.needs_reauth
+                          ? "Re-auth Required"
+                          : "Disconnected"}
+                  </span>
+                </div>
+
+                {githubError && (
+                  <div className="text-xs text-red-600 dark:text-red-400">{githubError}</div>
+                )}
+
+                {githubStatus?.connected ? (
+                  <div className="p-3.5 rounded-xl bg-alabaster border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      {githubStatus.avatar_url && (
+                        <img
+                          src={githubStatus.avatar_url}
+                          alt={githubStatus.login || "GitHub user"}
+                          className="w-8 h-8 rounded-full object-cover border border-[var(--border-subtle)] shrink-0"
+                        />
+                      )}
+                      <div className="text-xs space-y-0.5 min-w-0">
+                        <div className="font-medium text-ink truncate">
+                          {githubStatus.name
+                            ? `${githubStatus.name} (@${githubStatus.login || "github"})`
+                            : githubStatus.login
+                              ? `@${githubStatus.login}`
+                              : "GitHub OAuth Session"}
+                        </div>
+                        <div className="text-muted font-mono truncate">
+                          {githubStatus.selected_repo
+                            ? `Repo: ${githubStatus.selected_repo}`
+                            : `Mode: ${githubStatus.mode}`}
+                          {githubStatus.indexed_count
+                            ? ` · ${githubStatus.indexed_count} indexed`
+                            : ""}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={githubActionLoading}
+                        onClick={() => void handleDisconnectGithub()}
+                        className="h-9 px-3 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] text-xs font-medium text-ink inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        {githubActionLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <LogOut className="w-3.5 h-3.5" />
+                        )}
+                        Disconnect
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-3.5 rounded-xl bg-alabaster border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="text-xs text-secondary">
+                      {githubStatus?.needs_reauth
+                        ? "Your GitHub authorization expired or was revoked."
+                        : "Connect GitHub to browse repositories and sync files with incremental commit-SHA tracking."}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={githubActionLoading || githubLoading}
+                      onClick={() => void handleConnectGithub()}
+                      className="ragvion-accent-btn h-9 px-4 rounded-lg text-xs font-medium inline-flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      {githubActionLoading ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <GitHubMark className="w-4 h-4" />
+                      )}
+                      {githubStatus?.needs_reauth ? "Reconnect GitHub" : "Connect GitHub"}
                     </button>
                   </div>
                 )}

@@ -417,6 +417,166 @@ class Settings(BaseSettings):
         description="Whether to use mock Google Drive responses when real credentials are not supplied.",
     )
 
+    # --- GitHub App / Repository Connector Settings ---
+    GITHUB_APP_ID: str = Field(
+        default="",
+        description="GitHub App numeric ID (public identifier).",
+    )
+    GITHUB_APP_SLUG: str = Field(
+        default="ragvion",
+        description="GitHub App URL slug (e.g. 'ragvion' for https://github.com/apps/ragvion).",
+    )
+    GITHUB_CLIENT_ID: str = Field(
+        default="",
+        description="GitHub App OAuth Client ID.",
+    )
+    GITHUB_CLIENT_SECRET: str = Field(
+        default="",
+        description="GitHub App OAuth Client Secret (set strictly via env, never committed).",
+    )
+    GITHUB_PRIVATE_KEY_PATH: str = Field(
+        default="",
+        description="Optional path to GitHub App private key (.pem) file for installation tokens.",
+    )
+    GITHUB_PRIVATE_KEY_PEM: str = Field(
+        default="",
+        description="Optional inline GitHub App private key PEM string (supports escaped \\n).",
+    )
+    GITHUB_OAUTH_REDIRECT_URI: str = Field(
+        default="",
+        description="Optional explicit OAuth callback URI override for GitHub App.",
+    )
+    GITHUB_MOCK_MODE: bool = Field(
+        default=True,
+        description="Use deterministic in-memory mock repositories when real GitHub credentials are unset.",
+    )
+    GITHUB_MAX_FILE_BYTES: int = Field(
+        default=2 * 1024 * 1024,
+        ge=1024,
+        le=20 * 1024 * 1024,
+        description="Maximum bytes fetched per repository file.",
+    )
+    GITHUB_MAX_FILES_PER_SYNC: int = Field(
+        default=50,
+        ge=1,
+        le=250,
+        description="Maximum files indexed in a single repository sync batch.",
+    )
+
+    # --- Notion Public OAuth Connector Settings ---
+    NOTION_CLIENT_ID: str = Field(
+        default="",
+        description="Notion Public Integration OAuth Client ID.",
+    )
+    NOTION_CLIENT_SECRET: str = Field(
+        default="",
+        description="Notion Public Integration OAuth Client Secret (set strictly via env, never committed).",
+    )
+    NOTION_OAUTH_REDIRECT_URI: str = Field(
+        default="",
+        description="Explicit OAuth callback URI registered in Notion (defaults to backend /api/v1/connectors/notion/oauth/callback).",
+    )
+    NOTION_API_VERSION: str = Field(
+        default="2022-06-28",
+        description="Notion REST API version header (Notion-Version).",
+    )
+    NOTION_MOCK_MODE: bool = Field(
+        default=True,
+        description="Use deterministic mock Notion pages/databases when live OAuth credentials are unset.",
+    )
+    NOTION_MAX_PAGES_PER_SYNC: int = Field(
+        default=50,
+        ge=1,
+        le=200,
+        description="Maximum Notion pages/databases imported in a single sync/import batch.",
+    )
+    NOTION_MAX_DATABASE_ROWS: int = Field(
+        default=100,
+        ge=1,
+        le=500,
+        description="Maximum rows queried per Notion database.",
+    )
+    NOTION_MAX_BLOCK_DEPTH: int = Field(
+        default=4,
+        ge=1,
+        le=8,
+        description="Maximum nesting depth when recursively converting Notion blocks to Markdown.",
+    )
+    NOTION_REQUEST_INTERVAL_SECONDS: float = Field(
+        default=0.35,
+        ge=0.0,
+        le=5.0,
+        description="Minimum spacing between Notion API requests to respect ~3 req/s rate limit.",
+    )
+
+    # --- Web Knowledge Crawler Settings (SSRF-hardened URL / Sitemap / Docs Crawl) ---
+    WEB_CRAWL_DEFAULT_MAX_PAGES: int = Field(
+        default=100,
+        ge=1,
+        le=500,
+        description="Default maximum pages crawled per job.",
+    )
+    WEB_CRAWL_MAX_PAGES_LIMIT: int = Field(
+        default=500,
+        ge=1,
+        le=500,
+        description="Strict server-side ceiling on pages per crawl job.",
+    )
+    WEB_CRAWL_DEFAULT_MAX_DEPTH: int = Field(
+        default=3,
+        ge=0,
+        le=5,
+        description="Default maximum link crawl depth from root URL.",
+    )
+    WEB_CRAWL_MAX_DEPTH_LIMIT: int = Field(
+        default=5,
+        ge=0,
+        le=5,
+        description="Strict server-side ceiling on link crawl depth.",
+    )
+    WEB_CRAWL_MAX_CONCURRENCY: int = Field(
+        default=5,
+        ge=1,
+        le=10,
+        description="Default concurrent fetches per crawl job (clamped server-side <= 10).",
+    )
+    WEB_CRAWL_MAX_REDIRECTS: int = Field(
+        default=5,
+        ge=0,
+        le=10,
+        description="Maximum validated HTTP redirects followed per URL.",
+    )
+    WEB_CRAWL_REQUEST_TIMEOUT_SEC: float = Field(
+        default=15.0,
+        ge=2.0,
+        le=30.0,
+        description="Per-request read timeout in seconds.",
+    )
+    WEB_CRAWL_MAX_RESPONSE_BYTES: int = Field(
+        default=5 * 1024 * 1024,
+        ge=64 * 1024,
+        le=20 * 1024 * 1024,
+        description="Strict maximum downloaded bytes per fetched webpage or sitemap.",
+    )
+    WEB_CRAWL_DELAY_SEC: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=5.0,
+        description="Polite delay between requests to the same origin (seconds).",
+    )
+    WEB_CRAWL_MAX_DURATION_SEC: int = Field(
+        default=600,
+        ge=30,
+        le=3600,
+        description="Hard wall-clock ceiling for a single crawl job in seconds.",
+    )
+    WEB_CRAWL_MIN_CONTENT_CHARS: int = Field(
+        default=80,
+        ge=20,
+        le=2000,
+        description="Minimum meaningful extracted characters required to index a webpage.",
+    )
+
     # --- Observability with Langfuse (Milestone 7) ---
     LANGFUSE_PUBLIC_KEY: str = Field(
         default="",

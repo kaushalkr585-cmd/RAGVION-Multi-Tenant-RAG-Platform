@@ -203,6 +203,9 @@ class DocumentRecord(Base):
     __table_args__ = (
         Index("ix_documents_owner_ws", "owner_id", "workspace_id"),
         Index("ix_documents_drive_id", "owner_id", "drive_file_id"),
+        Index("ix_documents_github_repo_path", "owner_id", "github_repo", "github_path"),
+        Index("ix_documents_web_source_url", "owner_id", "workspace_id", "source_url"),
+        Index("ix_documents_crawl_collection", "crawl_collection_id"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
@@ -222,6 +225,20 @@ class DocumentRecord(Base):
     drive_modified_time: Mapped[Optional[str]] = mapped_column(
         String(64), nullable=True
     )
+    github_repo: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    github_path: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    github_sha: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    source_url: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    canonical_url: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    page_title: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    crawl_collection_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("crawl_collections.id", ondelete="SET NULL"), nullable=True
+    )
+    fetched_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_modified: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    extraction_status: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     storage_path: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     chunking_strategy: Mapped[str] = mapped_column(
         String(32), default="recursive", nullable=False
@@ -310,6 +327,75 @@ class DocumentIngestionJobRecord(Base):
     )
 
 
+class IngestionJobRecord(Base):
+    """Unified persistent ingestion job shared across all sources (local, Drive, GitHub, web, sitemap, crawl).
+
+    Authoritative database source of truth paired with live SSE progress streaming.
+    """
+
+    __tablename__ = "ingestion_jobs"
+    __table_args__ = (
+        Index("ix_ingestion_jobs_owner_ws_created", "owner_id", "workspace_id", "created_at"),
+        Index("ix_ingestion_jobs_owner_status", "owner_id", "status"),
+        Index("ix_ingestion_jobs_source_ref", "source_type", "source_ref_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False)  # local | google_drive | github | web | sitemap | crawl | <future>
+    source_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_ref_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    document_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("documents.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    parent_job_id: Mapped[Optional[str]] = mapped_column(String(64), index=True, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)  # queued | running | completed | partially_completed | failed | cancelled
+    current_stage: Mapped[str] = mapped_column(String(64), default="receiving", nullable=False)
+    progress_pct: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    is_indeterminate: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    message: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    chunking_strategy: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    embedding_model: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    loaded_bytes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    total_bytes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    pages_processed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_pages: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    files_total: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    files_processed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    files_succeeded: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    files_skipped: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    files_failed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_chunks: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    embeddings_generated: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    embedding_batch: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_embedding_batches: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    indexed_vectors: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_vectors: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    duration_ms: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    items_json: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    error_stage: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    last_event_seq: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    started_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
 class DocumentChunkRecord(Base):
     """Persisted text chunks allowing BM25 index hydration across server restarts."""
 
@@ -379,6 +465,231 @@ class DriveIntegrationRecord(Base):
     last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     connected_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class GitHubIntegrationRecord(Base):
+    """Per-user GitHub App OAuth credentials, selected repo, and incremental commit SHA checkpoint."""
+
+    __tablename__ = "github_integrations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
+    workspace_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    connected: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    github_user_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    github_login: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    github_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    github_avatar_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    installation_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    encrypted_access_token: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    encrypted_refresh_token: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    token_expiry: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    token_revoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    selected_repo_full_name: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    selected_branch: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    last_synced_commit_sha: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    last_sync_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_sync_status: Mapped[str] = mapped_column(
+        String(32), default="idle", nullable=False
+    )
+    discovered_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    indexed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    connected_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class NotionIntegrationRecord(Base):
+    """Per-user Notion Public OAuth credentials, workspace info, and sync checkpoint."""
+
+    __tablename__ = "notion_integrations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
+    workspace_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    connected: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    notion_workspace_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    notion_workspace_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    notion_workspace_icon: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    bot_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    owner_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    owner_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    encrypted_access_token: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    token_revoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    last_sync_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_sync_status: Mapped[str] = mapped_column(
+        String(32), default="idle", nullable=False
+    )
+    discovered_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    indexed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    connected_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class CrawlCollectionRecord(Base):
+    """Workspace-scoped web crawl collection grouping individually manageable webpage documents."""
+
+    __tablename__ = "crawl_collections"
+    __table_args__ = (
+        Index("ix_crawl_collections_owner_ws", "owner_id", "workspace_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    root_url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    origin: Mapped[str] = mapped_column(String(255), nullable=False)
+    mode: Mapped[str] = mapped_column(String(32), default="crawl", nullable=False)  # single | sitemap | crawl
+    max_pages: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+    max_depth: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    respect_robots: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    chunking_strategy: Mapped[str] = mapped_column(String(32), default="recursive", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
+    robots_status: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    discovered_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    indexed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_chunks: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_crawled_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class CrawlJobRecord(Base):
+    """Background execution record for an initial web crawl, re-crawl, or failed-page retry."""
+
+    __tablename__ = "crawl_jobs"
+    __table_args__ = (
+        Index("ix_crawl_jobs_collection_created", "collection_id", "created_at"),
+        Index("ix_crawl_jobs_owner_status", "owner_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    collection_id: Mapped[str] = mapped_column(
+        ForeignKey("crawl_collections.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    owner_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    job_type: Mapped[str] = mapped_column(String(32), default="initial", nullable=False)  # initial | recrawl | retry_failed
+    status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
+    stage: Mapped[str] = mapped_column(String(64), default="queued", nullable=False)
+    current_url: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    discovered_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    queued_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    fetched_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    extracted_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    indexed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    unchanged_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_chunks_created: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    elapsed_ms: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class CrawlPageRecord(Base):
+    """Per-URL state, content hash, skip/error reasons, and linked DocumentRecord for a crawl collection."""
+
+    __tablename__ = "crawl_pages"
+    __table_args__ = (
+        UniqueConstraint("collection_id", "normalized_url", name="uq_crawl_page_collection_url"),
+        Index("ix_crawl_pages_owner_ws", "owner_id", "workspace_id"),
+        Index("ix_crawl_pages_collection_status", "collection_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    collection_id: Mapped[str] = mapped_column(
+        ForeignKey("crawl_collections.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    owner_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    document_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("documents.id", ondelete="SET NULL"), nullable=True
+    )
+    normalized_url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    canonical_url: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    page_title: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    depth: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="discovered", nullable=False)  # discovered|fetching|indexed|unchanged|skipped|failed|cancelled|deleted
+    extraction_status: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    skip_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    content_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    content_type: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    last_modified: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    chunk_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    fetched_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
