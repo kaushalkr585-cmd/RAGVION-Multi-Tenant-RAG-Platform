@@ -447,8 +447,8 @@ class Settings(BaseSettings):
         description="Optional explicit OAuth callback URI override for GitHub App.",
     )
     GITHUB_MOCK_MODE: bool = Field(
-        default=True,
-        description="Use deterministic in-memory mock repositories when real GitHub credentials are unset.",
+        default=False,
+        description="Use deterministic in-memory mock repositories (for isolated automated tests only).",
     )
     GITHUB_MAX_FILE_BYTES: int = Field(
         default=2 * 1024 * 1024,
@@ -481,8 +481,8 @@ class Settings(BaseSettings):
         description="Notion REST API version header (Notion-Version).",
     )
     NOTION_MOCK_MODE: bool = Field(
-        default=True,
-        description="Use deterministic mock Notion pages/databases when live OAuth credentials are unset.",
+        default=False,
+        description="Use deterministic mock Notion pages/databases (for isolated automated tests only).",
     )
     NOTION_MAX_PAGES_PER_SYNC: int = Field(
         default=50,

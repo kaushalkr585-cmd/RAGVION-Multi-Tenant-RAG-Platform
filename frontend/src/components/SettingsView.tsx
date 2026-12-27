@@ -21,18 +21,22 @@ import {
 import {
   GitHubConnectorStatus,
   KnowledgeMode,
+  NotionConnectorStatus,
   RagvionPreferences,
   ThemeMode,
   UserAccountState,
 } from "@/lib/types";
 import {
-  completeGitHubOAuthCallback,
   disconnectGitHub,
+  disconnectNotion,
   getGitHubOAuthUrl,
   getGitHubStatus,
+  getNotionOAuthUrl,
+  getNotionStatus,
 } from "@/lib/api";
 import { GoogleDriveIcon } from "./GoogleDriveIcon";
 import { GitHubMark } from "./GitHubConnectorCard";
+import { NotionMark } from "./NotionConnectorCard";
 import { UserAvatar } from "./shared/UserAvatar";
 import { AccentColorSelector } from "./AccentColorSelector";
 import { useTheme } from "./ThemeProvider";
@@ -73,6 +77,10 @@ export function SettingsView({
   const [githubLoading, setGithubLoading] = useState(false);
   const [githubActionLoading, setGithubActionLoading] = useState(false);
   const [githubError, setGithubError] = useState<string | null>(null);
+  const [notionStatus, setNotionStatus] = useState<NotionConnectorStatus | null>(null);
+  const [notionLoading, setNotionLoading] = useState(false);
+  const [notionActionLoading, setNotionActionLoading] = useState(false);
+  const [notionError, setNotionError] = useState<string | null>(null);
   const [avatarLoading, setAvatarLoading] = useState(false);
 
   const loadGithubStatus = useCallback(async () => {
@@ -88,26 +96,56 @@ export function SettingsView({
     }
   }, []);
 
+  const loadNotionStatus = useCallback(async () => {
+    setNotionLoading(true);
+    setNotionError(null);
+    try {
+      const s = await getNotionStatus();
+      setNotionStatus(s);
+    } catch (err) {
+      setNotionError(err instanceof Error ? err.message : "Failed to load Notion status.");
+    } finally {
+      setNotionLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (activeSection === "integrations") {
       void loadGithubStatus();
+      void loadNotionStatus();
     }
-  }, [activeSection, loadGithubStatus]);
+  }, [activeSection, loadGithubStatus, loadNotionStatus]);
+
+  const handleConnectNotion = async () => {
+    setNotionActionLoading(true);
+    setNotionError(null);
+    try {
+      const oauth = await getNotionOAuthUrl();
+      window.location.href = oauth.auth_url;
+    } catch (err) {
+      setNotionError(err instanceof Error ? err.message : "Failed to connect Notion.");
+      setNotionActionLoading(false);
+    }
+  };
+
+  const handleDisconnectNotion = async () => {
+    setNotionActionLoading(true);
+    setNotionError(null);
+    try {
+      const next = await disconnectNotion();
+      setNotionStatus(next);
+    } catch (err) {
+      setNotionError(err instanceof Error ? err.message : "Failed to disconnect Notion.");
+    } finally {
+      setNotionActionLoading(false);
+    }
+  };
 
   const handleConnectGithub = async () => {
     setGithubActionLoading(true);
     setGithubError(null);
     try {
       const oauth = await getGitHubOAuthUrl();
-      if (oauth.mode === "mock") {
-        const next = await completeGitHubOAuthCallback({
-          code: "mock-oauth-code",
-          state: oauth.state,
-        });
-        setGithubStatus(next);
-        setGithubActionLoading(false);
-        return;
-      }
       window.location.href = oauth.auth_url;
     } catch (err) {
       setGithubError(err instanceof Error ? err.message : "Failed to connect GitHub.");
@@ -795,9 +833,7 @@ export function SettingsView({
                     {githubLoading
                       ? "Checking…"
                       : githubStatus?.connected
-                        ? githubStatus.mode === "mock"
-                          ? "Connected (mock)"
-                          : "Connected"
+                        ? "Connected"
                         : githubStatus?.needs_reauth
                           ? "Re-auth Required"
                           : "Disconnected"}
@@ -871,6 +907,109 @@ export function SettingsView({
                         <GitHubMark className="w-4 h-4" />
                       )}
                       {githubStatus?.needs_reauth ? "Reconnect GitHub" : "Connect GitHub"}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="paper-card rounded-2xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <NotionMark className="w-6 h-6 text-ink" />
+                    <div>
+                      <h3 className="text-sm font-semibold text-ink m-0">Notion</h3>
+                      <p className="text-xs text-secondary mt-0.5 m-0">
+                        Public OAuth connector for syncing Notion pages and databases.
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`text-xs font-medium px-2.5 py-0.5 rounded-full ${
+                      notionStatus?.connected
+                        ? "bg-emerald-500/15 text-emerald-500"
+                        : notionStatus?.needs_reauth
+                          ? "bg-amber-500/15 text-amber-400"
+                          : "bg-stone text-muted"
+                    }`}
+                  >
+                    {notionLoading
+                      ? "Checking…"
+                      : notionStatus?.connected
+                        ? "Connected"
+                        : notionStatus?.needs_reauth
+                          ? "Re-auth Required"
+                          : "Disconnected"}
+                  </span>
+                </div>
+
+                {notionError && (
+                  <div className="text-xs text-red-600 dark:text-red-400">{notionError}</div>
+                )}
+
+                {notionStatus?.connected ? (
+                  <div className="p-3.5 rounded-xl bg-alabaster border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      {notionStatus.workspace_icon &&
+                      (notionStatus.workspace_icon.startsWith("https://") ||
+                        notionStatus.workspace_icon.startsWith("http://")) ? (
+                        <img
+                          src={notionStatus.workspace_icon}
+                          alt={notionStatus.workspace_name || "Notion workspace"}
+                          className="w-8 h-8 rounded-full object-cover border border-[var(--border-subtle)] shrink-0"
+                        />
+                      ) : notionStatus.workspace_icon ? (
+                        <span className="w-8 h-8 rounded-full bg-[var(--surface-stone)] border border-[var(--border-subtle)] flex items-center justify-center text-sm shrink-0">
+                          {notionStatus.workspace_icon}
+                        </span>
+                      ) : null}
+                      <div className="text-xs space-y-0.5 min-w-0">
+                        <div className="font-medium text-ink truncate">
+                          {notionStatus.workspace_name || "Notion Workspace"}
+                          {notionStatus.owner_email ? ` (${notionStatus.owner_email})` : ""}
+                        </div>
+                        <div className="text-muted font-mono truncate">
+                          Mode: {notionStatus.mode}
+                          {notionStatus.indexed_count
+                            ? ` · ${notionStatus.indexed_count} indexed`
+                            : ""}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={notionActionLoading}
+                        onClick={() => void handleDisconnectNotion()}
+                        className="h-9 px-3 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] text-xs font-medium text-ink inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        {notionActionLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <LogOut className="w-3.5 h-3.5" />
+                        )}
+                        Disconnect
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-3.5 rounded-xl bg-alabaster border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="text-xs text-secondary">
+                      {notionStatus?.needs_reauth
+                        ? "Your Notion authorization expired or was revoked."
+                        : "Connect Notion to select pages and databases and keep them synced with your workspace."}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={notionActionLoading || notionLoading}
+                      onClick={() => void handleConnectNotion()}
+                      className="ragvion-accent-btn h-9 px-4 rounded-lg text-xs font-medium inline-flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      {notionActionLoading ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <NotionMark className="w-4 h-4" />
+                      )}
+                      {notionStatus?.needs_reauth ? "Reconnect Notion" : "Connect Notion"}
                     </button>
                   </div>
                 )}

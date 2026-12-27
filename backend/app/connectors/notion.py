@@ -433,11 +433,10 @@ class NotionClient:
 
     def __init__(self, *, mock_mode: Optional[bool] = None) -> None:
         settings = get_settings()
-        has_live_creds = bool(settings.NOTION_CLIENT_ID and settings.NOTION_CLIENT_SECRET)
         if mock_mode is not None:
             self.mock_mode = mock_mode
         else:
-            self.mock_mode = bool(settings.NOTION_MOCK_MODE or not has_live_creds)
+            self.mock_mode = bool(settings.NOTION_MOCK_MODE)
         self.client_id = settings.NOTION_CLIENT_ID
         self.client_secret = settings.NOTION_CLIENT_SECRET
         self.api_version = settings.NOTION_API_VERSION or "2022-06-28"

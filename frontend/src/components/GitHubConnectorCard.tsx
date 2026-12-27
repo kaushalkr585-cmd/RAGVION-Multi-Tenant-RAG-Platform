@@ -13,7 +13,6 @@ import {
   Search,
 } from "@/components/icons";
 import {
-  completeGitHubOAuthCallback,
   disconnectGitHub,
   getGitHubOAuthUrl,
   getGitHubStatus,
@@ -162,16 +161,6 @@ export function GitHubConnectorCard({
     setBusy(true);
     try {
       const oauth = await getGitHubOAuthUrl();
-      if (oauth.mode === "mock") {
-        await completeGitHubOAuthCallback({
-          code: "mock-oauth-code",
-          state: oauth.state,
-        });
-        await loadStatusAndRepos();
-        setMessage("Connected to GitHub (mock mode).");
-        setBusy(false);
-        return;
-      }
       window.location.href = oauth.auth_url;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to connect GitHub.");
@@ -275,9 +264,7 @@ export function GitHubConnectorCard({
                 {loading
                   ? "Checking…"
                   : isConnected
-                  ? status?.mode === "mock"
-                    ? "Connected (mock)"
-                    : "Connected"
+                  ? "Connected"
                   : status?.needs_reauth
                   ? "Needs reconnect"
                   : "Not connected"}

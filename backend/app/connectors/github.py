@@ -173,11 +173,10 @@ class GitHubClient:
 
     def __init__(self, *, mock_mode: Optional[bool] = None) -> None:
         settings = get_settings()
-        has_live_creds = bool(settings.GITHUB_CLIENT_ID and settings.GITHUB_CLIENT_SECRET)
         if mock_mode is not None:
             self.mock_mode = mock_mode
         else:
-            self.mock_mode = bool(settings.GITHUB_MOCK_MODE or not has_live_creds)
+            self.mock_mode = bool(settings.GITHUB_MOCK_MODE)
         self.app_id = settings.GITHUB_APP_ID
         self.app_slug = settings.GITHUB_APP_SLUG or "ragvion"
         self.client_id = settings.GITHUB_CLIENT_ID
