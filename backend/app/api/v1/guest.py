@@ -2537,6 +2537,8 @@ async def guest_chat_stream(
                     sanitized_query,
                     retrieved_chunks,
                     guest_history,
+                    owner_id=str(gid or ""),
+                    workspace_id="",
                 )
                 writing_plan_note = (
                     build_writing_plan_directive(writing_plan)

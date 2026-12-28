@@ -1548,7 +1548,13 @@ class RAGWorkflowOrchestrator:
             build_writing_plan_directive,
         )
 
-        writing_plan = build_writing_plan(query, chunks, response_history)
+        writing_plan = build_writing_plan(
+            query,
+            chunks,
+            response_history,
+            owner_id=str(state.get("user_id") or ""),
+            workspace_id=str(state.get("workspace_id") or ""),
+        )
         if writing_plan.artifact_type != "none":
             wp_directive = build_writing_plan_directive(writing_plan)
             if wp_directive:
@@ -1693,7 +1699,13 @@ class RAGWorkflowOrchestrator:
             verify_external_writing_grounding,
         )
 
-        wp = build_writing_plan(query, chunks, state.get("history", []))
+        wp = build_writing_plan(
+            query,
+            chunks,
+            state.get("history", []),
+            owner_id=str(state.get("user_id") or ""),
+            workspace_id=str(state.get("workspace_id") or ""),
+        )
         ext_writing_status: Optional[str] = None
         if wp.artifact_type != "none" and wp.should_omit_inline_citations and chunks:
             _src_text = "\n".join(c.text or "" for c in chunks)

@@ -992,7 +992,7 @@ export function UnifiedAskView({
                 ref={messagesContainerRef}
                 data-thread-scroll="true"
                 onScroll={handleContainerScroll}
-                className="h-full overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-8 pt-5 pb-16 md:pb-8"
+                className="h-full overflow-y-auto overscroll-contain px-2.5 sm:px-6 md:px-8 pt-4 sm:pt-5 pb-14 md:pb-8"
               >
                 <div
                   key={stableThreadSwitchKey}
@@ -1125,7 +1125,7 @@ export function UnifiedAskView({
                   <button
                     type="button"
                     onClick={jumpToPresent}
-                    className="ragvion-btn ragvion-popover-enter pointer-events-auto inline-flex h-9 w-9 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-alabaster/95 text-ink shadow-lg backdrop-blur-sm hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/40 cursor-pointer"
+                    className="ragvion-btn ragvion-popover-enter pointer-events-auto inline-flex h-9 w-9 items-center justify-center rounded-full border border-black/15 dark:border-white/20 bg-paper/95 text-ink shadow-lg backdrop-blur-md hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/40 cursor-pointer"
                     aria-label="Jump to present"
                     title="Jump to present"
                   >
@@ -1136,7 +1136,7 @@ export function UnifiedAskView({
             </div>
 
             {/* Region C: Stationary Bottom Message Composer */}
-            <div className="shrink-0 relative z-20 px-3 sm:px-6 md:px-8 pt-2.5 sm:pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-[var(--border-subtle)] bg-alabaster/95 backdrop-blur-sm md:border-t-0 md:bg-gradient-to-t md:from-alabaster md:via-alabaster/95 md:to-transparent md:backdrop-blur-none">
+            <div className="shrink-0 relative z-20 px-2.5 sm:px-6 md:px-8 pt-2 sm:pt-3 pb-[max(0.625rem,env(safe-area-inset-bottom))] border-t border-[var(--border-subtle)] bg-alabaster/95 backdrop-blur-sm md:border-t-0 md:bg-gradient-to-t md:from-alabaster md:via-alabaster/95 md:to-transparent md:backdrop-blur-none">
               <div className="max-w-[760px] w-full mx-auto">
                 {selectedContext && (
                   <SelectionContextPreview

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from app.schemas.chat import RetrievedChunk
 
@@ -116,6 +116,11 @@ class WritingPlan:
     target_max_words: int = 220
     selected_evidence_notes: List[str] = field(default_factory=list)
     selected_item_labels: List[str] = field(default_factory=list)
+    selected_project_briefs: List[str] = field(default_factory=list)
+    selected_experience_labels: List[str] = field(default_factory=list)
+    job_secondary_profiles: List[str] = field(default_factory=list)
+    candidate_has_projects: bool = False
+    candidate_profile_fingerprint: str = ""
     extracted_recipient_email: Optional[str] = None
     missing_information: List[str] = field(default_factory=list)
     conflicting_information: List[str] = field(default_factory=list)
@@ -208,21 +213,12 @@ def _extract_target_company(query: str) -> str:
 
 def _classify_role_profile(target_role: str, query: str, chunks: Sequence[RetrievedChunk] = ()) -> str:
     """Classify the target job role into a canonical profile using query + Job Description chunks."""
-    jd_text = " ".join(
-        (c.text or "") for c in chunks if "job description" in (c.section or "").lower()
-    )
-    low = f"{target_role} {query} {jd_text[:500]}".lower()
-    if re.search(r"\b(?:data\s+analyst|analytics|business\s+analyst|bi\s+analyst|reporting\s+analyst|sql\s+analyst)\b", low):
-        return "data_analyst"
-    if re.search(r"\b(?:computer\s+vision|vision\s+engineer|cv\s+engineer|opencv|image\s+classification|machine\s+learning|ml\s+engineer|deep\s+learning)\b", low):
-        return "ml_engineer"
-    if re.search(r"\b(?:ai\s+engineer|genai|generative\s+ai|llm|rag|agentic|nlp|ai/ml)\b", low):
+    from app.intelligence.candidate_profile import analyze_job_requirements
+
+    job = analyze_job_requirements(query, target_role=target_role, chunks=chunks)
+    if job.role_profile == "genai_developer":
         return "ai_engineer"
-    if re.search(r"\b(?:backend|server[- ]side|api\s+engineer|platform\s+engineer|python\s+(?:engineer|developer)|software\s+engineer)\b", low):
-        return "backend_engineer"
-    if re.search(r"\b(?:frontend|react|next\.?js|ui\s+engineer)\b", low):
-        return "frontend_engineer"
-    return "general"
+    return job.role_profile
 
 
 def _role_keywords(target_role: str, query: str, chunks: Sequence[RetrievedChunk] = ()) -> List[str]:
@@ -510,6 +506,9 @@ def build_writing_plan(
     query: str,
     chunks: Sequence[RetrievedChunk],
     history: Optional[Sequence[Any]] = None,
+    *,
+    owner_id: str = "",
+    workspace_id: str = "",
 ) -> WritingPlan:
     """Stage 1: Build an internal structured writing plan from intent, evidence, and history."""
     q = (query or "").strip()
@@ -559,8 +558,44 @@ def build_writing_plan(
         if cm:
             target_company = cm.group(1)
 
-    role_profile = _classify_role_profile(target_role, q, chunks)
-    selected_labels = _select_role_relevant_entries(chunks, target_role, q, max_entries=3)
+    from app.intelligence.candidate_profile import (
+        analyze_job_requirements,
+        extract_candidate_profile,
+        format_selected_project_brief,
+        select_relevant_experiences,
+        select_relevant_projects,
+    )
+
+    candidate_profile = extract_candidate_profile(
+        chunks,
+        owner_id=owner_id,
+        workspace_id=workspace_id,
+    )
+    job_req = analyze_job_requirements(
+        q,
+        target_role=target_role,
+        target_company=target_company,
+        chunks=chunks,
+    )
+    role_profile = (
+        "ai_engineer" if job_req.role_profile == "genai_developer" else job_req.role_profile
+    )
+    ranked_projects = select_relevant_projects(candidate_profile, job_req, query=q, max_projects=2)
+    ranked_experiences = select_relevant_experiences(candidate_profile, job_req, max_entries=2)
+    selected_project_briefs = format_selected_project_brief(ranked_projects)
+    selected_exp_labels = [r.experience.organization_and_role for r in ranked_experiences]
+
+    proj_labels = [
+        f"{r.project.name} – {r.project.subtitle}" if r.project.subtitle else r.project.name
+        for r in ranked_projects
+    ]
+    if role_profile == "data_analyst":
+        # Lead with the strongest data/SQL internship, then include any genuinely relevant projects.
+        selected_labels = list(dict.fromkeys([*selected_exp_labels[:1], *proj_labels, *selected_exp_labels[1:]]))[:3]
+    else:
+        selected_labels = list(dict.fromkeys([*proj_labels, *selected_exp_labels[:1]]))[:3]
+    if not selected_labels:
+        selected_labels = _select_role_relevant_entries(chunks, target_role, q, max_entries=3)
     recipient_email = _extract_recipient_email_from_chunks(chunks, target_company)
     if not recipient_email and is_refinement and prior_draft:
         em = re.search(r"(?:^|\n)\s*(?:\*\*)?To(?:\*\*)?\s*:\s*([^\n]+)", prior_draft, re.I)
@@ -607,6 +642,11 @@ def build_writing_plan(
         target_max_words=max_w,
         selected_evidence_notes=notes,
         selected_item_labels=selected_labels,
+        selected_project_briefs=selected_project_briefs,
+        selected_experience_labels=selected_exp_labels,
+        job_secondary_profiles=list(job_req.secondary_profiles),
+        candidate_has_projects=bool(candidate_profile.projects),
+        candidate_profile_fingerprint=candidate_profile.content_fingerprint,
         extracted_recipient_email=recipient_email,
         missing_information=missing,
         conflicting_information=conflicts,
@@ -637,13 +677,19 @@ def build_writing_plan_directive(plan: WritingPlan) -> str:
         lines.append(f"- Verified recipient email: {plan.extracted_recipient_email} (place cleanly on `To: {plan.extracted_recipient_email}` — no Markdown link syntax).")
     if plan.selected_item_labels:
         top_labels = ", ".join(plan.selected_item_labels)
-        if plan.role_profile in ("ai_engineer", "backend_engineer", "ml_engineer") and len(plan.selected_item_labels) >= 2:
+        if plan.role_profile in ("ai_engineer", "backend_engineer", "ml_engineer", "full_stack", "frontend_engineer") and len(plan.selected_item_labels) >= 2:
             lines.append(
                 f"- MUST highlight these top role-relevant entries cleanly without omitting relevant projects: {top_labels}. "
                 "Give each selected project 1–2 concise achievement-focused sentences (do NOT mix technologies or metrics between distinct projects)."
             )
         else:
             lines.append(f"- Prioritize ONLY these role-relevant resume entries (omit unrelated projects): {top_labels}.")
+    if plan.selected_project_briefs:
+        lines.append(
+            "- AUTO-SELECTED RELEVANT PROJECTS (include 1–2 naturally inside the email body — explain briefly what each project does, tie it to the target role, avoid dumping technology lists, and keep every claim strictly factual):"
+        )
+        for brief in plan.selected_project_briefs:
+            lines.append(f"  * {brief}")
     for note in plan.selected_evidence_notes:
         lines.append(f"- Content selection: {note}")
     if plan.is_follow_up_refinement and plan.prior_artifact_excerpt:
@@ -910,33 +956,31 @@ def verify_external_writing_grounding(
             unverified.append(f"unsupported_years:{ym.group(1)}")
             warnings.append(f"Unsupported experience claim detected: '{ym.group(1)}'.")
 
-    # 5b. Detect cross-project misattribution dynamically from parsed resume project blocks.
-    # If Project A and Project B both appear in chunks, verify sentences mentioning ONLY Project A
-    # do not claim metrics/distinctive features exclusive to Project B.
-    project_entries = [
-        (lbl.split("–")[0].split("-")[0].strip(), blk.lower())
-        for lbl, sec, blk in _extract_resume_entries(chunks)
-        if "project" in sec or ("intern" not in lbl.lower() and len(lbl.split()) <= 8)
-    ]
-    if len(project_entries) >= 2:
+    # 5b. Detect cross-project misattribution dynamically from extracted candidate projects.
+    # Derives exclusive tech/metric markers per project from the uploaded resume itself
+    # (zero hardcoded project names or keywords), so it works for arbitrary user resumes.
+    from app.intelligence.candidate_profile import extract_candidate_profile
+
+    _cp = extract_candidate_profile(chunks, use_cache=False)
+    if len(_cp.projects) >= 2:
         proj_distinct_markers: Dict[str, List[str]] = {}
-        marker_candidates = (
-            "langgraph", "qdrant", "bm25", "ragas", "hybrid retrieval", "cross-encoder",
-            "81.7%", "95.0%", "90.0%", "0.952", "175 passing",
-            "seven specialized agents", "7 specialized agents", "diff-aware",
-            "semantic caching", "severity prioritization", "19 findings", "150 seconds", "nemotron",
-        )
-        for pname, pblk in project_entries:
-            p_low = pname.lower()
+        proj_marker_sets: List[Tuple[str, Set[str]]] = []
+        for proj in _cp.projects:
+            p_low = proj.name.strip().lower()
             if len(p_low) < 3:
                 continue
+            markers: Set[str] = set()
+            for t in proj.technologies:
+                if len(t) >= 3:
+                    markers.add(t.lower())
+            for m in proj.metrics:
+                if len(m) >= 3:
+                    markers.add(m.lower())
+            proj_marker_sets.append((p_low, markers))
+        for p_low, mset in proj_marker_sets:
             exclusive = [
-                mk for mk in marker_candidates
-                if mk in pblk and all(
-                    mk not in oblk
-                    for oname, oblk in project_entries
-                    if oname.lower() != p_low
-                )
+                mk for mk in mset
+                if all(mk not in other_set for oname, other_set in proj_marker_sets if oname != p_low)
             ]
             if exclusive:
                 proj_distinct_markers[p_low] = exclusive
@@ -950,7 +994,7 @@ def verify_external_writing_grounding(
                         if other_proj == sole_proj:
                             continue
                         for mk in other_markers:
-                            if mk in s_low:
+                            if re.search(rf"(?<![a-z0-9]){re.escape(mk)}(?![a-z0-9])", s_low):
                                 unverified.append(f"project_misattribution:{sole_proj}:{mk}")
                                 warnings.append(
                                     f"Attribute '{mk}' belongs to '{other_proj}' rather than '{sole_proj}'."

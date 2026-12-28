@@ -202,13 +202,13 @@ export const AssistantMessage = React.memo(
   return (
     <div className="my-5 group w-full min-w-0">
       {/* Minimal Header bar: Ragvion identity on left, streaming indicator / timing & Trace action on right */}
-      <div className="flex items-center justify-between gap-2 mb-3 text-xs">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 mb-2.5 sm:mb-3 text-xs min-w-0">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
           <RagvionLogo showWordmark={false} size="xs" />
-          <span className="font-sans font-semibold text-ink text-[13px] tracking-tight">Ragvion</span>
+          <span className="font-sans font-semibold text-ink text-[13px] tracking-tight shrink-0">Ragvion</span>
           {activeBadge && !isStreaming && (
             <span
-              className={`ragvion-section-reveal font-sans text-[10.5px] font-medium px-2 py-0.5 rounded-full border ${activeBadge.badgeClass}`}
+              className={`ragvion-section-reveal font-sans text-[10px] sm:text-[10.5px] font-medium px-2 py-0.5 rounded-full border whitespace-nowrap shrink-0 ${activeBadge.badgeClass}`}
               data-response-type={resolvedResponseType || undefined}
               data-answer-source={resolvedAnswerSource || undefined}
               aria-label={`Answer source: ${activeBadge.label}`}
@@ -224,7 +224,7 @@ export const AssistantMessage = React.memo(
           )}
         </div>
 
-        <div className="flex items-center gap-2 font-mono text-[11px] text-muted">
+        <div className="flex items-center gap-1.5 sm:gap-2 font-mono text-[11px] text-muted shrink-0">
           {meta?.execution_time_ms !== undefined && meta.execution_time_ms > 0 && (
             <span>{formatDuration(meta.execution_time_ms)}</span>
           )}
@@ -359,7 +359,7 @@ export const AssistantMessage = React.memo(
                           : `Inspect excerpts from ${group.filename}`
                       }
                     >
-                      <span className="truncate max-w-[165px] font-medium">
+                      <span className="truncate max-w-[135px] sm:max-w-[165px] font-medium">
                       {group.items[0]?.page_title || group.filename}
                     </span>
                       {pageLabel && (
@@ -434,14 +434,14 @@ export const AssistantMessage = React.memo(
         {/* Message actions stay below the response and do not change its layout on hover. */}
         {message.content && (
           <div
-            className={`mt-2 flex items-center justify-between gap-3 text-xs transition-opacity duration-150 ${
+            className={`mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 text-xs transition-opacity duration-150 min-w-0 ${
               isStreaming ? "opacity-70" : "opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100"
             }`}
           >
             <time dateTime={message.createdAt} className="min-w-0 truncate font-mono text-[10.5px] text-muted/75">
               {formatMessageTimestamp(message.createdAt)}
             </time>
-            <div className="ml-auto flex shrink-0 items-center gap-0.5 text-muted">
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-0.5 text-muted max-w-full">
               {/* Open Editor button for substantial editable documents (emails already show inline button) */}
               {canOpenInEditor && contentType !== "email_draft" && contentType !== "formal_letter" && onOpenEditor && (
                 <button
@@ -535,9 +535,9 @@ export const AssistantMessage = React.memo(
               <button
                 type="button"
                 onClick={onOpenSources}
-                className="ragvion-btn h-8 px-2 rounded-lg text-[11.5px] text-muted hover:text-ink hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer flex items-center gap-1 font-medium"
+                className="ragvion-btn h-8 px-2 rounded-lg text-[11px] sm:text-[11.5px] text-muted hover:text-ink hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer flex items-center gap-1 font-medium whitespace-nowrap"
               >
-                <span>Inspect Sources ({citations.length})</span>
+                <span>Sources ({citations.length})</span>
               </button>
             )}
             </div>

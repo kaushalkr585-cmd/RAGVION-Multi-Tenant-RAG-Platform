@@ -356,38 +356,26 @@ export function PromptCapsule({
 
   return (
     <div className={`w-full ${compact ? "max-w-full" : "max-w-[720px]"} mx-auto relative prompt-group`}>
-      {/* Document preview stack */}
+      {/* Document preview stack — desktop keeps tactile fanned cards; mobile uses compact inline chips inside composer so nothing overlaps responses */}
       {selectedFiles.length > 0 && (
-        <>
-          <div className="flex md:hidden items-end px-2 -mb-3.5 relative z-0">
-            <FannedDocumentCards
-              selectedFiles={selectedFiles}
-              compact={compact}
-              onClick={onOpenVault}
-              onSelectDocument={onSelectDocument}
-              onRemoveFile={onToggleFile}
-            />
-          </div>
-
-          <div className="hidden md:flex items-end justify-between gap-2 px-2.5 sm:px-5 -mb-2.5 sm:-mb-4 relative z-0">
-            <FannedDocumentCards
-              selectedFiles={selectedFiles}
-              compact={compact}
-              onClick={onOpenVault}
-              onSelectDocument={onSelectDocument}
-              onRemoveFile={onToggleFile}
-            />
-            <button
-              type="button"
-              onClick={onOpenVault}
-              className="mb-6 text-[11px] font-medium px-2.5 py-1 rounded-full bg-stone/90 dark:bg-white/[0.06] text-secondary hover:text-ink border border-[var(--border-subtle)] transition cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:border-ink/25 select-none"
-              title="Manage all active documents"
-            >
-              <FileCheck2 className="w-3 h-3 text-muted shrink-0" />
-              <span>{selectedFiles.length} {selectedFiles.length === 1 ? "file active" : "files active"}</span>
-            </button>
-          </div>
-        </>
+        <div className="hidden md:flex items-end justify-between gap-2 px-2.5 sm:px-5 -mb-2.5 sm:-mb-4 relative z-0">
+          <FannedDocumentCards
+            selectedFiles={selectedFiles}
+            compact={compact}
+            onClick={onOpenVault}
+            onSelectDocument={onSelectDocument}
+            onRemoveFile={onToggleFile}
+          />
+          <button
+            type="button"
+            onClick={onOpenVault}
+            className="mb-6 text-[11px] font-medium px-2.5 py-1 rounded-full bg-stone/90 dark:bg-white/[0.06] text-secondary hover:text-ink border border-[var(--border-subtle)] transition cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:border-ink/25 select-none"
+            title="Manage all active documents"
+          >
+            <FileCheck2 className="w-3 h-3 text-muted shrink-0" />
+            <span>{selectedFiles.length} {selectedFiles.length === 1 ? "file active" : "files active"}</span>
+          </button>
+        </div>
       )}
 
       <div
@@ -398,9 +386,66 @@ export function PromptCapsule({
         onDragLeave={() => setIsDragging(false)}
         onDrop={handleDrop}
         className={`prompt-capsule relative z-10 transition-all ${
-          compact ? "p-3 sm:p-3.5 md:px-4 md:py-3.5" : "min-h-[88px] sm:min-h-[110px] flex flex-col justify-between p-3 sm:p-4 md:px-5 md:py-4"
+          compact ? "p-2.5 sm:p-3.5 md:px-4 md:py-3.5" : "min-h-[88px] sm:min-h-[110px] flex flex-col justify-between p-3 sm:p-4 md:px-5 md:py-4"
         } ${isDragging ? "ring-2 ring-ink/30" : ""}`}
       >
+        {selectedFiles.length > 0 && (
+          <div
+            data-mobile-attachments="true"
+            className="flex md:hidden items-center gap-1.5 overflow-x-auto ragvion-no-scrollbar pb-2 mb-1.5 border-b border-black/[0.06] dark:border-white/[0.07] max-w-full min-w-0"
+            aria-label="Selected documents"
+          >
+            {selectedFiles.map((doc) => {
+              const ext = doc.filename.split(".").pop()?.toLowerCase() || "doc";
+              const badgeColor =
+                ext === "pdf"
+                  ? "text-rose-600 dark:text-rose-400 bg-rose-500/10 border-rose-500/20"
+                  : ext === "docx" || ext === "doc"
+                  ? "text-sky-600 dark:text-sky-400 bg-sky-500/10 border-sky-500/20"
+                  : ext === "csv" || ext === "xlsx" || ext === "xls"
+                  ? "text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/20"
+                  : "text-muted bg-stone dark:bg-white/[0.08] border-black/[0.08] dark:border-white/[0.1]";
+              return (
+                <div
+                  key={doc.id}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-stone/50 dark:bg-white/[0.05] pl-1.5 pr-1 py-1 shrink-0 max-w-[180px] min-h-[30px]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => (onSelectDocument ? onSelectDocument(doc) : onOpenVault())}
+                    title={doc.filename}
+                    className="inline-flex items-center gap-1.5 min-w-0 cursor-pointer text-left"
+                  >
+                    <span className={`text-[9px] font-mono font-bold uppercase tracking-wider px-1 py-0.5 rounded border leading-none shrink-0 ${badgeColor}`}>
+                      {ext === "markdown" ? "MD" : ext.slice(0, 4).toUpperCase()}
+                    </span>
+                    <span className="text-[11.5px] font-medium text-ink truncate max-w-[104px]">
+                      {doc.filename}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onToggleFile?.(doc.id)}
+                    aria-label={`Remove ${doc.filename}`}
+                    title={`Remove ${doc.filename}`}
+                    className="ragvion-btn inline-flex h-5 w-5 items-center justify-center rounded-md text-muted hover:text-ink hover:bg-black/10 dark:hover:bg-white/15 shrink-0 cursor-pointer"
+                  >
+                    <span aria-hidden="true" className="text-[13px] leading-none">&times;</span>
+                  </button>
+                </div>
+              );
+            })}
+            <button
+              type="button"
+              onClick={onOpenVault}
+              className="inline-flex items-center gap-1 rounded-lg border border-dashed border-[var(--border-subtle)] px-2 py-1 min-h-[30px] text-[11px] font-medium text-muted hover:text-ink shrink-0 cursor-pointer whitespace-nowrap"
+              title="Manage selected documents"
+            >
+              <FileCheck2 className="w-3 h-3 shrink-0" />
+              <span>{selectedFiles.length}</span>
+            </button>
+          </div>
+        )}
         {documentsLoading && selectedFiles.length === 0 && (
           <div className="px-1 pb-2 text-[11px] text-muted" role="status">Restoring selected documents…</div>
         )}

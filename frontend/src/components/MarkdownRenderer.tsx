@@ -284,15 +284,15 @@ function CodeBlockPre({
   };
 
   return (
-    <div className="my-4 rounded-xl border border-black/[0.09] dark:border-white/[0.1] bg-[#161614] text-[#EFEFEC] overflow-hidden max-w-full">
-      <div className="flex items-center justify-between px-4 py-2 border-b border-white/[0.08] bg-white/[0.03] text-xs select-none">
-        <span className="font-mono text-[11px] font-medium tracking-wide uppercase text-white/55">
+    <div className="my-3.5 sm:my-4 rounded-xl border border-black/[0.09] dark:border-white/[0.1] bg-[#161614] text-[#EFEFEC] overflow-hidden min-w-0 max-w-full">
+      <div className="flex items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-white/[0.08] bg-white/[0.03] text-xs select-none min-w-0">
+        <span className="font-mono text-[11px] font-medium tracking-wide uppercase text-white/55 truncate">
           {language}
         </span>
         <button
           type="button"
           onClick={handleCopy}
-          className="flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] text-white/70 hover:text-white hover:bg-white/[0.08] transition cursor-pointer"
+          className="flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] text-white/70 hover:text-white hover:bg-white/[0.08] transition cursor-pointer shrink-0"
           title="Copy code"
         >
           {copied ? (
@@ -308,7 +308,7 @@ function CodeBlockPre({
           )}
         </button>
       </div>
-      <div className="p-4 overflow-x-auto text-[13px] leading-[1.6] font-mono">
+      <div className="p-3 sm:p-4 overflow-x-auto text-[12.5px] sm:text-[13px] leading-[1.6] font-mono">
         <pre className="m-0 p-0 bg-transparent border-0 font-mono whitespace-pre">
           {children}
         </pre>
@@ -656,47 +656,47 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
 
         <article
           data-content-type="email_draft"
-          className="my-2 rounded-xl border border-black/[0.09] dark:border-white/[0.1] bg-black/[0.02] dark:bg-white/[0.03] px-4 py-4 sm:px-5 sm:py-5 min-w-0 max-w-full"
+          className="my-2 rounded-xl border border-black/[0.09] dark:border-white/[0.1] bg-black/[0.02] dark:bg-white/[0.03] px-3.5 py-3.5 sm:px-5 sm:py-5 min-w-0 max-w-full"
         >
-          <div className="flex flex-wrap items-start justify-between gap-3 pb-3 mb-3.5 border-b border-black/[0.07] dark:border-white/[0.08] min-w-0">
-            <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between sm:gap-3 pb-3 mb-3.5 border-b border-black/[0.07] dark:border-white/[0.08] min-w-0">
+            <div className="min-w-0 w-full sm:flex-1 space-y-1.5">
               <span className="block text-[10.5px] font-medium uppercase tracking-[0.06em] text-muted">
                 {emailDraft.subject || emailDraft.to ? "Email Draft" : "Draft"}
               </span>
               {emailDraft.to && (
-                <p className="m-0 text-[13px] leading-snug text-ink/85 [overflow-wrap:anywhere]">
-                  <span className="font-medium text-muted">To:</span>{" "}
-                  <span>{emailDraft.to}</span>
+                <p className="m-0 text-[13px] leading-snug text-ink/85 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 min-w-0">
+                  <span className="font-medium text-muted shrink-0">To:</span>
+                  <span className="min-w-0 [overflow-wrap:anywhere]">{emailDraft.to}</span>
                 </p>
               )}
               {emailDraft.cc && (
-                <p className="m-0 text-[13px] leading-snug text-ink/80 [overflow-wrap:anywhere]">
-                  <span className="font-medium text-muted">Cc:</span>{" "}
-                  <span>{emailDraft.cc}</span>
+                <p className="m-0 text-[13px] leading-snug text-ink/80 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 min-w-0">
+                  <span className="font-medium text-muted shrink-0">Cc:</span>
+                  <span className="min-w-0 [overflow-wrap:anywhere]">{emailDraft.cc}</span>
                 </p>
               )}
               {emailDraft.subject && (
-                <h3 className="m-0 font-sans text-[15px] sm:text-[15.5px] font-semibold leading-snug text-ink [overflow-wrap:anywhere]">
+                <h3 className="m-0 font-sans text-[14.5px] sm:text-[15.5px] font-semibold leading-snug text-ink [word-break:normal] [overflow-wrap:break-word] min-w-0">
                   <span className="font-medium text-muted">Subject:</span>{" "}
                   {emailDraft.subject}
                 </h3>
               )}
             </div>
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto sm:shrink-0 pt-0.5 sm:pt-0">
               <button
                 type="button"
                 onClick={handleCopyEmail}
-                className="ragvion-btn inline-flex items-center gap-1.5 rounded-lg border border-black/[0.09] dark:border-white/[0.1] bg-paper/70 dark:bg-white/[0.04] px-2.5 py-1 text-[11.5px] font-medium text-ink/85 hover:text-ink hover:bg-stone/70 dark:hover:bg-white/[0.09] cursor-pointer"
+                className="ragvion-btn inline-flex min-h-[34px] sm:min-h-0 items-center justify-center gap-1.5 rounded-lg border border-black/[0.09] dark:border-white/[0.1] bg-paper/70 dark:bg-white/[0.04] px-2.5 py-1.5 sm:py-1 text-[12px] sm:text-[11.5px] font-medium text-ink/85 hover:text-ink hover:bg-stone/70 dark:hover:bg-white/[0.09] cursor-pointer whitespace-nowrap"
                 title="Copy email subject and body"
               >
                 {emailCopied ? (
                   <>
-                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                    <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
                     <span>Copied Email</span>
                   </>
                 ) : (
                   <>
-                    <Copy className="w-3.5 h-3.5" />
+                    <Copy className="w-3.5 h-3.5 shrink-0" />
                     <span>Copy Email</span>
                   </>
                 )}
@@ -713,10 +713,10 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
                       contentType: emailDraft.subject || emailDraft.to ? "email_draft" : "formal_letter",
                     })
                   }
-                  className="ragvion-btn inline-flex items-center gap-1.5 rounded-lg border border-black/[0.09] dark:border-white/[0.1] bg-paper/70 dark:bg-white/[0.04] px-2.5 py-1 text-[11.5px] font-medium text-ink/85 hover:text-ink hover:bg-stone/70 dark:hover:bg-white/[0.09] cursor-pointer"
+                  className="ragvion-btn inline-flex min-h-[34px] sm:min-h-0 items-center justify-center gap-1.5 rounded-lg border border-black/[0.09] dark:border-white/[0.1] bg-paper/70 dark:bg-white/[0.04] px-2.5 py-1.5 sm:py-1 text-[12px] sm:text-[11.5px] font-medium text-ink/85 hover:text-ink hover:bg-stone/70 dark:hover:bg-white/[0.09] cursor-pointer whitespace-nowrap"
                   title="Open in Editor"
                 >
-                  <FileText className="w-3.5 h-3.5" />
+                  <FileText className="w-3.5 h-3.5 shrink-0" />
                   <span>Open Editor</span>
                 </button>
               )}
@@ -725,7 +725,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
 
           <div
             data-email-body="true"
-            className="ragvion-prose font-sans text-[15px] leading-[1.7] text-ink [overflow-wrap:anywhere] min-w-0 max-w-full [&>p]:my-3 [&>p:first-child]:mt-0 [&>p:last-child]:mb-0 [&>ul]:my-2.5 [&>ol]:my-2.5"
+            className="ragvion-prose font-sans text-[14.5px] sm:text-[15px] leading-[1.68] text-ink [word-break:normal] [overflow-wrap:break-word] [&_a]:[overflow-wrap:anywhere] min-w-0 max-w-full [&>p]:my-2.5 sm:[&>p]:my-3 [&>p:first-child]:mt-0 [&>p:last-child]:mb-0 [&>ul]:my-2.5 [&>ol]:my-2.5"
           >
             <ReactMarkdown
               remarkPlugins={REMARK_PLUGINS}

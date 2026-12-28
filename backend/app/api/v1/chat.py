@@ -3337,6 +3337,8 @@ async def chat_stream(
                         sanitized_query,
                         retrieved_chunks,
                         history_for_generation,
+                        owner_id=str(active_user_id or ""),
+                        workspace_id=str(conv_ws_id or ""),
                     )
                     writing_plan_note = (
                         build_writing_plan_directive(writing_plan)
