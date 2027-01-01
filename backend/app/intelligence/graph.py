@@ -1744,7 +1744,10 @@ class RAGWorkflowOrchestrator:
                 f"external_writing_grounding:{ext_verif.status}:score={ext_verif.grounding_score}:facts={ext_verif.matched_fact_count}"
             )
 
-        trace.append(f"output_guard:risk={output_val.hallucination_risk}")
+        trace.append(
+            f"output_guard:risk={output_val.hallucination_risk}:support={output_val.support_classification}"
+            f":cits={len(citations)}:suppressed={len(output_val.suppressed_citation_indices or [])}"
+        )
 
         has_gen_marker = has_general_knowledge_marker(answer)
         is_insufficient = (
@@ -1760,7 +1763,16 @@ class RAGWorkflowOrchestrator:
                 )
             )
         )
-        partially_grounded = bool(ext_writing_status == "partial")
+        verifier_partial_support = bool(
+            ext_writing_status is None
+            and output_val.support_classification == "partially_supported"
+            and output_val.hallucination_risk in ("low", "medium")
+            and len(chunks) > 0
+            and any(v.get("supported") for v in (output_val.claim_verdicts or []))
+        )
+        partially_grounded = bool(
+            ext_writing_status == "partial" or (verifier_partial_support and bool(citations))
+        )
         knowledge_mode: KnowledgeModeType = normalize_knowledge_mode(
             state.get("knowledge_mode"), default="hybrid_knowledge"
         )
@@ -1788,6 +1800,7 @@ class RAGWorkflowOrchestrator:
             retrieval_performed=retrieval_performed,
             strict_json_grounded=strict_json_grounded,
             partially_grounded=partially_grounded,
+            partial_claim_support=verifier_partial_support and not is_insufficient,
         )
         if response_mode == "INSUFFICIENT_EVIDENCE":
             is_insufficient = True

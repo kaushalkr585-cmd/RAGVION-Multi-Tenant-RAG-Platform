@@ -83,13 +83,14 @@ def resolve_response_classification(
     is_casual_conversation: bool = False,
     strict_json_grounded: bool = False,
     partially_grounded: bool = False,
+    partial_claim_support: bool = False,
 ) -> Tuple[ResponseType, GroundingStatusType, ResponseModeType]:
     """Derive response_type, grounding_status, and ResponseModeType from execution evidence.
 
     Guarantees an answer without verified document citations (or verified JSON grounding against
-    retrieved chunks) is NEVER misclassified as document_grounded, and answers with unsupported
-    claims or unresolved source conflicts are classified as partially_grounded rather than
-    document_grounded.
+    retrieved chunks) is NEVER misclassified as document_grounded. When the verifier confirms
+    majority claim-level partial support against retrieved chunks (`partial_claim_support=True`),
+    returns partially_grounded instead of collapsing to INSUFFICIENT_EVIDENCE.
     """
     trace = list(execution_trace)
     src = set(source_types)
@@ -127,6 +128,8 @@ def resolve_response_classification(
         return ("partially_grounded", "partial", "PARTIALLY_GROUNDED")
     if has_doc_evidence:
         return ("document_grounded", "grounded", "DOCUMENT_GROUNDED")
+    if partial_claim_support and not unsupported_question:
+        return ("partially_grounded", "partial", "PARTIALLY_GROUNDED")
     if has_general:
         return ("general_ai", "not_required", "GENERAL_KNOWLEDGE")
     if evidence_available is False or (conversation_mode == "rag" and not has_doc_evidence):

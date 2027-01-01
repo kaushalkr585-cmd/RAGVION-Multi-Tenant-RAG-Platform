@@ -104,14 +104,21 @@ _GENERIC_TOPIC_TERMS = OUTPUT_STOPWORDS | _BASIC_FUNCTION_WORDS | {
 
 _CLAIM_NEGATION_WORDS = {
     "never", "cannot", "can't", "cant", "prohibit", "prohibits", "prohibited",
-    "forbid", "forbids", "forbidden", "unable", "without", "neither", "none",
-    "not", "doesn't", "doesnt", "don't", "dont", "isn't", "isnt", "aren't",
-    "arent", "won't", "wont", "didn't", "didnt",
+    "forbid", "forbids", "forbidden", "disallow", "disallows", "disallowed",
+    "banned", "unable", "without", "neither", "none", "not", "doesn't",
+    "doesnt", "don't", "dont", "isn't", "isnt", "aren't", "arent",
+    "won't", "wont", "didn't", "didnt",
 }
 
 _META_FRAMING_RE = re.compile(
     r"^\s*(?:#{1,4}\s*)?(?:here\s+(?:is|are)|below\s+(?:is|are)|summary\s*:|"
     r"conclusion\s*:|overview\s*:|note\s*:|based\s+on\s+the\s+(?:provided\s+)?documents?[,:])\s*$",
+    flags=re.IGNORECASE,
+)
+_POINTER_META_RE = re.compile(
+    r"^\s*(?:these|this|the\s+above)\s+(?:requirements?|steps?|details?|points?|rules?|checks?|guidelines?|controls?|procedures?)\s+"
+    r"(?:are|is)\s+(?:outlined|described|listed|summarized|covered|found|stated|specified|detailed)\s+in\s+"
+    r"(?:the|your)\s+[^.!?\n]{1,65}\.?\s*$",
     flags=re.IGNORECASE,
 )
 
@@ -167,26 +174,31 @@ def _expand_token_forms(tokens: Sequence[str]) -> set[str]:
     return expanded
 
 
+def _contains_negation_term(text: str) -> bool:
+    """Detect negation words including standalone 'no' while ignoring abbreviations like 'No. 1'."""
+    if not text:
+        return False
+    tokens = {
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z0-9']+", text)
+        if tok.lower() in _CLAIM_NEGATION_WORDS
+    }
+    if tokens:
+        return True
+    cleaned = re.sub(r"\bno\.\s*\d+\b", " ", text, flags=re.IGNORECASE)
+    return bool(re.search(r"\bno\b", cleaned, flags=re.IGNORECASE))
+
+
 def _has_negation_contradiction(
     claim_text: str,
     target_text: str,
     query_text: Optional[str] = None,
 ) -> bool:
     """Detect when a claim introduces negation reversing chunk polarity without refuting a false premise."""
-    claim_neg = {
-        tok.lower()
-        for tok in re.findall(r"[A-Za-z0-9']+", claim_text or "")
-        if tok.lower() in _CLAIM_NEGATION_WORDS
-    }
-    if not claim_neg:
+    if not _contains_negation_term(claim_text):
         return False
-    target_neg = {
-        tok.lower()
-        for tok in re.findall(r"[A-Za-z0-9']+", target_text or "")
-        if tok.lower() in _CLAIM_NEGATION_WORDS
-    }
     # If target passage itself uses negation, polarity is not contradicted
-    if target_neg:
+    if _contains_negation_term(target_text):
         return False
     # Allow explicit refutations of numbers originating from a user's false-premise query
     if query_text:
@@ -832,6 +844,14 @@ class OutputGuardrail:
                 claim_clean = _strip_citations(claim, max_chunks=len(chunks)).strip()
                 if not claim_clean or _META_FRAMING_RE.match(claim_clean):
                     continue
+                if (
+                    not sent_valid
+                    and not sent_invalid
+                    and _POINTER_META_RE.match(claim_clean)
+                    and not _extract_numeric_tokens(claim_clean)[0]
+                    and not _contains_negation_term(claim_clean)
+                ):
+                    continue
                 claim_factual = _extract_factual_tokens(claim_clean)
                 if not sent_valid and not sent_invalid and len(claim_factual) < 2 and not _extract_numeric_tokens(claim_clean)[0]:
                     continue
@@ -940,6 +960,24 @@ class OutputGuardrail:
                             best_idx = idx_c
                         elif not best_ok and sc > best_score:
                             best_score = sc
+                    # Multi-chunk union check for uncited synthesis sentences combining 2+ retrieved chunks.
+                    # Keeps strict numeric/unit/negation checks and requires stronger entailment (>= 0.55)
+                    # so unsupported claims cannot slip through on generic word overlap.
+                    if (
+                        not best_ok
+                        and not sent_invalid
+                        and len(chunks) >= 2
+                        and len(claim_factual) >= 3
+                    ):
+                        union_ok, union_sc, union_rsn = self._verify_claim_against_texts(
+                            claim_clean=claim_clean,
+                            target_texts=[ch.text or "" for ch in chunks],
+                            query=query,
+                            verified_query_nums=verified_query_nums,
+                        )
+                        if union_ok and union_sc >= 0.55 and union_rsn == "entailed":
+                            best_ok = True
+                            best_score = max(best_score, union_sc)
                     if best_ok and not sent_invalid:
                         supported_claims_count += 1
                     else:

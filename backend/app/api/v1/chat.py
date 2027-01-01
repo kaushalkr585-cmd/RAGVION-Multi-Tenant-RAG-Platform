@@ -3520,7 +3520,11 @@ async def chat_stream(
                 validation_span.output_data = {
                     "is_grounded": output_val.is_grounded,
                     "grounding_score": output_val.grounding_score,
+                    "support_classification": output_val.support_classification,
                     "citation_count": len(citations),
+                    "suppressed_citation_indices": list(output_val.suppressed_citation_indices or []),
+                    "unsupported_claim_count": len(output_val.unsupported_claims or []),
+                    "warnings": list(output_val.warnings or [])[:5],
                 }
             source_types = resolve_source_types(
                 conversation_mode="rag",
@@ -3531,6 +3535,8 @@ async def chat_stream(
             )
             trace.append(
                 f"9.grounding_validated:risk={output_val.hallucination_risk}:score={output_val.grounding_score}"
+                f":support={output_val.support_classification}:cits={len(citations)}"
+                f":suppressed={len(output_val.suppressed_citation_indices or [])}"
             )
 
             has_gen_marker = has_general_knowledge_marker(complete_answer)
@@ -3547,7 +3553,16 @@ async def chat_stream(
                     )
                 )
             )
-            partially_grounded = bool(ext_writing_status == "partial")
+            verifier_partial_support = bool(
+                ext_writing_status is None
+                and output_val.support_classification == "partially_supported"
+                and output_val.hallucination_risk in ("low", "medium")
+                and len(retrieved_chunks) > 0
+                and any(v.get("supported") for v in (output_val.claim_verdicts or []))
+            )
+            partially_grounded = bool(
+                ext_writing_status == "partial" or (verifier_partial_support and bool(citations))
+            )
 
             hybrid_recovery_used = False
             if is_honest_insufficiency and allow_hybrid_fallback:
@@ -3595,6 +3610,7 @@ async def chat_stream(
                 and output_val.is_grounded
                 and len(retrieved_chunks) > 0
             )
+            is_refusal_answer = is_pure_insufficient_evidence_answer(complete_answer)
             resp_type, ground_status, response_mode = resolve_response_classification(
                 knowledge_mode=effective_knowledge_mode,
                 conversation_mode="general_chat" if hybrid_recovery_used else "rag",
@@ -3608,6 +3624,7 @@ async def chat_stream(
                 retrieval_performed=retrieval_executed,
                 strict_json_grounded=strict_json_grounded,
                 partially_grounded=partially_grounded and not hybrid_recovery_used,
+                partial_claim_support=verifier_partial_support and not hybrid_recovery_used and not is_honest_insufficiency,
             )
             if response_mode == "INSUFFICIENT_EVIDENCE" and not hybrid_recovery_used:
                 is_honest_insufficiency = True
@@ -3636,7 +3653,7 @@ async def chat_stream(
                 is_grounded=(output_val.is_grounded and not is_honest_insufficiency) if not hybrid_recovery_used else False,
                 response_mode=response_mode,
                 hallucination_risk="low" if hybrid_recovery_used else output_val.hallucination_risk,
-                grounding_score=1.0 if (is_honest_insufficiency or hybrid_recovery_used) else output_val.grounding_score,
+                grounding_score=1.0 if ((is_honest_insufficiency and is_refusal_answer) or hybrid_recovery_used) else output_val.grounding_score,
                 warnings=(["fallback:post_generation_insufficient_evidence"] if hybrid_recovery_used else output_val.warnings),
                 tenant_user_id=active_user_id,
                 provenance=provenance_obj,

@@ -691,7 +691,12 @@ export function UnifiedAskView({
                   <div className="min-w-0 break-words [overflow-wrap:anywhere]">
                     Status:{" "}
                     <span className="text-ink font-semibold">
-                      {activeMeta.guardrails?.unsupported_question ? "Unsupported" : "Completed"}
+                      {activeMeta.guardrails?.unsupported_question
+                        ? "Unsupported"
+                        : activeMeta.response_type === "partially_grounded" ||
+                          activeMeta.provenance?.grounding_status === "partial"
+                        ? "Partially Supported"
+                        : "Completed"}
                     </span>
                   </div>
                   <div className="min-w-0 break-words [overflow-wrap:anywhere] text-right tabular-nums">
@@ -720,7 +725,12 @@ export function UnifiedAskView({
                       <div className="min-w-0 break-words [overflow-wrap:anywhere]">
                         Grounding:{" "}
                         <span className="text-ink font-semibold">
-                          {activeMeta.guardrails.is_grounded ? "Grounded" : "Unverified"}
+                          {activeMeta.guardrails.is_grounded
+                            ? "Grounded"
+                            : activeMeta.response_type === "partially_grounded" ||
+                              activeMeta.provenance?.grounding_status === "partial"
+                            ? "Partial"
+                            : "Unverified"}
                         </span>
                       </div>
                       <div className="min-w-0 break-words [overflow-wrap:anywhere] text-right">
