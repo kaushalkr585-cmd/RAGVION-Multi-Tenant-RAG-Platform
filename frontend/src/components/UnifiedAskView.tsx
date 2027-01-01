@@ -38,9 +38,9 @@ import { SelectionContextPreview } from "./SelectionContextPreview";
 import { TextSelectionAction } from "./TextSelectionAction";
 import { DynamicGreeting as DynamicGreetingBanner } from "./DynamicGreeting";
 import {
-  AuthSettledStatus,
   DynamicGreeting,
   getMsUntilNextGreetingTransition,
+  LAST_GREETING_COOKIE,
   markSessionGreetingAnimationCompleted,
   resolveGreetingLifecycleStep,
   subscribeGreetingHistorySync,
@@ -58,7 +58,6 @@ import {
 
 interface UnifiedAskViewProps {
   isGuest: boolean;
-  authStatus?: AuthSettledStatus;
   conversationInitialized?: boolean;
   activeSession: ChatSession;
   isConversationLoading?: boolean;
@@ -118,7 +117,6 @@ const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffec
 
 export function UnifiedAskView({
   isGuest,
-  authStatus = "authenticated",
   conversationInitialized = true,
   activeSession,
   isConversationLoading = false,
@@ -240,6 +238,15 @@ export function UnifiedAskView({
   hasResearchActivityRef.current =
     completedDocsCount >= 2 || (suggestionMode === "ready" && documentSuggestions.length > 0);
   const isLanding = activeSession.messages.length === 0 && !isConversationLoading;
+  useEffect(() => {
+    if (!isLanding || !greetingInitialized || !greeting?.id) return;
+    // Only the public library ID is needed to avoid a repeat on the next page load.
+    try {
+      document.cookie = `${LAST_GREETING_COOKIE}=${encodeURIComponent(greeting.id)}; Path=/; SameSite=Lax; Max-Age=2592000`;
+    } catch {
+      // Browsers with cookies disabled can still show the server greeting.
+    }
+  }, [isLanding, greetingInitialized, greeting?.id]);
   const lastShownHeadlineRef = useRef<string | null>(initialGreeting?.headline ?? null);
   const activeSessionIdRef = useRef<string>(activeSession.id);
   activeSessionIdRef.current = activeSession.id;
@@ -263,7 +270,7 @@ export function UnifiedAskView({
 
   const syncGreeting = useCallback(() => {
     const result = resolveGreetingLifecycleStep({
-      authStatus,
+      initialGreeting,
       greetingSessionKey,
       activeSessionId: activeSessionIdRef.current,
       hasActiveMessages: activeMsgLenRef.current > 0,
@@ -274,7 +281,7 @@ export function UnifiedAskView({
     });
 
     const { snapshot } = result;
-    if (result.status === "returning_conversation" || result.status === "waiting_auth") {
+    if (result.status === "returning_conversation" || result.status === "missing_session") {
       setGreetingInitialized((prev) => (prev ? false : prev));
       setGreetingAnimationCompleted((prev) => (prev ? false : prev));
       return;
@@ -303,10 +310,9 @@ export function UnifiedAskView({
         ? prev
         : next;
     });
-  }, [authStatus, greetingSessionKey]);
+  }, [greetingSessionKey, initialGreeting]);
 
-  // Wait for auth settlement cleanly, lock once per workspace/New Chat session,
-  // and update only across time-of-day boundary transitions without replaying animations.
+  // Adopt the visible server greeting before paint and retain it across auth updates.
   useIsomorphicLayoutEffect(() => {
     if (!isLanding || !greetingSessionKey) return;
     let timerId: number | null = null;
@@ -336,7 +342,7 @@ export function UnifiedAskView({
       document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
       window.removeEventListener("focus", handleVisibilityOrFocus);
     };
-  }, [isLanding, authStatus, greetingSessionKey, syncGreeting]);
+  }, [isLanding, greetingSessionKey, syncGreeting]);
 
   useEffect(() => {
     pendingInitialScrollSessionRef.current = activeSession.id || null;

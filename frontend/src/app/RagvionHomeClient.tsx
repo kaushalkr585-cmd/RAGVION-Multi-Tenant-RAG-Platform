@@ -395,7 +395,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
   const getGuestSessionIdRef = useRef<() => string>(() => "");
   getGuestSessionIdRef.current = getGuestSessionId;
   const handleUploadFilesRef = useRef<(files: FileList | File[]) => Promise<void>>(async () => {});
-  const [conversationLoadingId, setConversationLoadingId] = useState<string | null>(null);
+  const [conversationLoadingId, setConversationLoadingId] = useState<string | null>(routeConversationId);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const conversationRouteLoadRef = useRef(0);
   const activeRouteFetchConvRef = useRef<string | null>(null);
@@ -3740,7 +3740,6 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
           <ErrorBoundary sectionName="Chat View">
           <UnifiedAskView
             isGuest={isGuest}
-            authStatus={authStatus}
             conversationInitialized={conversationInitialized}
             activeSession={activeSession}
             isConversationLoading={conversationLoadingId === activeSessionId}
@@ -3753,7 +3752,7 @@ export default function RagvionHomePage({ initialGreeting = null, initialGreetin
             getSavedScrollState={getSavedScrollState}
             onSaveScrollState={handleSaveScrollState}
             greetingSessionKey={greetingSessionKey}
-            initialGreeting={initialGreeting}
+            initialGreeting={greetingSessionKey === initialGreetingSessionKey ? initialGreeting : null}
             documents={documents}
             documentsLoading={documentsLoading}
             onToggleDocument={toggleDocumentSelection}

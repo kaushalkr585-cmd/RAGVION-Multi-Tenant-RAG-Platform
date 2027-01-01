@@ -6,6 +6,8 @@ import type {
 } from "./greetingTypes";
 import { ALL_GREETING_PERIODS } from "./greetingCategories";
 
+export const LAST_GREETING_COOKIE = "ragvion_last_greeting";
+
 export const GREETING_SUBTITLE =
   "Ask about your files and follow answers back to their sources.";
 

@@ -365,22 +365,22 @@ test("enforces three independent lifecycle states, React Strict Mode safety, and
 
   const eveningDt = new Date("2026-12-14T14:22:00.000Z"); // 19:52 IST
 
-  // 1. Auth loading -> greeting waits cleanly without locking early
-  const waitingAuth = resolveGreetingLifecycleStep({
-    authStatus: "loading",
-    greetingSessionKey: "initial-1",
+  // 1. The initial server greeting is visible immediately without replaying its entrance.
+  const opening = resolveGreetingLifecycleStep({
+    initialGreeting: selectDynamicGreeting({ sessionKey: "opening", date: eveningDt }),
+    greetingSessionKey: "opening",
     date: eveningDt,
     timeZone: "Asia/Kolkata",
     storage,
     reducedMotion: false,
   });
-  assert.equal(waitingAuth.status, "waiting_auth");
-  assert.equal(waitingAuth.snapshot.greetingInitialized, false);
-  assert.equal(waitingAuth.snapshot.greetingAnimationCompleted, false);
+  assert.equal(opening.status, "initialized");
+  assert.equal(opening.snapshot.greetingInitialized, true);
+  assert.equal(opening.snapshot.greetingAnimationCompleted, true);
+  clearGreetingHistory(storage);
 
-  // 2. Auth settled -> initializes once, locks greeting, and starts single entrance animation
+  // 2. New chat initializes once, locks greeting, and starts a single entrance animation
   const initStep = resolveGreetingLifecycleStep({
-    authStatus: "authenticated",
     greetingSessionKey: "initial-1",
     date: eveningDt,
     timeZone: "Asia/Kolkata",
@@ -397,7 +397,6 @@ test("enforces three independent lifecycle states, React Strict Mode safety, and
 
   // 3. React Strict Mode remount / sidebar refresh while animating -> preserves same greeting & in-progress animation
   const strictRemount = resolveGreetingLifecycleStep({
-    authStatus: "authenticated",
     greetingSessionKey: "initial-1",
     date: eveningDt,
     timeZone: "Asia/Kolkata",
@@ -416,7 +415,6 @@ test("enforces three independent lifecycle states, React Strict Mode safety, and
     true
   );
   const afterRerender = resolveGreetingLifecycleStep({
-    authStatus: "authenticated",
     greetingSessionKey: "initial-1",
     date: eveningDt,
     timeZone: "Asia/Kolkata",
@@ -429,7 +427,6 @@ test("enforces three independent lifecycle states, React Strict Mode safety, and
 
   // 5. Opening existing conversation -> never generates or replaces conversation content
   const returningConv = resolveGreetingLifecycleStep({
-    authStatus: "authenticated",
     greetingSessionKey: "initial-1",
     activeSessionId: "conv-existing-77",
     hasActiveMessages: true,
@@ -442,7 +439,6 @@ test("enforces three independent lifecycle states, React Strict Mode safety, and
 
   // 6. Reduced motion -> greetingAnimationCompleted starts true immediately
   const reducedInit = resolveGreetingLifecycleStep({
-    authStatus: "unauthenticated",
     greetingSessionKey: "draft-reduced",
     date: eveningDt,
     timeZone: "Asia/Kolkata",
@@ -485,7 +481,7 @@ test("animation tokenizer preserves natural spaces for copy-paste and CSS/UI enf
     "utf8"
   );
   assert.doesNotMatch(layoutSrc, /selectDynamicGreeting/);
-  assert.match(layoutSrc, /initialGreeting=\{null\}/);
+  assert.match(layoutSrc, /initialGreeting=\{initialGreeting\}/);
 
   const homeSrc = await readFile(
     new URL("../src/app/RagvionHomeClient.tsx", import.meta.url),

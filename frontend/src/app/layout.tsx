@@ -5,6 +5,15 @@ import { THEME_INIT_SCRIPT } from "@/lib/theme";
 import "katex/dist/katex.min.css";
 import "./globals.css";
 
+// Apply external font CSS as it arrives, without holding up the first paint.
+const FONT_INIT_SCRIPT = `
+  document.querySelectorAll("link[data-ragvion-font]").forEach(function (link) {
+    function activate() { link.media = "all"; }
+    if (link.sheet) activate();
+    else link.addEventListener("load", activate, { once: true });
+  });
+`;
+
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
@@ -37,14 +46,20 @@ export default function RootLayout({
         <link
           href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,300..600,0..1,-50..200&icon_names=add,archive,arrow_back,arrow_downward,arrow_upward,attach_file,cable,cancel,chat,check,check_circle,chevron_left,chevron_right,close,code,content_copy,dark_mode,delete,description,download,edit,error,expand_less,expand_more,folder,insert_drive_file,key,light_mode,lock,login,logout,mail,menu,monitoring,more_horiz,open_in_new,palette,pause,person,person_add,photo_camera,play_arrow,progress_activity,push_pin,radio_button_checked,refresh,remove,right_panel_open,search,settings,shield,stop,swap_horiz,sync,table_view,task_alt,thumb_down,thumb_up,tune,unarchive,unfold_more,upload,view_sidebar,visibility,visibility_off,warning&display=block"
           rel="stylesheet"
+          data-ragvion-font="icons"
+          media="print"
+          suppressHydrationWarning
         />
         <link
           href="https://fonts.googleapis.com/css2?family=Instrument+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&family=Newsreader:ital,opsz,wght@0,6..72,300;0,6..72,400;0,6..72,500;1,6..72,400&family=Source+Serif+4:ital,opsz,wght@0,8..60,300;0,8..60,400;0,8..60,500;0,8..60,600;1,8..60,400&family=JetBrains+Mono:wght@400;500;600&display=swap"
           rel="stylesheet"
+          data-ragvion-font="text"
+          media="print"
+          suppressHydrationWarning
         />
         <script
           dangerouslySetInnerHTML={{
-            __html: `${THEME_INIT_SCRIPT}${ACCENT_INIT_SCRIPT}`,
+            __html: `${THEME_INIT_SCRIPT}${ACCENT_INIT_SCRIPT}${FONT_INIT_SCRIPT}`,
           }}
         />
       </head>

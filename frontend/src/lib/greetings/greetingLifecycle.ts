@@ -19,8 +19,6 @@ import {
 import { selectIntelligentGreeting } from "./greetingSelector";
 import { shouldSkipGreetingAnimation } from "./greetingAnimations";
 
-export type AuthSettledStatus = "loading" | "authenticated" | "unauthenticated" | "error";
-
 export interface LockedSessionGreetingRecord {
   sessionKey: string;
   period: GreetingPeriod;
@@ -71,7 +69,7 @@ export function markSessionGreetingAnimationCompleted(
 }
 
 export interface ResolveGreetingLifecycleParams {
-  authStatus: AuthSettledStatus;
+  initialGreeting?: DynamicGreeting | null;
   greetingSessionKey: string;
   activeSessionId?: string | null;
   hasActiveMessages?: boolean;
@@ -95,7 +93,7 @@ export interface ResolveGreetingLifecycleParams {
 export function resolveGreetingLifecycleStep(
   params: ResolveGreetingLifecycleParams
 ): {
-  status: "waiting_auth" | "returning_conversation" | "preserved" | "initialized";
+  status: "missing_session" | "returning_conversation" | "preserved" | "initialized";
   snapshot: GreetingLifecycleSnapshot;
 } {
   const normalizedKey = params.greetingSessionKey.trim();
@@ -124,28 +122,14 @@ export function resolveGreetingLifecycleStep(
     };
   }
 
-  // Wait for auth initialization to settle before locking the workspace greeting
-  if (params.authStatus === "loading") {
+  if (!normalizedKey) {
     return {
-      status: "waiting_auth",
+      status: "missing_session",
       snapshot: {
         greetingInitialized: false,
         greetingAnimationCompleted: false,
         activeGreeting: null,
         activeGreetingSessionKey: normalizedKey || null,
-        animationRunId: 0,
-      },
-    };
-  }
-
-  if (!normalizedKey) {
-    return {
-      status: "waiting_auth",
-      snapshot: {
-        greetingInitialized: false,
-        greetingAnimationCompleted: false,
-        activeGreeting: null,
-        activeGreetingSessionKey: null,
         animationRunId: 0,
       },
     };
@@ -176,16 +160,23 @@ export function resolveGreetingLifecycleStep(
       ? GREETING_LIBRARY.find((g) => g.id === history.lastId)?.text ?? null
       : null);
 
-  const selected = selectIntelligentGreeting({
-    date,
-    timeZone: params.timeZone,
-    sessionKey: normalizedKey,
-    excludeHeadline,
-    history,
-    storage: params.storage,
-    context,
-    randomFn: params.randomFn,
-  });
+  // Adopt the server text once. A later local time boundary uses the normal selector.
+  const initialGreeting = !existing ? params.initialGreeting : null;
+  const initialEntry = initialGreeting?.id
+    ? GREETING_LIBRARY.find((entry) => entry.id === initialGreeting.id)
+    : undefined;
+  const selected = initialEntry && initialGreeting
+    ? { entry: initialEntry, greeting: initialGreeting, context }
+    : selectIntelligentGreeting({
+        date,
+        timeZone: params.timeZone,
+        sessionKey: normalizedKey,
+        excludeHeadline,
+        history,
+        storage: params.storage,
+        context,
+        randomFn: params.randomFn,
+      });
 
   recordShownGreeting(selected.entry, {
     now: date.getTime(),
@@ -194,7 +185,7 @@ export function resolveGreetingLifecycleStep(
 
   globalAnimationRunCounter += 1;
   const runId = globalAnimationRunCounter;
-  const skipAnimation = params.reducedMotion ?? shouldSkipGreetingAnimation();
+  const skipAnimation = Boolean(initialEntry) || (params.reducedMotion ?? shouldSkipGreetingAnimation());
 
   lockedSessionGreetings.set(normalizedKey, {
     sessionKey: normalizedKey,
